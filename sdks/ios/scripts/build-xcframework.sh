@@ -36,7 +36,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     -h|--help)
-      echo "Usage: $0 [--profile OGSDKStoreSafe|OGSDKWebPortalMiniApp|OGSDKWhitelabelCasino|OGSDKQuickSDKShim] [--out DIR] [--configuration Release] [--include-macos]"
+      echo "Usage: $0 [--profile OGSDKStoreSafe|OGSDKWebPortalMiniApp] [--out DIR] [--configuration Release] [--include-macos]"
       exit 0
       ;;
     *)
@@ -47,7 +47,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "${PROFILE_SCHEME}" in
-  OGSDKStoreSafe|OGSDKWebPortalMiniApp|OGSDKWhitelabelCasino|OGSDKQuickSDKShim)
+  OGSDKStoreSafe|OGSDKWebPortalMiniApp)
     ;;
   *)
     echo "ERROR: unsupported profile scheme '${PROFILE_SCHEME}'" >&2

@@ -4,12 +4,12 @@ info:
   version: 1.0.0
   description: >
     Server-to-Server (S2S) transactional outbox contract delivered by OGS Core to Product Backends
-    (sample-game Pilot #1, partner-app, Sample RPG, Sample Arcade). Uses SsrfSafeDialer/SsrfSafeResolver,
+    (game and app backends). Uses SsrfSafeDialer/SsrfSafeResolver,
     Ed25519 signature + HMAC-SHA256 dual-header auth over canonical "<timestamp>.<event_id>.<sha256_hex(body)>",
     ±300s timestamp window, and Idempotency-Key deduplication.
     Revocations, refunds, and chargebacks/disputes flow exclusively through POST /internal/ogs/refund-notice.
 servers:
-  - url: https://game-backend.internal
+  - url: https://partner-backend.your-domain.com
     description: Product Backend Receiver
 paths:
   /internal/ogs/fulfill:
@@ -136,7 +136,7 @@ components:
       type: object
       required: [tenant_id, openid]
       properties:
-        tenant_id: { type: string, description: 'Tenant UUID (required for FORCE RLS in partner-app and tenant scoping in sample-game)' }
+        tenant_id: { type: string, description: 'Tenant identifier for tenant-scoped fulfillment routing' }
         openid: { type: string }
         user_id: { type: string, description: 'Optional local user_id hint when mapped' }
         server_id: { type: string, default: default }
@@ -144,19 +144,19 @@ components:
         content_ref:
           type: string
           maxLength: 64
-          description: 'VarChar(64): drama:<bookId>:ep:<chapterId> | story:<storyId>:ch:<chapterId> | audio:<seriesId>:tr:<trackId> | game:<gameId> | game_iap:<gameId>:<sku> | coin_pack:<goodsSku> | vip:<vipPlanSku>'
+          description: 'VarChar(64): series:<seriesId>:ep:<episodeId> | story:<storyId>:ch:<chapterId> | audio:<seriesId>:tr:<trackId> | game:<gameId> | game_iap:<gameId>:<sku> | coin_pack:<goodsSku> | vip:<vipPlanSku>'
 
     GrantPayload:
       type: object
       required: [currency_code, amount]
       properties:
-        currency_code: { type: string, description: 'Product currency/entitlement code (CHIP, DRAMA_COIN, GEM, KNB, VIP_DAYS)' }
+        currency_code: { type: string, description: 'Product currency/entitlement code (CHIP, DEMO_COIN, GEM, KNB, VIP_DAYS)' }
         amount: { $ref: '#/components/schemas/DecimalAmount' }
         chip_amount:
           type: integer
           format: int64
           minimum: 1
-          description: 'Optional positive int64 chip unit count for sample-game APP_OWNED_LEDGER compatibility (discrete internal game chip count mirroring amount; real settlement money always uses DecimalAmount string in gross_fiat_dec)'
+          description: 'Optional positive int64 discrete game chip unit count for APP_OWNED_LEDGER compatibility (discrete internal game chip count mirroring amount; real settlement money always uses DecimalAmount string in gross_fiat_dec)'
         bonus_amount: { $ref: '#/components/schemas/DecimalAmount', default: '0' }
         bonus_ttl_days: { type: integer, minimum: 0, default: 0 }
         subscription_tier: { type: string }

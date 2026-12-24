@@ -8,11 +8,9 @@ let package = Package(
         .macOS(.v13)
     ],
     products: [
-        // App Store compliant XCFramework target — zero non-store billing or external payment code linked.
+        // App Store compliant XCFramework target — zero non-store billing or external payment bypass code linked.
         .library(name: "OGSDKStoreSafe", targets: ["OGSDKStoreSafe"]),
-        .library(name: "OGSDKWebPortalMiniApp", targets: ["OGSDKWebPortalMiniApp"]),
-        .library(name: "OGSDKWhitelabelCasino", targets: ["OGSDKWhitelabelCasino"]),
-        .library(name: "OGSDKQuickSDKShim", targets: ["OGSDKQuickSDKShim"])
+        .library(name: "OGSDKWebPortalMiniApp", targets: ["OGSDKWebPortalMiniApp"])
     ],
     targets: [
         .target(
@@ -31,17 +29,22 @@ let package = Package(
             path: "Sources/OGSDKWebPortalMiniApp",
             swiftSettings: [.define("OGS_PROFILE_WEB_PORTAL_MINIAPP")]
         ),
-        .target(
-            name: "OGSDKWhitelabelCasino",
-            dependencies: ["OGSDKCore"],
-            path: "Sources/OGSDKWhitelabelCasino",
-            swiftSettings: [.define("OGS_PROFILE_WHITELABEL_CASINO")]
+        .executableTarget(
+            name: "OGSDKVerifyCLI",
+            dependencies: [
+                "OGSDKCore",
+                "OGSDKStoreSafe"
+            ],
+            path: "Sources/OGSDKVerifyCLI"
         ),
-        .target(
-            name: "OGSDKQuickSDKShim",
-            dependencies: ["OGSDKCore"],
-            path: "Sources/OGSDKQuickSDKShim",
-            swiftSettings: [.define("OGS_PROFILE_QUICKSDK_SHIM")]
+        .testTarget(
+            name: "OGSDKTests",
+            dependencies: [
+                "OGSDKCore",
+                "OGSDKStoreSafe",
+                "OGSDKWebPortalMiniApp"
+            ],
+            path: "Tests/OGSDKTests"
         )
     ]
 )

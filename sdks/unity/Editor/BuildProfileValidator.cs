@@ -24,9 +24,7 @@ namespace OgsStudio.Sdk.Editor
         public static readonly string[] AllProfileDefines =
         {
             "OGS_PROFILE_STORE_SAFE",
-            "OGS_PROFILE_WEB_PORTAL_MINIAPP",
-            "OGS_PROFILE_WHITELABEL_CASINO",
-            "OGS_PROFILE_QUICKSDK_SHIM"
+            "OGS_PROFILE_WEB_PORTAL_MINIAPP"
         };
 
         /// <summary>

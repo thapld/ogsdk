@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://schemas.ogs.internal/v1/ota-manifest.schema.json",
+  "$id": "https://docs.demoncip.store/contracts/schemas/ota-manifest.schema.json",
   "title": "OGS OTA Multi-Engine Hot Update Manifest",
   "description": "Validates all 6 OTA bundle_types, compile-time build_profile locks (STORE_SAFE forbids DIRECT_APK), SHA-256 64-hex, size_bytes > 0, rollout_percent 0..100, mandatory prod Ed25519 signature, and zero executable binaries (.dex/.so/.dylib) inside ASSET_PACK_ZIP.",
   "type": "object",
@@ -48,9 +48,7 @@
       "type": "string",
       "enum": [
         "STORE_SAFE",
-        "WEB_PORTAL_MINIAPP",
-        "WHITELABEL_CASINO",
-        "QUICKSDK_SHIM"
+        "WEB_PORTAL_MINIAPP"
       ]
     },
     "version": {

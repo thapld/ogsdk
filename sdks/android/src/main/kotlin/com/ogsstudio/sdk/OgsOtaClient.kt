@@ -328,7 +328,7 @@ private data class ParsedContentRange(
 
 /**
  * Core Android OGSDK.ota client supporting:
- * - Canonical OTA v1 & v2 Ed25519 verification + Legacy Mobile compat signedPlatform & pointer_version anti-replay
+ * - Canonical OTA v1 & v2 Ed25519 verification + legacy mobile compat signedPlatform & pointer_version anti-replay
  * - Mandatory X-OGS-App-Key on canonical GET /v1/ota/manifest
  * - File-streaming resumable downloads (.part, Range, If-Range, Content-Range, hard size cap, jittered backoff)
  * - Real ZIP Central Directory + streaming zip-bomb/symlink/duplicate/undeclared entry validation in applyUpdate

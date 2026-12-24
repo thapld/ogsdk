@@ -5,10 +5,10 @@ info:
   description: >
     Non-invasive OGSDK v1 runtime API (Thin Native SDK contract SSOT) covering all 6 touchpoints:
     (1) Runtime Config & canonical snake_case Assets/i18n/Fonts Manifest,
-    (2) Identity/Auth (EdDSA JWKS, OIDC, Passkey CRUD, Guest, Telegram Mini App, Legacy uid->openid, Multi-Server Roles),
+    (2) Identity/Auth (EdDSA JWKS, OIDC, Passkey CRUD, Guest, Legacy uid->openid, Multi-Server Roles),
     (3) Billing/IAP/Dynamic Checkout Sheet/Orders/Subscriptions,
     (4) Rewarded Ads SSV (GET & POST callbacks, AdMob priority #1),
-    (5) SMS OTP (send & verify) + Telegram Hub + QuickSDK Compatibility Shim (quicksdk.com/doc-1039.html),
+    (5) SMS OTP (send & verify) + Telegram Hub,
     (6) OGS OTA & Multi-Engine Hot Update Core (GET /v1/ota/manifest snake_case, GET /api/v1/mobile/ota/manifest Legacy Mobile camelCase compat, POST /v1/ota/telemetry).
     All monetary values are strictly decimal strings (never JSON numbers).
 servers:
@@ -21,7 +21,6 @@ tags:
   - name: Billing
   - name: AdsSSV
   - name: Messaging
-  - name: QuickSDK
   - name: OTA
 paths:
   /v1/runtime-config:
@@ -329,30 +328,6 @@ paths:
         '404':
           $ref: '#/components/responses/ErrorResponse'
 
-  /v1/auth/telegram/miniapp:
-    post:
-      tags: [Identity]
-      operationId: authTelegramMiniApp
-      summary: 1-Tap Login using Telegram Mini App initData HMAC-SHA256 verification
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [tenant_id, app_id, init_data]
-              properties:
-                tenant_id: { type: string }
-                app_id: { type: string }
-                init_data: { type: string }
-                start_param: { type: string }
-      responses:
-        '200':
-          description: Authenticated session
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/AuthTokenPairResponse' }
-
   /v1/auth/refresh:
     post:
       tags: [Identity]
@@ -373,37 +348,6 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/AuthTokenPairResponse' }
-
-  /v1/auth/legacy/link:
-    post:
-      tags: [Identity]
-      operationId: linkLegacyUID
-      summary: Bind legacy game UID (QuickSDK / existing backend) to canonical OGS openid
-      security: [{ bearerAuth: [] }]
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [app_id, legacy_provider, legacy_uid, proof_token]
-              properties:
-                app_id: { type: string }
-                legacy_provider: { type: string }
-                legacy_uid: { type: string }
-                proof_token: { type: string }
-      responses:
-        '200':
-          description: Legacy UID bound to OGS openid
-          content:
-            application/json:
-              schema:
-                type: object
-                required: [openid, app_id, legacy_uid]
-                properties:
-                  openid: { type: string }
-                  app_id: { type: string }
-                  legacy_uid: { type: string }
 
   /v1/player/role:
     post:
@@ -740,52 +684,6 @@ paths:
                   dispatch_id: { type: string }
                   cooldown_sec: { type: integer }
 
-  /compat/quicksdk/checkUserInfo:
-    get:
-      tags: [QuickSDK]
-      operationId: quickSDKCheckUserInfoGet
-      summary: QuickSDK legacy checkUserInfo compatibility endpoint (quicksdk.com/doc-1039.html)
-      parameters:
-        - name: uid
-          in: query
-          required: true
-          schema: { type: string }
-        - name: token
-          in: query
-          required: true
-          schema: { type: string }
-        - name: product_code
-          in: query
-          required: false
-          schema: { type: string }
-      responses:
-        '200':
-          description: QuickSDK checkUserInfo response
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/QuickSDKCheckUserResponse' }
-    post:
-      tags: [QuickSDK]
-      operationId: quickSDKCheckUserInfoPost
-      summary: QuickSDK legacy checkUserInfo compatibility endpoint (POST form/JSON)
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [uid, token]
-              properties:
-                uid: { type: string }
-                token: { type: string }
-                product_code: { type: string }
-      responses:
-        '200':
-          description: QuickSDK checkUserInfo response
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/QuickSDKCheckUserResponse' }
-
   /v1/ota/manifest:
     get:
       tags: [OTA]
@@ -985,7 +883,7 @@ components:
 
     BuildProfile:
       type: string
-      enum: [STORE_SAFE, WEB_PORTAL_MINIAPP, WHITELABEL_CASINO, QUICKSDK_SHIM]
+      enum: [STORE_SAFE, WEB_PORTAL_MINIAPP]
 
     WalletOwnershipMode:
       type: string
@@ -999,7 +897,7 @@ components:
         content_ref:
           type: string
           maxLength: 64
-          description: 'VarChar(64) content ref: drama:<bookId>:ep:<chapterId> | story:<storyId>:ch:<chapterId> | audio:<seriesId>:tr:<trackId> | game:<gameId> | game_iap:<gameId>:<sku> | coin_pack:<goodsSku> | vip:<vipPlanSku>'
+          description: 'VarChar(64) content ref: series:<seriesId>:ep:<episodeId> | story:<storyId>:ch:<chapterId> | audio:<seriesId>:tr:<trackId> | game:<gameId> | game_iap:<gameId>:<sku> | coin_pack:<goodsSku> | vip:<vipPlanSku>'
 
     RuntimeConfigResponse:
       type: object
@@ -1209,20 +1107,6 @@ components:
         signature: { type: string }
         key_id: { type: string }
         timestamp_unix: { type: integer }
-
-    QuickSDKCheckUserResponse:
-      type: object
-      required: [status, message, data]
-      properties:
-        status: { type: boolean }
-        message: { type: string }
-        data:
-          type: object
-          required: [uid, isGuest, age]
-          properties:
-            uid: { type: string }
-            isGuest: { type: boolean }
-            age: { type: integer, minimum: 0 }
 
     OTAPlatform:
       type: string

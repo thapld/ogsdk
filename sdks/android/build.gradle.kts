@@ -33,26 +33,10 @@ android {
             buildConfigField("String", "OGS_BUILD_PROFILE", "\"WEB_PORTAL_MINIAPP\"")
             buildConfigField("boolean", "OGS_STORE_ONLY_BILLING", "false")
         }
-        create("whitelabelCasino") {
-            dimension = "ogsProfile"
-            buildConfigField("String", "OGS_BUILD_PROFILE", "\"WHITELABEL_CASINO\"")
-            buildConfigField("boolean", "OGS_STORE_ONLY_BILLING", "false")
-        }
-        create("quicksdkShim") {
-            dimension = "ogsProfile"
-            buildConfigField("String", "OGS_BUILD_PROFILE", "\"QUICKSDK_SHIM\"")
-            buildConfigField("boolean", "OGS_STORE_ONLY_BILLING", "false")
-        }
     }
 
     sourceSets {
         getByName("webPortalMiniapp") {
-            java.srcDirs("src/nonStore/kotlin")
-        }
-        getByName("whitelabelCasino") {
-            java.srcDirs("src/nonStore/kotlin")
-        }
-        getByName("quicksdkShim") {
             java.srcDirs("src/nonStore/kotlin")
         }
     }

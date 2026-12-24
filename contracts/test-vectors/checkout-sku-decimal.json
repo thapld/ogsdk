@@ -25,21 +25,21 @@
     "1,000.00"
   ],
   "sku_fixture": {
-    "sku_id": "drama_coin_500_vip",
+    "sku_id": "demo_coin_500_vip",
     "tenant_id": "550e8400-e29b-41d4-a716-446655440000",
-    "app_id": "drama",
+    "app_id": "demo_game",
     "wallet_ownership_mode": "APP_OWNED_LEDGER",
     "product_type": "CONSUMABLE_CURRENCY",
     "settlement": {
       "currency": "VND",
       "price_dec": "100000.0000",
       "store_product_ids": {
-        "apple_product_id": "com.drama.coin500",
-        "google_product_id": "drama_coin_500"
+        "apple_product_id": "com.demo.coin500",
+        "google_product_id": "demo_coin_500"
       }
     },
     "grant_payload": {
-      "currency_code": "DRAMA_COIN",
+      "currency_code": "DEMO_COIN",
       "amount": "500",
       "bonus_amount": "50",
       "bonus_ttl_days": 30

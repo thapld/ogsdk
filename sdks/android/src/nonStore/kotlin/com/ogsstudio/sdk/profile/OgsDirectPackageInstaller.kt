@@ -12,8 +12,8 @@ import com.ogsstudio.sdk.OgsValidationException
 import java.io.File
 
 /**
- * Isolated non-store Android DIRECT_APK installer shared exclusively across
- * non-store flavors (webPortalMiniapp, whitelabelCasino, quicksdkShim) via src/nonStore/kotlin.
+ * Isolated non-store Android DIRECT_APK installer compiled exclusively into the
+ * webPortalMiniapp flavor via src/nonStore/kotlin.
  * Strictly NEVER compiled into main or storeSafe.
  */
 interface OgsAndroidPackageInstallerAdapter {

@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://schemas.ogs.internal/v1/sku-entitlement.schema.json",
+  "$id": "https://docs.demoncip.store/contracts/schemas/sku-entitlement.schema.json",
   "title": "OGS SKU & Two-Layer Entitlement Definition",
   "description": "Maps real-money settlement SKU pricing (strictly decimal strings) to product grant_payload, target_scope, and wallet_ownership_mode.",
   "type": "object",
@@ -95,9 +95,7 @@
         "type": "string",
         "enum": [
           "STORE_SAFE",
-          "WEB_PORTAL_MINIAPP",
-          "WHITELABEL_CASINO",
-          "QUICKSDK_SHIM"
+          "WEB_PORTAL_MINIAPP"
         ]
       }
     }

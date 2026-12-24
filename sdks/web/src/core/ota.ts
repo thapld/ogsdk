@@ -808,7 +808,7 @@ export function validateAssetPackEntries(entryPaths: readonly string[]): void {
 }
 
 /**
- * Normalizes a Legacy Mobile camelCase manifest (GET /api/v1/mobile/ota/manifest)
+ * Normalizes a legacy mobile camelCase manifest (GET /api/v1/mobile/ota/manifest)
  * into the canonical OGSDK v1 snake_case OtaManifestResponse, preserving server-provided
  * signedPlatform (e.g. "all") and canonical v2 fields.
  */
@@ -1301,7 +1301,7 @@ export class OgsOtaClient {
   }
 
   /**
-   * Checks for a new OTA release via GET /v1/ota/manifest (with X-OGS-App-Key) or Legacy Mobile compat route,
+   * Checks for a new OTA release via GET /v1/ota/manifest (with X-OGS-App-Key) or legacy mobile compat route,
    * enforces Cache-Control: no-store, handles 204 No Content, verifies Ed25519 v1/v2 signatures
    * (including signed force_store_update + store_url allowlist + monotonic pointer_version),
    * and enforces build_profile + archive security policies.

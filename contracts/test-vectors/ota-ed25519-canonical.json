@@ -60,9 +60,9 @@
       "expected_ed25519_sig_b64": "2opuXpt+HwNuQNBjDGCllr8B8T1wWD5HShFkzlgqRAs2tEqmMNhMb81PMio/jU5T/+Nxd3Vr9uDOR7Nzz7P7DQ=="
     },
     {
-      "name": "whitelabel_direct_apk_android",
-      "tenant_id": "tnt_wl_alpha",
-      "app_id": "wl-portal",
+      "name": "portal_direct_apk_android",
+      "tenant_id": "tnt_portal_alpha",
+      "app_id": "web-portal",
       "platform": "android",
       "channel": "prod",
       "bundle_type": "DIRECT_APK",
@@ -70,8 +70,8 @@
       "min_native_version": "1.0.0",
       "sha256": "a1b2c3d4e5f60718293a4b5c6d7e8f9011223344556677889900aabbccddeeff",
       "size_bytes": 42991616,
-      "expected_canonical_string": "v1|tnt_wl_alpha|wl-portal|android|prod|DIRECT_APK|3.0.1|1.0.0|a1b2c3d4e5f60718293a4b5c6d7e8f9011223344556677889900aabbccddeeff|42991616",
-      "expected_ed25519_sig_b64": "TL28ulWwGK+6/HwhfNCZMpFAZab5ImJrmTQaRpYUPZXo7dOkIfurSVcGbiEgErBaPOVoPCSkcg18UFEozRIZBg=="
+      "expected_canonical_string": "v1|tnt_portal_alpha|web-portal|android|prod|DIRECT_APK|3.0.1|1.0.0|a1b2c3d4e5f60718293a4b5c6d7e8f9011223344556677889900aabbccddeeff|42991616",
+      "expected_ed25519_sig_b64": "F60pXjEno5VmcBMgsY8sRD3fJTYsRBizLqvcGrIXEbHAKCLcteogt5yhFfFzpy3IhFPsde0yW/oiuC90Zne8CQ=="
     }
   ],
   "tamper_vectors": [

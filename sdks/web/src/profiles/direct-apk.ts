@@ -10,7 +10,7 @@ import {
 
 /**
  * Non-store DIRECT_APK OTA updater isolated strictly outside STORE_SAFE and core bundles.
- * Exported exclusively by WEB_PORTAL_MINIAPP, WHITELABEL_CASINO, and QUICKSDK_SHIM profiles.
+ * Exported exclusively by the WEB_PORTAL_MINIAPP profile.
  */
 export const DIRECT_APK_BUNDLE_TYPE = "DIRECT_APK" as const;
 export const DIRECT_APK_MIME_TYPE = "application/vnd.android.package-archive" as const;

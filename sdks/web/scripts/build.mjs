@@ -968,8 +968,6 @@ function main() {
   const topLevelEntries = [
     ["store-safe", "./profiles/store-safe/index.js"],
     ["web-portal-miniapp", "./profiles/web-portal-miniapp/index.js"],
-    ["whitelabel-casino", "./profiles/whitelabel-casino/index.js"],
-    ["quicksdk-shim", "./profiles/quicksdk-shim/index.js"],
     ["index", "./profiles/web-portal-miniapp/index.js"],
   ];
 
@@ -1019,7 +1017,7 @@ function main() {
   verifyBuildOutputs(storeSafeArtifacts, allJsArtifacts);
 
   console.log(
-    `Built @ogs-studio/ogsdk-web: ${tsFiles.length} ESM modules + .d.ts, 5 top-level entrypoints, ` +
+    `Built @ogs-studio/ogsdk-web: ${tsFiles.length} ESM modules + .d.ts, ${topLevelEntries.length} top-level entrypoints, ` +
       `2 UMD bundles (ogsdk-store-safe.min.js: ${storeSafeUmd.length}B, ogsdk-web.min.js: ${webUmd.length}B), ` +
       `STORE_SAFE audit: 0 violations.`,
   );

@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://schemas.ogs.internal/v1/ads-ssv-callback.schema.json",
+  "$id": "https://docs.demoncip.store/contracts/schemas/ads-ssv-callback.schema.json",
   "title": "OGS Rewarded Ads Server-Side Verification (SSV) Canonical Callback",
   "description": "Normalized SSV verification record for AdMob ECDSA, AppLovin MAX SHA-256, and ironSource/Unity HMAC with UNIQUE(network, ssv_tx_id) anti-replay.",
   "type": "object",

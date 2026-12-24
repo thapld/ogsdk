@@ -419,7 +419,7 @@ namespace OgsStudio.Sdk.Tests
             return new OgsInitOptions
             {
                 BaseUrl = baseUrl,
-                AppId = "arcade-banca",
+                AppId = "sample-arcade",
                 AppKey = "ogs_unity_key_01",
                 TenantId = "tnt_arcade",
                 Version = "1.0.0",
@@ -509,7 +509,7 @@ namespace OgsStudio.Sdk.Tests
             {
                 OnOtaCheckForUpdate = _ =>
                     "{\"ok\":true,\"data\":{\"status\":\"UPDATE_AVAILABLE\",\"signature_verified\":true,\"manifest\":{"
-                    + "\"release_id\":\"rel_mt_42\",\"tenant_id\":\"tnt_arcade\",\"app_id\":\"arcade-banca\","
+                    + "\"release_id\":\"rel_mt_42\",\"tenant_id\":\"tnt_arcade\",\"app_id\":\"sample-arcade\","
                     + "\"platform\":\"unity_android\",\"channel\":\"prod\",\"bundle_type\":\"UNITY_ADDRESSABLES\","
                     + "\"build_profile\":\"STORE_SAFE\",\"version\":\"4.2.0\",\"min_native_version\":\"1.0.0\","
                     + "\"url\":\"https://cdn.ogs.example.com/ota/addr-4.2.0.json\",\"sha256\":\"" + sha + "\","
@@ -544,7 +544,7 @@ namespace OgsStudio.Sdk.Tests
             var restartedClient = new OgsClient(CreateOptions(), new TestStoreSafeProfile(), bridge, new PlayerPrefsOtaStateStore());
             AssertTrue(restartedClient.Ota.LastPointerVersion == 42,
                 $"LastPointerVersion must survive cold restart (expected 42, got {restartedClient.Ota.LastPointerVersion})");
-            AssertTrue(restartedClient.Ota.GetLastPointerVersion("tnt_arcade", "arcade-banca", "prod", OgsOtaBundleTypes.UnityAddressables) == 42,
+            AssertTrue(restartedClient.Ota.GetLastPointerVersion("tnt_arcade", "sample-arcade", "prod", OgsOtaBundleTypes.UnityAddressables) == 42,
                 "Scoped GetLastPointerVersion must survive cold restart");
 
             // 3. Round 3 Finding #4: ApplyUpdateAsync native failure must invoke onRollback on MAIN thread AND clear PlayerPrefs pending marker!
@@ -602,7 +602,7 @@ namespace OgsStudio.Sdk.Tests
                     if (method == "otaCheckForUpdate")
                     {
                         return "{\"ok\":true,\"data\":{\"status\":\"UPDATE_AVAILABLE\",\"signature_verified\":true,\"manifest\":{"
-                            + "\"release_id\":\"rel_wgl_7\",\"tenant_id\":\"tnt_arcade\",\"app_id\":\"arcade-banca\","
+                            + "\"release_id\":\"rel_wgl_7\",\"tenant_id\":\"tnt_arcade\",\"app_id\":\"sample-arcade\","
                             + "\"platform\":\"web\",\"channel\":\"prod\",\"bundle_type\":\"WEB_BUNDLE_ZIP\","
                             + "\"build_profile\":\"STORE_SAFE\",\"version\":\"1.7.0\",\"min_native_version\":\"1.0.0\","
                             + "\"url\":\"https://cdn.ogs.example.com/ota/wgl-1.7.0.zip\",\"sha256\":\"" + sha + "\","
@@ -661,7 +661,7 @@ namespace OgsStudio.Sdk.Tests
             {
                 release_id = "rel_unsigned_prod",
                 tenant_id = "tnt_arcade",
-                app_id = "arcade-banca",
+                app_id = "sample-arcade",
                 platform = "unity_ios",
                 channel = "prod",
                 bundle_type = OgsOtaBundleTypes.UnityAddressables,
@@ -683,7 +683,7 @@ namespace OgsStudio.Sdk.Tests
             {
                 release_id = "rel_forged_prod",
                 tenant_id = "tnt_arcade",
-                app_id = "arcade-banca",
+                app_id = "sample-arcade",
                 platform = "unity_ios",
                 channel = "prod",
                 bundle_type = OgsOtaBundleTypes.UnityAddressables,
@@ -705,7 +705,7 @@ namespace OgsStudio.Sdk.Tests
             string shaOk = new string('c', 64);
             bridge.OnOtaCheckForUpdate = _ =>
                 "{\"ok\":true,\"data\":{\"status\":\"UPDATE_AVAILABLE\",\"signature_verified\":true,\"manifest\":{"
-                + "\"release_id\":\"rel_verified_prod\",\"tenant_id\":\"tnt_arcade\",\"app_id\":\"arcade-banca\","
+                + "\"release_id\":\"rel_verified_prod\",\"tenant_id\":\"tnt_arcade\",\"app_id\":\"sample-arcade\","
                 + "\"platform\":\"unity_ios\",\"channel\":\"prod\",\"bundle_type\":\"UNITY_ADDRESSABLES\","
                 + "\"build_profile\":\"STORE_SAFE\",\"version\":\"2.0.2\",\"min_native_version\":\"1.0.0\","
                 + "\"url\":\"https://cdn.ogs.example.com/ota/addr-2.0.2.json\",\"sha256\":\"" + shaOk + "\","
@@ -734,7 +734,7 @@ namespace OgsStudio.Sdk.Tests
 
             bridge.OnOtaCheckForUpdate = _ =>
                 "{\"ok\":true,\"data\":{\"status\":\"UPDATE_AVAILABLE\",\"signature_verified\":true,\"manifest\":{"
-                + "\"release_id\":\"rel_addr_50\",\"tenant_id\":\"tnt_arcade\",\"app_id\":\"arcade-banca\","
+                + "\"release_id\":\"rel_addr_50\",\"tenant_id\":\"tnt_arcade\",\"app_id\":\"sample-arcade\","
                 + "\"platform\":\"unity_ios\",\"channel\":\"prod\",\"bundle_type\":\"UNITY_ADDRESSABLES\","
                 + "\"build_profile\":\"STORE_SAFE\",\"version\":\"3.0.0\",\"min_native_version\":\"1.0.0\","
                 + "\"url\":\"https://cdn.ogs.example.com/ota/addr-50.json\",\"sha256\":\"" + sha + "\","
@@ -751,7 +751,7 @@ namespace OgsStudio.Sdk.Tests
 
             bridge.OnOtaCheckForUpdate = _ =>
                 "{\"ok\":true,\"data\":{\"status\":\"UPDATE_AVAILABLE\",\"signature_verified\":true,\"manifest\":{"
-                + "\"release_id\":\"rel_pack_3\",\"tenant_id\":\"tnt_arcade\",\"app_id\":\"arcade-banca\","
+                + "\"release_id\":\"rel_pack_3\",\"tenant_id\":\"tnt_arcade\",\"app_id\":\"sample-arcade\","
                 + "\"platform\":\"unity_ios\",\"channel\":\"prod\",\"bundle_type\":\"ASSET_PACK_ZIP\","
                 + "\"build_profile\":\"STORE_SAFE\",\"version\":\"1.1.0\",\"min_native_version\":\"1.0.0\","
                 + "\"url\":\"https://cdn.ogs.example.com/ota/pack-3.zip\",\"sha256\":\"" + sha + "\","
@@ -765,12 +765,12 @@ namespace OgsStudio.Sdk.Tests
                 bundle_version = "1.0.0"
             });
             AssertTrue(packRes.status == "UPDATE_AVAILABLE", "ASSET_PACK_ZIP ptr=3 must NOT be blocked by UNITY_ADDRESSABLES ptr=50");
-            AssertTrue(client.Ota.GetLastPointerVersion("tnt_arcade", "arcade-banca", "prod", OgsOtaBundleTypes.UnityAddressables) == 50, "UNITY_ADDRESSABLES scope must keep ptr=50");
-            AssertTrue(client.Ota.GetLastPointerVersion("tnt_arcade", "arcade-banca", "prod", OgsOtaBundleTypes.AssetPackZip) == 3, "ASSET_PACK_ZIP scope must keep ptr=3");
+            AssertTrue(client.Ota.GetLastPointerVersion("tnt_arcade", "sample-arcade", "prod", OgsOtaBundleTypes.UnityAddressables) == 50, "UNITY_ADDRESSABLES scope must keep ptr=50");
+            AssertTrue(client.Ota.GetLastPointerVersion("tnt_arcade", "sample-arcade", "prod", OgsOtaBundleTypes.AssetPackZip) == 3, "ASSET_PACK_ZIP scope must keep ptr=3");
 
             bridge.OnOtaCheckForUpdate = _ =>
                 "{\"ok\":true,\"data\":{\"status\":\"UPDATE_AVAILABLE\",\"signature_verified\":true,\"manifest\":{"
-                + "\"release_id\":\"rel_pack_2\",\"tenant_id\":\"tnt_arcade\",\"app_id\":\"arcade-banca\","
+                + "\"release_id\":\"rel_pack_2\",\"tenant_id\":\"tnt_arcade\",\"app_id\":\"sample-arcade\","
                 + "\"platform\":\"unity_ios\",\"channel\":\"prod\",\"bundle_type\":\"ASSET_PACK_ZIP\","
                 + "\"build_profile\":\"STORE_SAFE\",\"version\":\"1.0.9\",\"min_native_version\":\"1.0.0\","
                 + "\"url\":\"https://cdn.ogs.example.com/ota/pack-2.zip\",\"sha256\":\"" + sha + "\","

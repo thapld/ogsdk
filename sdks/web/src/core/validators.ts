@@ -228,7 +228,7 @@ export function validateAdSsvCallback(payload: unknown): AdSsvCallbackPayload {
 }
 
 /**
- * 3-tier config merge matching contracts/test-vectors/config-3tier-and-profile.json:
+ * 3-tier config merge (Platform Default -> Tenant Override -> App/Channel Override):
  * Platform Default (optional) -> Tenant/Brand Override -> App/Channel Override.
  */
 export function mergeConfig3Tier<T extends Record<string, unknown>>(
