@@ -1,0 +1,11 @@
+{
+  "name": "OGSDK.StoreSafe",
+  "rootNamespace": "OgsStudio.Sdk.StoreSafe",
+  "references": [
+    "OGSDK.Core"
+  ],
+  "defineConstraints": [
+    "OGS_PROFILE_STORE_SAFE"
+  ],
+  "autoReferenced": true
+}

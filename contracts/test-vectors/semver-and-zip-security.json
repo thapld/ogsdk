@@ -1,0 +1,271 @@
+{
+  "vector_version": "1.0.0",
+  "description": "Shared adversarial zip-slip, Unicode combining-char normalization, hardened executable denylist, HTTPS/store_url allowlist, and SemVer 2.0.0 overflow/edge-case test vectors enforced across Go, Rust, Web TypeScript, Android Kotlin, iOS Swift, and Unity C# SDKs.",
+  "zip_slip_and_unicode_reject_paths": [
+    {
+      "name": "unicode_combining_after_dotdot_slash",
+      "path": "../\u0301evil",
+      "reason": "Path traversal with Unicode combining acute accent (U+0301)"
+    },
+    {
+      "name": "unicode_combining_after_leading_slash",
+      "path": "/\u0301etc/passwd",
+      "reason": "Absolute path with Unicode combining acute accent (U+0301)"
+    },
+    {
+      "name": "dylib_dir_with_unicode_combining_child",
+      "path": "lib.dylib/\u0301x",
+      "reason": "Executable .dylib segment combined with Unicode combining mark"
+    },
+    {
+      "name": "classic_parent_traversal",
+      "path": "../secret.txt",
+      "reason": "Classic zip-slip parent directory traversal"
+    },
+    {
+      "name": "windows_backslash_traversal",
+      "path": "a\\..\\b",
+      "reason": "Windows backslash path traversal"
+    },
+    {
+      "name": "trailing_space_dotdot_segment",
+      "path": "a/.. /b",
+      "reason": "Parent traversal segment disguised with trailing whitespace"
+    },
+    {
+      "name": "nul_byte_injection",
+      "path": "a/\u0000b",
+      "reason": "Embedded NUL control byte"
+    },
+    {
+      "name": "overlong_path_over_512_utf8_bytes",
+      "path": "assets/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png",
+      "reason": "Path exceeds 512 UTF-8 byte ceiling (517 bytes)"
+    }
+  ],
+  "executable_denylist_reject_paths": [
+    {
+      "name": "versioned_shared_object_single",
+      "path": "libfoo.so.1",
+      "reason": "Versioned ELF shared library (.so.<n>)"
+    },
+    {
+      "name": "versioned_shared_object_uppercase_multi",
+      "path": "libbar.SO.2.3",
+      "reason": "Case-insensitive multi-part versioned shared library (.SO.<n>.<m>)"
+    },
+    {
+      "name": "dex_trailing_space_bypass",
+      "path": "a.dex ",
+      "reason": "Dalvik executable disguised with trailing space"
+    },
+    {
+      "name": "dex_trailing_dot_bypass",
+      "path": "a.dex.",
+      "reason": "Dalvik executable disguised with trailing dot"
+    },
+    {
+      "name": "ios_xcframework_segment",
+      "path": "Foo.xcframework/x",
+      "reason": "Apple XCFramework binary bundle segment"
+    },
+    {
+      "name": "android_aar_archive",
+      "path": "sdk.aar",
+      "reason": "Android Archive executable package"
+    },
+    {
+      "name": "android_app_bundle",
+      "path": "app.aab",
+      "reason": "Android App Bundle executable package"
+    },
+    {
+      "name": "android_split_apks",
+      "path": "split.apks",
+      "reason": "Split APK bundle"
+    },
+    {
+      "name": "ios_app_extension_segment",
+      "path": "ext.appex/bin",
+      "reason": "iOS/macOS app extension executable bundle"
+    },
+    {
+      "name": "apple_loadable_bundle_segment",
+      "path": "plugin.bundle/x",
+      "reason": "macOS/iOS loadable CFBundle segment inside asset pack"
+    },
+    {
+      "name": "macho_dylib",
+      "path": "lib.dylib",
+      "reason": "Mach-O dynamic library"
+    },
+    {
+      "name": "apple_framework_segment",
+      "path": "native.framework/bin",
+      "reason": "Apple dynamic framework bundle segment"
+    }
+  ],
+  "safe_asset_pass_paths": [
+    {
+      "name": "i18n_json",
+      "path": "assets/i18n/vi.json"
+    },
+    {
+      "name": "art_webp",
+      "path": "art/hero.webp"
+    },
+    {
+      "name": "font_woff2",
+      "path": "fonts/inter.woff2"
+    },
+    {
+      "name": "audio_ogg",
+      "path": "audio/bgm.ogg"
+    },
+    {
+      "name": "root_catalog_json",
+      "path": "catalog.json"
+    }
+  ],
+  "url_and_store_url_vectors": [
+    {
+      "name": "http_localhost_prefix_spoof_rejected",
+      "url": "http://localhost.evil.com/x",
+      "context": "bundle_or_api",
+      "build_profile": "STORE_SAFE",
+      "expected_allowed": false,
+      "reason": "Non-HTTPS cleartext HTTP URL attempting localhost prefix bypass"
+    },
+    {
+      "name": "http_cdn_bundle_rejected",
+      "url": "http://cdn.example.com/a.zip",
+      "context": "bundle_or_api",
+      "build_profile": "STORE_SAFE",
+      "expected_allowed": false,
+      "reason": "Cleartext HTTP bundle URL is forbidden"
+    },
+    {
+      "name": "apple_app_store_https_allowed",
+      "url": "https://apps.apple.com/app/id123456",
+      "context": "store_url",
+      "build_profile": "STORE_SAFE",
+      "expected_allowed": true,
+      "reason": "Official Apple App Store HTTPS URL"
+    },
+    {
+      "name": "google_play_https_allowed",
+      "url": "https://play.google.com/store/apps/details?id=com.ogs.demo",
+      "context": "store_url",
+      "build_profile": "STORE_SAFE",
+      "expected_allowed": true,
+      "reason": "Official Google Play HTTPS store URL"
+    },
+    {
+      "name": "google_play_market_scheme_allowed",
+      "url": "market://details?id=com.ogs.demo",
+      "context": "store_url",
+      "build_profile": "STORE_SAFE",
+      "expected_allowed": true,
+      "reason": "Official Android Play Store market:// deep link"
+    },
+    {
+      "name": "arbitrary_apk_host_store_url_rejected_in_store_safe",
+      "url": "https://evil.example/app.apk",
+      "context": "store_url",
+      "build_profile": "STORE_SAFE",
+      "expected_allowed": false,
+      "reason": "Untrusted non-store host / APK download forbidden as STORE_SAFE store_url"
+    }
+  ],
+  "semver_valid_comparisons": [
+    {
+      "name": "prerelease_numeric_asc",
+      "a": "1.2.3-alpha.1",
+      "b": "1.2.3-alpha.2",
+      "expected_cmp": -1
+    },
+    {
+      "name": "prerelease_less_than_release",
+      "a": "1.2.3-alpha.2",
+      "b": "1.2.3",
+      "expected_cmp": -1
+    },
+    {
+      "name": "prerelease_1_less_than_release",
+      "a": "1.2.3-alpha.1",
+      "b": "1.2.3",
+      "expected_cmp": -1
+    },
+    {
+      "name": "equal_release",
+      "a": "1.2.3",
+      "b": "1.2.3",
+      "expected_cmp": 0
+    },
+    {
+      "name": "minor_numeric_not_lexicographic",
+      "a": "1.10.0",
+      "b": "1.2.0",
+      "expected_cmp": 1
+    },
+    {
+      "name": "prerelease_alpha_precedence",
+      "a": "2.0.0-rc.1",
+      "b": "2.0.0-beta.11",
+      "expected_cmp": 1
+    },
+    {
+      "name": "numeric_prerelease_less_than_alphanumeric",
+      "a": "1.0.0-1",
+      "b": "1.0.0-alpha",
+      "expected_cmp": -1
+    }
+  ],
+  "semver_invalid_versions": [
+    {
+      "name": "major_uint64_overflow",
+      "version": "999999999999999999999999.0.0",
+      "reason": "Major version overflows 64-bit integer; must return validation error without crashing"
+    },
+    {
+      "name": "minor_uint64_overflow",
+      "version": "0.999999999999999999999999.0",
+      "reason": "Minor version overflows 64-bit integer; must return validation error without crashing"
+    },
+    {
+      "name": "empty_prerelease_after_hyphen",
+      "version": "1.0.0-",
+      "reason": "Empty prerelease tag after hyphen"
+    },
+    {
+      "name": "empty_prerelease_segment_double_dot",
+      "version": "1.0.0-alpha..1",
+      "reason": "Empty prerelease dot-separated segment"
+    },
+    {
+      "name": "leading_zero_numeric_prerelease",
+      "version": "1.0.0-01",
+      "reason": "Leading zero in numeric prerelease identifier"
+    },
+    {
+      "name": "leading_zero_major",
+      "version": "01.0.0",
+      "reason": "Leading zero in major version"
+    },
+    {
+      "name": "missing_patch_component",
+      "version": "1.2",
+      "reason": "Incomplete major.minor version"
+    },
+    {
+      "name": "leading_v_prefix",
+      "version": "v1.0.0",
+      "reason": "Non-canonical leading 'v' prefix"
+    },
+    {
+      "name": "empty_string",
+      "version": "",
+      "reason": "Empty version string"
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "name": "OGSDK.WebPortalMiniApp",
+  "rootNamespace": "OgsStudio.Sdk.WebPortalMiniApp",
+  "references": [
+    "OGSDK.Core"
+  ],
+  "defineConstraints": [
+    "OGS_PROFILE_WEB_PORTAL_MINIAPP"
+  ],
+  "autoReferenced": true
+}

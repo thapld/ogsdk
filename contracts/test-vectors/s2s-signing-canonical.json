@@ -1,0 +1,13 @@
+{
+  "vector_version": "1.0.0",
+  "description": "Shared S2S Outbox canonical signing vector (<timestamp>.<event_id>.<sha256_hex(raw_body)>) for Ed25519 and HMAC-SHA256 verification.",
+  "timestamp": "1766470000",
+  "event_id": "evt_01J9Z8X7W6V5U4T3S2R1Q0P9N8",
+  "key_id": "ogs-ed25519-2026-01",
+  "raw_body": "{\"event_type\":\"FULFILLMENT_GRANTED\",\"gross_fiat_dec\":\"100000.0000\"}",
+  "hmac_secret_utf8": "ogs-golden-vector-hmac-secret-32b",
+  "expected_canonical_prefix": "1766470000.evt_01J9Z8X7W6V5U4T3S2R1Q0P9N8.",
+  "expected_body_sha256_hex": "52ea697258f91693b9bd6a87315ecc0aaa4cd5c3544d8cb5c8955d5a4c4847dd",
+  "expected_canonical_message": "1766470000.evt_01J9Z8X7W6V5U4T3S2R1Q0P9N8.52ea697258f91693b9bd6a87315ecc0aaa4cd5c3544d8cb5c8955d5a4c4847dd",
+  "expected_hmac_sha256_hex": "779e747c65ba3874dd46c5c18bbc16be095c83380bf45f6e0c5d10eb8db74998"
+}

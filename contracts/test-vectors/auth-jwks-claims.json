@@ -1,0 +1,62 @@
+{
+  "vector_version": "1.0.0",
+  "description": "Shared OGSDK v1 Auth/JWKS JWT claims test vectors for Android, iOS, Web, Unity, and OGS Core.",
+  "valid_claims": [
+    {
+      "name": "demo_pilot_player_with_legacy_uid",
+      "claims": {
+        "iss": "https://auth.ogs.internal",
+        "aud": [
+          "ogs-games",
+          "sample-game"
+        ],
+        "sub": "ogs_01J9Z8X7W6V5U4T3S2R1Q0P9N8",
+        "tenant_id": "550e8400-e29b-41d4-a716-446655440000",
+        "app_id": "sample-game",
+        "role": "PLAYER",
+        "sv": 3,
+        "is_guest": false,
+        "age": 21,
+        "legacy_uid": "demo_legacy_9921",
+        "iat": 1766470000,
+        "exp": 1766470900
+      }
+    }
+  ],
+  "invalid_claims": [
+    {
+      "name": "ttl_exceeds_15m",
+      "reason": "exp - iat > 900s",
+      "claims": {
+        "iss": "https://auth.ogs.internal",
+        "aud": [
+          "ogs-games"
+        ],
+        "sub": "ogs_01J9Z8X7W6V5U4T3S2R1Q0P9N8",
+        "tenant_id": "550e8400-e29b-41d4-a716-446655440000",
+        "app_id": "sample-game",
+        "role": "PLAYER",
+        "sv": 1,
+        "iat": 1766470000,
+        "exp": 1766473600
+      }
+    },
+    {
+      "name": "missing_ogs_subject_prefix",
+      "reason": "sub must start with ogs_",
+      "claims": {
+        "iss": "https://auth.ogs.internal",
+        "aud": [
+          "ogs-games"
+        ],
+        "sub": "user_123",
+        "tenant_id": "550e8400-e29b-41d4-a716-446655440000",
+        "app_id": "sample-game",
+        "role": "PLAYER",
+        "sv": 1,
+        "iat": 1766470000,
+        "exp": 1766470900
+      }
+    }
+  ]
+}

@@ -1,0 +1,255 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.ogs.internal/v1/ota-manifest.schema.json",
+  "title": "OGS OTA Multi-Engine Hot Update Manifest",
+  "description": "Validates all 6 OTA bundle_types, compile-time build_profile locks (STORE_SAFE forbids DIRECT_APK), SHA-256 64-hex, size_bytes > 0, rollout_percent 0..100, mandatory prod Ed25519 signature, and zero executable binaries (.dex/.so/.dylib) inside ASSET_PACK_ZIP.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "release_id",
+    "tenant_id",
+    "app_id",
+    "platform",
+    "channel",
+    "bundle_type",
+    "build_profile",
+    "version",
+    "min_native_version",
+    "rollout_percent",
+    "mandatory",
+    "force_store_update",
+    "store_url",
+    "published_at"
+  ],
+  "properties": {
+    "release_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+    "tenant_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+    "app_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+    "platform": {
+      "type": "string",
+      "enum": ["ios", "android", "web", "unity_ios", "unity_android", "all"]
+    },
+    "channel": {
+      "type": "string",
+      "enum": ["dev", "staging", "prod"]
+    },
+    "bundle_type": {
+      "type": "string",
+      "enum": [
+        "WEB_BUNDLE_ZIP",
+        "UNITY_ADDRESSABLES",
+        "COCOS_MANIFEST",
+        "RN_JS_BUNDLE",
+        "ASSET_PACK_ZIP",
+        "DIRECT_APK"
+      ]
+    },
+    "build_profile": {
+      "type": "string",
+      "enum": [
+        "STORE_SAFE",
+        "WEB_PORTAL_MINIAPP",
+        "WHITELABEL_CASINO",
+        "QUICKSDK_SHIM"
+      ]
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$"
+    },
+    "min_native_version": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$"
+    },
+    "url": {
+      "type": "string",
+      "pattern": "^https://.+"
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "size_bytes": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "rollout_percent": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 100
+    },
+    "mandatory": { "type": "boolean" },
+    "force_store_update": { "type": "boolean" },
+    "store_url": { "type": "string", "maxLength": 512 },
+    "release_notes": { "type": "string", "maxLength": 2000 },
+    "signature_version": {
+      "type": "integer",
+      "enum": [1, 2],
+      "description": "Canonical OTA Ed25519 signing version (2 when ed25519_sig_v2_b64 is present, 1 for legacy v1-only signatures)"
+    },
+    "pointer_version": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Monotonically increasing channel pointer version bound into canonical v2 signing for anti-replay protection while supporting deliberate rollbacks"
+    },
+    "ed25519_sig_b64": {
+      "type": "string",
+      "description": "Base64-encoded 64-byte Ed25519 signature over v1|<tenant_id>|<app_id>|<platform>|<channel>|<bundle_type>|<version>|<min_native_version>|<sha256>|<size_bytes>",
+      "pattern": "^[A-Za-z0-9+/]{86}==$"
+    },
+    "ed25519_sig_v2_b64": {
+      "type": "string",
+      "description": "Base64-encoded 64-byte Ed25519 signature over v2|<tenant_id>|<app_id>|<platform>|<channel>|<bundle_type>|<version>|<min_native_version>|<sha256>|<size_bytes>|<force_store_update>|<store_url>|<files_sha256>|<pointer_version>",
+      "pattern": "^[A-Za-z0-9+/]{86}==$"
+    },
+    "ed25519_key_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "files": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "sha256", "size_bytes"],
+        "properties": {
+          "path": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512,
+            "not": {
+              "pattern": "(^/|\\.\\.)"
+            }
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "size_bytes": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "url": {
+            "type": "string",
+            "pattern": "^https://.+"
+          }
+        }
+      }
+    },
+    "published_at": {
+      "type": "string",
+      "format": "date-time"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "build_profile": { "const": "STORE_SAFE" }
+        },
+        "required": ["build_profile"]
+      },
+      "then": {
+        "properties": {
+          "bundle_type": {
+            "not": { "const": "DIRECT_APK" }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "bundle_type": { "const": "DIRECT_APK" }
+        },
+        "required": ["bundle_type"]
+      },
+      "then": {
+        "properties": {
+          "platform": { "const": "android" },
+          "build_profile": {
+            "not": { "const": "STORE_SAFE" }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "force_store_update": { "const": true }
+        },
+        "required": ["force_store_update"]
+      },
+      "then": {
+        "required": ["store_url"],
+        "properties": {
+          "store_url": {
+            "type": "string",
+            "pattern": "^(https://|market://).+",
+            "maxLength": 512
+          },
+          "url": { "not": {} },
+          "sha256": { "not": {} },
+          "size_bytes": { "not": {} },
+          "ed25519_sig_b64": { "not": {} },
+          "files": { "not": {} }
+        }
+      },
+      "else": {
+        "required": ["url", "sha256", "size_bytes"]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "signature_version": { "const": 2 }
+        },
+        "required": ["signature_version"]
+      },
+      "then": {
+        "required": ["ed25519_sig_v2_b64", "ed25519_key_id", "pointer_version"]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "channel": { "const": "prod" },
+          "force_store_update": { "const": false }
+        },
+        "required": ["channel", "force_store_update"]
+      },
+      "then": {
+        "required": ["ed25519_sig_b64", "ed25519_key_id"]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "bundle_type": { "const": "ASSET_PACK_ZIP" }
+        },
+        "required": ["bundle_type"]
+      },
+      "then": {
+        "properties": {
+          "url": {
+            "not": {
+              "pattern": "(\\.([dD][eE][xX]|[sS][oO](\\.[0-9]+)*|[dD][yY][lL][iI][bB]|[dD][lL][lL]|[eE][xX][eE]|[aA][pP][kK][sS]?|[aA][aA][rR]|[aA][aA][bB]|[iI][pP][aA]|[oO][dD][eE][xX]|[vV][dD][eE][xX]|[jJ][aA][rR]|[fF][rR][aA][mM][eE][wW][oO][rR][kK]|[xX][cC][fF][rR][aA][mM][eE][wW][oO][rR][kK]|[aA][pP][pP][eE][xX]|[bB][uU][nN][dD][lL][eE])([ .]*([/?#].*)?)?$)"
+            }
+          },
+          "files": {
+            "items": {
+              "properties": {
+                "path": {
+                  "not": {
+                    "pattern": "(\\.([dD][eE][xX]|[sS][oO](\\.[0-9]+)*|[dD][yY][lL][iI][bB]|[dD][lL][lL]|[eE][xX][eE]|[aA][pP][kK][sS]?|[aA][aA][rR]|[aA][aA][bB]|[iI][pP][aA]|[oO][dD][eE][xX]|[vV][dD][eE][xX]|[jJ][aA][rR]|[fF][rR][aA][mM][eE][wW][oO][rR][kK]|[xX][cC][fF][rR][aA][mM][eE][wW][oO][rR][kK]|[aA][pP][pP][eE][xX]|[bB][uU][nN][dD][lL][eE])[ .]*(/|$))"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

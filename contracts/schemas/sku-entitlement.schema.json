@@ -1,0 +1,105 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.ogs.internal/v1/sku-entitlement.schema.json",
+  "title": "OGS SKU & Two-Layer Entitlement Definition",
+  "description": "Maps real-money settlement SKU pricing (strictly decimal strings) to product grant_payload, target_scope, and wallet_ownership_mode.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "sku_id",
+    "tenant_id",
+    "app_id",
+    "wallet_ownership_mode",
+    "product_type",
+    "settlement",
+    "grant_payload",
+    "target_scope_policy",
+    "allowed_build_profiles"
+  ],
+  "properties": {
+    "sku_id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_.-]{2,63}$"
+    },
+    "tenant_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+    "app_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+    "wallet_ownership_mode": {
+      "type": "string",
+      "enum": ["APP_OWNED_LEDGER", "OGS_MANAGED_WALLET", "EXTERNAL_SEAMLESS"]
+    },
+    "product_type": {
+      "type": "string",
+      "enum": ["CONSUMABLE_CURRENCY", "SUBSCRIPTION", "ENTITLEMENT", "AD_REWARD"]
+    },
+    "settlement": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["currency", "price_dec", "store_product_ids"],
+      "properties": {
+        "currency": {
+          "type": "string",
+          "pattern": "^[A-Z]{3,8}$"
+        },
+        "price_dec": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]{1,8})?$"
+        },
+        "billing_period_iso": {
+          "type": "string",
+          "pattern": "^P([0-9]+[DWMY])+$"
+        },
+        "store_product_ids": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "apple_product_id": { "type": "string" },
+            "google_product_id": { "type": "string" },
+            "google_base_plan_id": { "type": "string" }
+          }
+        }
+      }
+    },
+    "grant_payload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["currency_code", "amount"],
+      "properties": {
+        "currency_code": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "amount": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]{1,8})?$"
+        },
+        "bonus_amount": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]{1,8})?$"
+        },
+        "bonus_ttl_days": { "type": "integer", "minimum": 0 },
+        "subscription_tier": { "type": "string", "maxLength": 64 }
+      }
+    },
+    "target_scope_policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["require_server_id", "require_role_id", "require_content_ref"],
+      "properties": {
+        "require_server_id": { "type": "boolean" },
+        "require_role_id": { "type": "boolean" },
+        "require_content_ref": { "type": "boolean" }
+      }
+    },
+    "allowed_build_profiles": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "enum": [
+          "STORE_SAFE",
+          "WEB_PORTAL_MINIAPP",
+          "WHITELABEL_CASINO",
+          "QUICKSDK_SHIM"
+        ]
+      }
+    }
+  }
+}

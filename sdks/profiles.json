@@ -1,0 +1,67 @@
+{
+  "schema_version": "1.0.0",
+  "profiles": {
+    "STORE_SAFE": {
+      "description": "Apple App Store & Google Play compliant build. Strictly zero casino, gambling, or external payment bypass code, strings, or URLs.",
+      "allowed_payment_plugins": ["APPLE_IAP", "GOOGLE_IAP"],
+      "allowed_features": ["AUTH_OIDC", "PASSKEY", "GUEST", "STORE_IAP", "SUBSCRIPTIONS", "REWARDED_ADS_SSV", "REMOTE_CONFIG", "ASSETS_I18N", "OTA_HOT_UPDATE", "TELEMETRY"]
+    },
+    "WEB_PORTAL_MINIAPP": {
+      "description": "Web/H5, Game Portals, Direct APK/PWA, and Telegram Mini App build with dynamic checkout plugins and OGS_PLATFORM_COIN support.",
+      "allowed_payment_plugins": ["VNPAY", "MOMO", "VIETQR", "STRIPE", "USDT", "SCRATCH_CARD", "OGS_PLATFORM_COIN"],
+      "allowed_features": ["AUTH_OIDC", "PASSKEY", "TELEGRAM_MINIAPP", "SMS_OTP", "GUEST", "DYNAMIC_CHECKOUT", "REWARDED_ADS_SSV", "REMOTE_CONFIG", "ASSETS_I18N", "OTA_HOT_UPDATE", "OTA_DIRECT_APK", "TELEMETRY"]
+    },
+    "WHITELABEL_CASINO": {
+      "description": "Isolated Whitelabel / B2B Casino profile for EXTERNAL_SEAMLESS deployments. Never compiled into STORE_SAFE.",
+      "allowed_payment_plugins": ["EXTERNAL_SEAMLESS", "USDT", "VNPAY", "MOMO", "VIETQR", "OGS_PLATFORM_COIN"],
+      "allowed_features": ["AUTH_OIDC", "SMS_OTP", "TELEGRAM_MINIAPP", "DYNAMIC_CHECKOUT", "EXTERNAL_SEAMLESS", "REMOTE_CONFIG", "ASSETS_I18N", "OTA_HOT_UPDATE", "OTA_DIRECT_APK", "TELEMETRY"]
+    },
+    "QUICKSDK_SHIM": {
+      "description": "Legacy QuickSDK (quicksdk.com/doc-1039.html) compatibility bridge for drop-in pilot migration.",
+      "allowed_payment_plugins": ["APPLE_IAP", "GOOGLE_IAP", "VNPAY", "MOMO", "VIETQR", "OGS_PLATFORM_COIN"],
+      "allowed_features": ["QUICKSDK_COMPAT", "LEGACY_UID_LINK", "MULTI_SERVER_ROLES", "DYNAMIC_CHECKOUT", "REWARDED_ADS_SSV", "REMOTE_CONFIG", "OTA_HOT_UPDATE", "OTA_DIRECT_APK"]
+    }
+  },
+  "store_safe_forbidden_patterns": [
+    "casino",
+    "gambling",
+    "gem76",
+    "seamless_wallet",
+    "external_seamless",
+    "external_payment",
+    "payment_bypass",
+    "ogs_platform_coin",
+    "platform_coin",
+    "vnpay",
+    "momo",
+    "vietqr",
+    "stripe",
+    "redirect_webview",
+    "native_qr",
+    "usdt",
+    "scratch_card",
+    "web_topup",
+    "quicksdk",
+    "direct_apk",
+    "application/vnd.android.package-archive",
+    "install_packages",
+    "apk_sideload",
+    "paypal",
+    "zalopay",
+    "bank_transfer",
+    "webtopup",
+    "jackpot",
+    "sportsbook",
+    "betting"
+  ],
+  "store_safe_scan_paths": [
+    "sdks/android/src/main",
+    "sdks/android/src/storeSafe",
+    "sdks/ios/Sources/OGSDKCore",
+    "sdks/ios/Sources/OGSDKStoreSafe",
+    "sdks/unity/Runtime/Core",
+    "sdks/unity/Runtime/StoreSafe",
+    "sdks/web/src/core",
+    "sdks/web/src/profiles/store-safe"
+  ]
+}

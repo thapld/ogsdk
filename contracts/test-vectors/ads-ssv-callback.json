@@ -1,0 +1,43 @@
+{
+  "vector_version": "1.0.0",
+  "description": "Shared Rewarded Ads SSV canonical callback vectors (Wave 1 Priority #1: Google AdMob SSV).",
+  "valid_callbacks": [
+    {
+      "tenant_id": "550e8400-e29b-41d4-a716-446655440000",
+      "app_id": "drama",
+      "network": "ADMOB",
+      "ssv_tx_id": "admob_tx_01J9Z8X7",
+      "intent_id": "intent_01J9Z8X7W6V5",
+      "openid": "ogs_01J9Z8X7W6V5U4T3S2R1",
+      "placement_id": "unlock_episode_rewarded",
+      "verification_alg": "ECDSA_P256_SHA256",
+      "signature": "MEUCIQDxEXAMPLE_VALID_BASE64URL_SIG",
+      "key_id": "3335741209",
+      "reward_currency_code": "DRAMA_EPISODE_UNLOCK",
+      "reward_amount_dec": "1",
+      "target_scope": {
+        "content_ref": "drama:42:ep:12"
+      },
+      "vn_day": "2026-12-23"
+    }
+  ],
+  "invalid_callbacks": [
+    {
+      "name": "numeric_reward_amount",
+      "payload": {
+        "tenant_id": "550e8400-e29b-41d4-a716-446655440000",
+        "app_id": "drama",
+        "network": "ADMOB",
+        "ssv_tx_id": "admob_tx_bad",
+        "intent_id": "intent_01J9Z8X7W6V5",
+        "openid": "ogs_01J9Z8X7W6V5U4T3S2R1",
+        "placement_id": "unlock_episode_rewarded",
+        "verification_alg": "ECDSA_P256_SHA256",
+        "signature": "MEUCIQDxEXAMPLE_VALID_BASE64URL_SIG",
+        "reward_currency_code": "DRAMA_EPISODE_UNLOCK",
+        "reward_amount_dec": 1.5,
+        "vn_day": "2026-12-23"
+      }
+    }
+  ]
+}

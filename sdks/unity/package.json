@@ -1,0 +1,10 @@
+{
+  "name": "com.ogsstudio.ogsdk",
+  "version": "1.0.0",
+  "displayName": "OGSDK Universal for Unity",
+  "description": "Non-invasive OGSDK v1 Unity C# package with compile-time 4-profile isolation.",
+  "unity": "2022.3",
+  "author": {
+    "name": "OGS Studio"
+  }
+}

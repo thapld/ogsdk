@@ -1,0 +1,301 @@
+openapi: 3.1.0
+info:
+  title: OGS S2S Outbox Fulfillment Contract
+  version: 1.0.0
+  description: >
+    Server-to-Server (S2S) transactional outbox contract delivered by OGS Core to Product Backends
+    (sample-game Pilot #1, partner-app, Sample RPG, Sample Arcade). Uses SsrfSafeDialer/SsrfSafeResolver,
+    Ed25519 signature + HMAC-SHA256 dual-header auth over canonical "<timestamp>.<event_id>.<sha256_hex(body)>",
+    ±300s timestamp window, and Idempotency-Key deduplication.
+    Revocations, refunds, and chargebacks/disputes flow exclusively through POST /internal/ogs/refund-notice.
+servers:
+  - url: https://game-backend.internal
+    description: Product Backend Receiver
+paths:
+  /internal/ogs/fulfill:
+    post:
+      operationId: receiveOGSFulfillment
+      summary: Receive idempotent fulfillment grant or subscription lifecycle update from OGS Outbox
+      parameters:
+        - $ref: '#/components/parameters/SignatureEd25519'
+        - $ref: '#/components/parameters/KeyId'
+        - $ref: '#/components/parameters/SignatureHMAC'
+        - $ref: '#/components/parameters/Timestamp'
+        - $ref: '#/components/parameters/EventId'
+        - $ref: '#/components/parameters/DeliveryAttempt'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/FulfillmentEvent' }
+      responses:
+        '200':
+          description: Fulfillment applied or idempotently replayed (always returns ledger_tx_id)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/FulfillmentAck' }
+        '401':
+          $ref: '#/components/responses/SignatureError'
+        '409':
+          description: Permanent business conflict (do not retry blindly)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/S2SError' }
+
+  /internal/ogs/refund-notice:
+    post:
+      operationId: receiveOGSRefundNotice
+      summary: Receive full/partial refund, dispute/chargeback, or subscription revocation notice for downstream clawback/risk
+      parameters:
+        - $ref: '#/components/parameters/SignatureEd25519'
+        - $ref: '#/components/parameters/KeyId'
+        - $ref: '#/components/parameters/SignatureHMAC'
+        - $ref: '#/components/parameters/Timestamp'
+        - $ref: '#/components/parameters/EventId'
+        - $ref: '#/components/parameters/DeliveryAttempt'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RefundNoticeEvent' }
+      responses:
+        '200':
+          description: Refund/dispute/revocation notice acknowledged idempotently
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/FulfillmentAck' }
+        '401':
+          $ref: '#/components/responses/SignatureError'
+
+components:
+  parameters:
+    SignatureEd25519:
+      name: X-OGS-Signature-Ed25519
+      in: header
+      required: true
+      description: Base64url Ed25519 signature over "<timestamp>.<event_id>.<sha256_hex_raw_body>"
+      schema: { type: string }
+    KeyId:
+      name: X-OGS-Key-Id
+      in: header
+      required: true
+      description: Public key ID matching OGS /.well-known/jwks.json
+      schema: { type: string }
+    SignatureHMAC:
+      name: X-OGS-Signature
+      in: header
+      required: true
+      description: 'Compatibility HMAC-SHA256 over the same canonical "<timestamp>.<event_id>.<sha256_hex_raw_body>": sha256=<hex>'
+      schema: { type: string, pattern: '^sha256=[a-f0-9]{64}$' }
+    Timestamp:
+      name: X-OGS-Timestamp
+      in: header
+      required: true
+      description: Unix epoch seconds (receiver rejects drift > ±300s)
+      schema: { type: string, pattern: '^[0-9]{10,13}$' }
+    EventId:
+      name: X-OGS-Event-Id
+      in: header
+      required: true
+      schema: { type: string, minLength: 8, maxLength: 128 }
+    DeliveryAttempt:
+      name: X-OGS-Delivery-Attempt
+      in: header
+      required: true
+      schema: { type: integer, minimum: 1 }
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema: { type: string, minLength: 8, maxLength: 128 }
+
+  responses:
+    SignatureError:
+      description: Invalid signature or expired timestamp window
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/S2SError' }
+
+  schemas:
+    DecimalAmount:
+      type: string
+      pattern: '^(0|[1-9][0-9]*)(\.[0-9]{1,8})?$'
+
+    MinorUnitsString:
+      type: string
+      description: Optional integer minor units encoded strictly as string (never float/number)
+      pattern: '^(0|[1-9][0-9]*)$'
+
+    WalletOwnershipMode:
+      type: string
+      enum: [APP_OWNED_LEDGER, OGS_MANAGED_WALLET, EXTERNAL_SEAMLESS]
+
+    TargetScope:
+      type: object
+      required: [tenant_id, openid]
+      properties:
+        tenant_id: { type: string, description: 'Tenant UUID (required for FORCE RLS in partner-app and tenant scoping in sample-game)' }
+        openid: { type: string }
+        user_id: { type: string, description: 'Optional local user_id hint when mapped' }
+        server_id: { type: string, default: default }
+        role_id: { type: string }
+        content_ref:
+          type: string
+          maxLength: 64
+          description: 'VarChar(64): drama:<bookId>:ep:<chapterId> | story:<storyId>:ch:<chapterId> | audio:<seriesId>:tr:<trackId> | game:<gameId> | game_iap:<gameId>:<sku> | coin_pack:<goodsSku> | vip:<vipPlanSku>'
+
+    GrantPayload:
+      type: object
+      required: [currency_code, amount]
+      properties:
+        currency_code: { type: string, description: 'Product currency/entitlement code (CHIP, DRAMA_COIN, GEM, KNB, VIP_DAYS)' }
+        amount: { $ref: '#/components/schemas/DecimalAmount' }
+        chip_amount:
+          type: integer
+          format: int64
+          minimum: 1
+          description: 'Optional positive int64 chip unit count for sample-game APP_OWNED_LEDGER compatibility (discrete internal game chip count mirroring amount; real settlement money always uses DecimalAmount string in gross_fiat_dec)'
+        bonus_amount: { $ref: '#/components/schemas/DecimalAmount', default: '0' }
+        bonus_ttl_days: { type: integer, minimum: 0, default: 0 }
+        subscription_tier: { type: string }
+        entitlement_expires_at: { type: string, format: date-time }
+
+    SubscriptionLifecycle:
+      type: object
+      description: Unified subscription state normalized across Apple ASN v2, Google Play RTDN (11 types + oneTime), and Stripe
+      required: [lifecycle_state, provider_subscription_id, has_authoritative_expiry, auto_renew]
+      properties:
+        lifecycle_state:
+          type: string
+          enum: [activate, grace, renew, recover, cancel, expire_or_hold, revoke]
+        provider_subscription_id: { type: string }
+        original_transaction_id: { type: string }
+        linked_purchase_token: { type: string }
+        expires_at: { type: string, format: date-time }
+        has_authoritative_expiry: { type: boolean }
+        auto_renew: { type: boolean }
+
+    FulfillmentEvent:
+      type: object
+      required:
+        - event_id
+        - event_type
+        - tenant_id
+        - app_id
+        - openid
+        - wallet_ownership_mode
+        - target_scope
+        - idempotency_key
+        - source
+        - provider
+        - environment
+        - sku_id
+        - product_type
+        - grant_payload
+        - external_order_id
+        - issued_at
+      properties:
+        event_id: { type: string, description: 'Unique per [tenant_id, provider, event_id]' }
+        event_type:
+          type: string
+          enum:
+            - FULFILLMENT_GRANTED
+            - SUBSCRIPTION_STARTED
+            - SUBSCRIPTION_RENEWED
+            - SUBSCRIPTION_RECOVERED
+            - SUBSCRIPTION_GRACE_PERIOD
+            - SUBSCRIPTION_CANCELED
+            - SUBSCRIPTION_EXPIRED
+        tenant_id: { type: string }
+        app_id: { type: string }
+        openid: { type: string }
+        legacy_uid: { type: string }
+        wallet_ownership_mode: { $ref: '#/components/schemas/WalletOwnershipMode' }
+        target_scope: { $ref: '#/components/schemas/TargetScope' }
+        idempotency_key: { type: string }
+        source:
+          type: string
+          enum: [IAP, SUBSCRIPTION, WEB_TOPUP, REWARDED_AD, PLATFORM_COIN]
+        provider: { type: string, description: 'apple | google | stripe | paypal | momo | vnpay | admob_ssv | ...' }
+        provider_ref: { type: string }
+        provider_payment_ref: { type: string }
+        provider_account_id: { type: string }
+        environment: { type: string, enum: [sandbox, production] }
+        sku_id: { type: string }
+        store_product_id: { type: string }
+        product_type:
+          type: string
+          enum: [CONSUMABLE_CURRENCY, SUBSCRIPTION, ENTITLEMENT, AD_REWARD]
+        grant_payload: { $ref: '#/components/schemas/GrantPayload' }
+        subscription: { $ref: '#/components/schemas/SubscriptionLifecycle' }
+        currency: { type: string, description: 'ISO-4217 or settlement code e.g. VND, USD, USDT (required when source != REWARDED_AD)' }
+        currency_exponent: { type: integer, minimum: 0, maximum: 8 }
+        gross_fiat_dec: { $ref: '#/components/schemas/DecimalAmount' }
+        amount_minor_str: { $ref: '#/components/schemas/MinorUnitsString' }
+        external_order_id: { type: string }
+        ad_event_id: { type: string, description: 'Required when source == REWARDED_AD' }
+        order_no: { type: string, maxLength: 64 }
+        out_order_no: { type: string, maxLength: 64 }
+        extras_params: { type: string }
+        issued_at: { type: string, format: date-time }
+
+    RefundNoticeEvent:
+      type: object
+      required:
+        - event_id
+        - event_type
+        - notice_kind
+        - tenant_id
+        - app_id
+        - openid
+        - idempotency_key
+        - original_external_order_id
+        - provider
+        - currency
+        - refund_amount_dec
+        - is_partial
+        - reason
+        - issued_at
+      properties:
+        event_id: { type: string }
+        event_type:
+          type: string
+          enum: [REFUND, CHARGEBACK, DISPUTE, SUBSCRIPTION_REVOKED]
+        notice_kind:
+          type: string
+          enum: [refund, dispute, revocation]
+        dispute_state:
+          type: string
+          enum: [created, updated, closed, resolved]
+        tenant_id: { type: string }
+        app_id: { type: string }
+        openid: { type: string }
+        idempotency_key: { type: string }
+        original_external_order_id: { type: string }
+        order_no: { type: string, maxLength: 64 }
+        provider: { type: string }
+        provider_ref: { type: string }
+        currency: { type: string }
+        currency_exponent: { type: integer, minimum: 0, maximum: 8 }
+        refund_amount_dec: { $ref: '#/components/schemas/DecimalAmount' }
+        refund_amount_minor_str: { $ref: '#/components/schemas/MinorUnitsString' }
+        is_partial: { type: boolean }
+        reason: { type: string }
+        issued_at: { type: string, format: date-time }
+
+    FulfillmentAck:
+      type: object
+      required: [status, ledger_tx_id]
+      properties:
+        status: { type: string, enum: [OK] }
+        ledger_tx_id: { type: string }
+        idempotent_replay: { type: boolean }
+
+    S2SError:
+      type: object
+      required: [code, message]
+      properties:
+        code: { type: string }
+        message: { type: string }

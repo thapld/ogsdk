@@ -1,0 +1,45 @@
+{
+  "name": "@ogs-studio/ogsdk-web",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "OGSDK Universal TypeScript SDK with strict compile-time 4-profile entrypoints (ESM + UMD compatible).",
+  "sideEffects": false,
+  "main": "./dist/umd/ogsdk-web.min.js",
+  "module": "./dist/esm/index.js",
+  "types": "./dist/esm/index.d.ts",
+  "scripts": {
+    "build": "node scripts/build.mjs"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/esm/index.d.ts",
+      "import": "./dist/esm/index.js",
+      "require": "./dist/umd/ogsdk-web.min.js"
+    },
+    "./core": {
+      "types": "./dist/esm/core/index.d.ts",
+      "import": "./dist/esm/core/index.js"
+    },
+    "./store-safe": {
+      "types": "./dist/esm/profiles/store-safe/index.d.ts",
+      "import": "./dist/esm/profiles/store-safe/index.js"
+    },
+    "./web-portal-miniapp": {
+      "types": "./dist/esm/profiles/web-portal-miniapp/index.d.ts",
+      "import": "./dist/esm/profiles/web-portal-miniapp/index.js"
+    },
+    "./whitelabel-casino": {
+      "types": "./dist/esm/profiles/whitelabel-casino/index.d.ts",
+      "import": "./dist/esm/profiles/whitelabel-casino/index.js"
+    },
+    "./quicksdk-shim": {
+      "types": "./dist/esm/profiles/quicksdk-shim/index.d.ts",
+      "import": "./dist/esm/profiles/quicksdk-shim/index.js"
+    }
+  },
+  "files": [
+    "dist/",
+    "src/",
+    "package.json"
+  ]
+}

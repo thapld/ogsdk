@@ -1,0 +1,887 @@
+import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
+
+// MARK: - Unity iOS C-ABI Bridge State & Profile Registry (0 non-store tokens in OGSDKCore)
+
+public typealias OGSUnityProfileMethodHandler = @Sendable (
+    _ sdk: OGSDK,
+    _ methodName: String,
+    _ payload: [String: OGSJSONValue],
+    _ idempotencyKey: String?
+) async throws -> OGSJSONValue
+
+public typealias OGSUnityCreateOrderHandler = @Sendable (
+    _ sdk: OGSDK,
+    _ payload: [String: OGSJSONValue],
+    _ idempotencyKey: String?
+) async throws -> OGSBillingOrderResponse
+
+public typealias OGSUnityOtaApplyHandler = @Sendable (
+    _ manifest: OGSOTAManifest,
+    _ bundleData: Data
+) async throws -> Void
+
+private struct BuiltInStoreSafeBridgeAdapter: OgsBillingAdapter {
+    let buildProfile = "STORE_SAFE"
+    let allowedProviders = ["APPLE_IAP"]
+}
+
+public final class OGSUnityBridgeRuntime: @unchecked Sendable {
+    public static let shared = OGSUnityBridgeRuntime()
+
+    private let lock = NSLock()
+    private var activeSdk: OGSDK?
+    private var initError: OGSSdkError?
+    private var registeredAdapters: [String: OgsBillingAdapter] = [
+        "STORE_SAFE": BuiltInStoreSafeBridgeAdapter()
+    ]
+    private var profileMethodHandlers: [String: OGSUnityProfileMethodHandler] = [:]
+    private var createOrderHandlers: [String: OGSUnityCreateOrderHandler] = [:]
+    private var transportOverride: OGSHttpTransport?
+    private var sessionStoreOverride: OGSSessionStore?
+    private var otaStateStoreOverride: OGSOTAStateStore?
+    private var otaApplyHandler: OGSUnityOtaApplyHandler?
+    private var lastCheckedManifest: OGSOTAManifest?
+    private var downloadedBundles: [String: (manifest: OGSOTAManifest, data: Data)] = [:]
+
+    private init() {}
+
+    public func registerAdapter(
+        _ adapter: OgsBillingAdapter,
+        createOrderHandler: OGSUnityCreateOrderHandler? = nil,
+        profileMethodHandler: OGSUnityProfileMethodHandler? = nil
+    ) {
+        lock.lock()
+        defer { lock.unlock() }
+        registeredAdapters[adapter.buildProfile] = adapter
+        if let createOrderHandler {
+            createOrderHandlers[adapter.buildProfile] = createOrderHandler
+        }
+        if let profileMethodHandler {
+            profileMethodHandlers[adapter.buildProfile] = profileMethodHandler
+        }
+    }
+
+    public func setTransportOverride(_ transport: OGSHttpTransport?) {
+        lock.lock()
+        defer { lock.unlock() }
+        transportOverride = transport
+    }
+
+    public func setSessionStoreOverride(_ store: OGSSessionStore?) {
+        lock.lock()
+        defer { lock.unlock() }
+        sessionStoreOverride = store
+    }
+
+    public func setOtaStateStoreOverride(_ store: OGSOTAStateStore?) {
+        lock.lock()
+        defer { lock.unlock() }
+        otaStateStoreOverride = store
+    }
+
+    public func setOtaApplyHandler(_ handler: OGSUnityOtaApplyHandler?) {
+        lock.lock()
+        defer { lock.unlock() }
+        otaApplyHandler = handler
+    }
+
+    public func reset() {
+        lock.lock()
+        defer { lock.unlock() }
+        activeSdk = nil
+        initError = nil
+        transportOverride = nil
+        sessionStoreOverride = nil
+        otaStateStoreOverride = nil
+        otaApplyHandler = nil
+        lastCheckedManifest = nil
+        downloadedBundles.removeAll()
+        registeredAdapters = ["STORE_SAFE": BuiltInStoreSafeBridgeAdapter()]
+        profileMethodHandlers.removeAll()
+        createOrderHandlers.removeAll()
+    }
+
+    fileprivate func requireSDK() throws -> OGSDK {
+        lock.lock()
+        defer { lock.unlock() }
+        if let sdk = activeSdk {
+            return sdk
+        }
+        if let err = initError {
+            throw err
+        }
+        throw OGSSdkError.validation("OGSDK iOS bridge is not initialized. Call ogsdk_ios_initialize first.")
+    }
+
+    fileprivate func initialize(request: [String: OGSJSONValue]) throws -> OGSJSONValue {
+        let profile = stringField(request, "build_profile", "buildProfile") ?? "STORE_SAFE"
+        let baseUrl = stringField(request, "base_url", "baseUrl") ?? "https://api.ogs.example.com"
+        guard let appId = stringField(request, "app_id", "appId"), !appId.isEmpty else {
+            throw OGSSdkError.validation("app_id is required for ogsdk_ios_initialize.")
+        }
+        let appKey = stringField(request, "app_key", "appKey") ?? ""
+        let tenantId = stringField(request, "tenant_id", "tenantId") ?? ""
+        let tenantHint = stringField(request, "tenant_hint", "tenantHint") ?? ""
+        let locale = stringField(request, "locale") ?? "en"
+        let version = stringField(request, "version", "native_version", "nativeVersion") ?? "1.0.0"
+        let initialBundleVersion = stringField(request, "initial_bundle_version", "initialBundleVersion")
+        let allowInsecureLocalhost = boolField(request, "allow_insecure_localhost", "allowInsecureLocalhost") ?? false
+        let timeoutSeconds = doubleField(request, "timeout_seconds", "timeoutSeconds") ?? 10.0
+        let watchdogTimeout = doubleField(request, "ota_watchdog_timeout_seconds", "otaWatchdogTimeoutSeconds")
+            ?? OGSOTAWatchdog.defaultTimeoutSeconds
+        let otaDefaultKey = stringField(request, "ota_default_public_key_b64", "otaDefaultPublicKeyB64")
+        var otaPublicKeys: [String: String] = [:]
+        if let keysObj = (request["ota_public_keys"] ?? request["otaPublicKeys"])?.objectValue {
+            for (k, v) in keysObj {
+                if let s = v.stringValue {
+                    otaPublicKeys[k] = s
+                }
+            }
+        }
+
+        let (adapter, transport, sessionStore, otaStore): (
+            OgsBillingAdapter?, OGSHttpTransport?, OGSSessionStore?, OGSOTAStateStore?
+        ) = lock.withLock {
+            (registeredAdapters[profile], transportOverride, sessionStoreOverride, otaStateStoreOverride)
+        }
+
+        guard let resolvedAdapter = adapter else {
+            let err = OGSSdkError.policyDenied(
+                "Build profile '\(profile)' is not permitted or not linked in this iOS binary."
+            )
+            lock.withLock {
+                activeSdk = nil
+                initError = err
+            }
+            throw err
+        }
+
+        let config = OGSConfig(
+            baseUrl: baseUrl,
+            appId: appId,
+            appKey: appKey,
+            tenantId: tenantId,
+            tenantHint: tenantHint,
+            locale: locale,
+            version: version,
+            initialBundleVersion: initialBundleVersion,
+            allowInsecureLocalhost: allowInsecureLocalhost,
+            timeoutSeconds: timeoutSeconds,
+            otaPublicKeys: otaPublicKeys,
+            otaDefaultPublicKeyB64: otaDefaultKey,
+            otaWatchdogTimeoutSeconds: watchdogTimeout,
+            otaStateStore: otaStore
+        )
+
+        do {
+            let sdk = try OGSDK(
+                config: config,
+                adapter: resolvedAdapter,
+                transport: transport,
+                sessionStore: sessionStore ?? OGSInMemorySessionStore(),
+                otaStateStore: otaStore
+            )
+            lock.withLock {
+                activeSdk = sdk
+                initError = nil
+                lastCheckedManifest = nil
+                downloadedBundles.removeAll()
+            }
+            return .object([
+                "initialized": .bool(true),
+                "build_profile": .string(sdk.buildProfile),
+                "allowed_providers": .array(sdk.allowedProviders.map { .string($0) }),
+                "allowed_ota_bundle_types": .array(sdk.allowedOtaBundleTypes.map { .string($0) })
+            ])
+        } catch let err as OGSSdkError {
+            lock.withLock {
+                activeSdk = nil
+                initError = err
+            }
+            throw err
+        }
+    }
+
+    fileprivate func createOrderHandler(for buildProfile: String) -> OGSUnityCreateOrderHandler? {
+        lock.withLock { createOrderHandlers[buildProfile] }
+    }
+
+    fileprivate func profileMethodHandler(for buildProfile: String) -> OGSUnityProfileMethodHandler? {
+        lock.withLock { profileMethodHandlers[buildProfile] }
+    }
+
+    fileprivate func setLastCheckedManifest(_ manifest: OGSOTAManifest) {
+        lock.withLock { lastCheckedManifest = manifest }
+    }
+
+    fileprivate func getLastCheckedManifest() -> OGSOTAManifest? {
+        lock.withLock { lastCheckedManifest }
+    }
+
+    fileprivate func storeDownloadedBundle(manifest: OGSOTAManifest, data: Data) {
+        lock.withLock { downloadedBundles[manifest.releaseId] = (manifest, data) }
+    }
+
+    fileprivate func takeDownloadedBundle(releaseId: String) -> (manifest: OGSOTAManifest, data: Data)? {
+        lock.withLock { downloadedBundles[releaseId] }
+    }
+
+    fileprivate func getOtaApplyHandler() -> OGSUnityOtaApplyHandler? {
+        lock.withLock { otaApplyHandler }
+    }
+}
+
+// MARK: - Synchronous Async Bridge & JSON Envelope Helpers
+
+private final class SyncResultBox<T: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var result: Result<T, Error>?
+
+    func set(_ value: Result<T, Error>) {
+        lock.lock()
+        result = value
+        lock.unlock()
+    }
+
+    func get() -> Result<T, Error> {
+        lock.lock()
+        defer { lock.unlock() }
+        return result ?? .failure(OGSSdkError.network("Async bridge terminated without result."))
+    }
+}
+
+private func runBlocking<T: Sendable>(_ work: @escaping @Sendable () async throws -> T) throws -> T {
+    let semaphore = DispatchSemaphore(value: 0)
+    let box = SyncResultBox<T>()
+    Task.detached {
+        do {
+            let value = try await work()
+            box.set(.success(value))
+        } catch {
+            box.set(.failure(error))
+        }
+        semaphore.signal()
+    }
+    semaphore.wait()
+    return try box.get().get()
+}
+
+private func allocCString(_ text: String) -> UnsafeMutablePointer<CChar>? {
+    text.withCString { cStr in
+        strdup(cStr)
+    }
+}
+
+private func decodeRequestObject(_ ptr: UnsafePointer<CChar>?) throws -> [String: OGSJSONValue] {
+    guard let ptr else {
+        return [:]
+    }
+    let raw = String(cString: ptr).trimmingCharacters(in: .whitespacesAndNewlines)
+    if raw.isEmpty {
+        return [:]
+    }
+    guard let data = raw.data(using: .utf8) else {
+        throw OGSSdkError.validation("Request JSON is not valid UTF-8.")
+    }
+    let decoded: OGSJSONValue
+    do {
+        decoded = try JSONDecoder().decode(OGSJSONValue.self, from: data)
+    } catch {
+        throw OGSSdkError.validation("Invalid request JSON: \(error.localizedDescription)")
+    }
+    guard case .object(let dict) = decoded else {
+        throw OGSSdkError.validation("Request JSON must be a JSON object.")
+    }
+    return dict
+}
+
+private struct BridgeSuccessEnvelope<Payload: Encodable>: Encodable {
+    let ok: Bool
+    let data: Payload
+}
+
+private func encodeSuccessEnvelope<T: Encodable>(_ dataValue: T) -> UnsafeMutablePointer<CChar>? {
+    do {
+        let encoded = try JSONEncoder().encode(BridgeSuccessEnvelope(ok: true, data: dataValue))
+        guard let str = String(data: encoded, encoding: .utf8) else {
+            return encodeErrorEnvelope(OGSSdkError.validation("Failed to UTF-8 encode response."))
+        }
+        return allocCString(str)
+    } catch {
+        return encodeErrorEnvelope(OGSSdkError.validation("Failed to encode JSON response: \(error.localizedDescription)"))
+    }
+}
+
+private func encodeErrorEnvelope(_ error: Error) -> UnsafeMutablePointer<CChar>? {
+    struct ErrorDetail: Encodable {
+        let code: String
+        let message: String
+        let httpStatus: Int?
+        let requestId: String?
+    }
+    struct ErrorEnvelope: Encodable {
+        let ok: Bool
+        let error: ErrorDetail
+    }
+    let detail: ErrorDetail
+    if let sdkErr = error as? OGSSdkError {
+        if case .api(let payload) = sdkErr {
+            detail = ErrorDetail(
+                code: payload.code,
+                message: payload.message,
+                httpStatus: payload.httpStatus,
+                requestId: payload.requestId
+            )
+        } else {
+            detail = ErrorDetail(
+                code: sdkErr.errorCode,
+                message: sdkErr.errorDescription ?? sdkErr.errorCode,
+                httpStatus: nil,
+                requestId: nil
+            )
+        }
+    } else {
+        detail = ErrorDetail(
+            code: "OGS_INTERNAL_ERROR",
+            message: error.localizedDescription,
+            httpStatus: nil,
+            requestId: nil
+        )
+    }
+    if let encoded = try? JSONEncoder().encode(ErrorEnvelope(ok: false, error: detail)),
+       let str = String(data: encoded, encoding: .utf8) {
+        return allocCString(str)
+    }
+    return allocCString(#"{"ok":false,"error":{"code":"OGS_INTERNAL_ERROR","message":"Encoding failure"}}"#)
+}
+
+private func bridgeCall<T: Encodable & Sendable>(
+    _ requestPtr: UnsafePointer<CChar>?,
+    _ handler: @escaping @Sendable ([String: OGSJSONValue]) async throws -> T
+) -> UnsafeMutablePointer<CChar>? {
+    do {
+        let request = try decodeRequestObject(requestPtr)
+        let result = try runBlocking {
+            try await handler(request)
+        }
+        return encodeSuccessEnvelope(result)
+    } catch {
+        return encodeErrorEnvelope(error)
+    }
+}
+
+private func bridgeSyncCall<T: Encodable>(
+    _ requestPtr: UnsafePointer<CChar>?,
+    _ handler: ([String: OGSJSONValue]) throws -> T
+) -> UnsafeMutablePointer<CChar>? {
+    do {
+        let request = try decodeRequestObject(requestPtr)
+        let result = try handler(request)
+        return encodeSuccessEnvelope(result)
+    } catch {
+        return encodeErrorEnvelope(error)
+    }
+}
+
+// MARK: - Request Field Helpers
+
+private func stringField(_ obj: [String: OGSJSONValue], _ keys: String...) -> String? {
+    for k in keys {
+        if let v = obj[k]?.stringValue {
+            return v
+        }
+    }
+    return nil
+}
+
+private func intField(_ obj: [String: OGSJSONValue], _ keys: String...) -> Int? {
+    for k in keys {
+        if let v = obj[k]?.intValue {
+            return v
+        }
+    }
+    return nil
+}
+
+private func doubleField(_ obj: [String: OGSJSONValue], _ keys: String...) -> Double? {
+    for k in keys {
+        if let v = obj[k]?.doubleValue {
+            return v
+        }
+    }
+    return nil
+}
+
+private func boolField(_ obj: [String: OGSJSONValue], _ keys: String...) -> Bool? {
+    for k in keys {
+        if let v = obj[k]?.boolValue {
+            return v
+        }
+    }
+    return nil
+}
+
+private func targetScopeField(_ obj: [String: OGSJSONValue]) -> OGSTargetScope? {
+    guard let scopeObj = (obj["target_scope"] ?? obj["targetScope"])?.objectValue else {
+        return nil
+    }
+    return OGSTargetScope(
+        serverId: stringField(scopeObj, "server_id", "serverId"),
+        roleId: stringField(scopeObj, "role_id", "roleId"),
+        contentRef: stringField(scopeObj, "content_ref", "contentRef")
+    )
+}
+
+private func decodeModel<T: Decodable>(_ type: T.Type, from value: OGSJSONValue) throws -> T {
+    let raw = try JSONEncoder().encode(value)
+    return try JSONDecoder().decode(T.self, from: raw)
+}
+
+private func toJSONValue<T: Encodable>(_ value: T) throws -> OGSJSONValue {
+    let raw = try JSONEncoder().encode(value)
+    return try JSONDecoder().decode(OGSJSONValue.self, from: raw)
+}
+
+// MARK: - Locked 22 Canonical Unity iOS @_cdecl Exports + Compat Alias + Memory Free
+
+@_cdecl("ogsdk_ios_free_string")
+public func ogsdk_ios_free_string(_ ptr: UnsafeMutablePointer<CChar>?) {
+    if let ptr {
+        free(ptr)
+    }
+}
+
+@_cdecl("ogsdk_ios_initialize")
+public func ogsdk_ios_initialize(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeSyncCall(requestJson) { req in
+        try OGSUnityBridgeRuntime.shared.initialize(request: req)
+    }
+}
+
+@_cdecl("ogsdk_ios_login_guest")
+public func ogsdk_ios_login_guest(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeCall(requestJson) { req in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        guard let deviceIdHash = stringField(req, "device_id_hash", "deviceIdHash") else {
+            throw OGSSdkError.validation("device_id_hash is required.")
+        }
+        let locale = stringField(req, "locale")
+        return try await sdk.auth.loginGuest(deviceIdHash: deviceIdHash, locale: locale)
+    }
+}
+
+@_cdecl("ogsdk_ios_login_oidc")
+public func ogsdk_ios_login_oidc(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeCall(requestJson) { req in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        guard let provider = stringField(req, "provider")?.lowercased(), !provider.isEmpty else {
+            throw OGSSdkError.validation("provider is required.")
+        }
+        guard let idToken = stringField(req, "id_token", "idToken"), !idToken.isEmpty else {
+            throw OGSSdkError.validation("id_token is required.")
+        }
+        let nonce = stringField(req, "nonce")
+        let displayName = stringField(req, "display_name", "displayName")
+        switch provider {
+        case "apple":
+            return try await sdk.auth.loginWithApple(idToken: idToken, nonce: nonce, displayName: displayName)
+        case "google":
+            return try await sdk.auth.loginWithGoogle(idToken: idToken, nonce: nonce, displayName: displayName)
+        default:
+            throw OGSSdkError.validation("Unsupported OIDC provider '\(provider)'.")
+        }
+    }
+}
+
+@_cdecl("ogsdk_ios_refresh_token")
+public func ogsdk_ios_refresh_token(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeCall(requestJson) { req in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        let token = stringField(req, "refresh_token", "refreshToken")
+        return try await sdk.auth.refreshToken(refreshTokenOverride: token)
+    }
+}
+
+@_cdecl("ogsdk_ios_fetch_manifest")
+public func ogsdk_ios_fetch_manifest(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeCall(requestJson) { req in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        guard let gameSlug = stringField(req, "game_slug", "gameSlug"), !gameSlug.isEmpty else {
+            throw OGSSdkError.validation("game_slug is required.")
+        }
+        let locale = stringField(req, "locale")
+        let platform = stringField(req, "platform") ?? "UNITY"
+        let res = try await sdk.manifest.fetchManifest(gameSlug: gameSlug, locale: locale, platform: platform)
+        return res.data
+    }
+}
+
+@_cdecl("ogsdk_ios_fetch_runtime_config")
+public func ogsdk_ios_fetch_runtime_config(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeCall(requestJson) { req in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        let locale = stringField(req, "locale")
+        let platform = stringField(req, "platform") ?? "UNITY_IOS"
+        let res = try await sdk.manifest.fetchRuntimeConfig(platform: platform, locale: locale)
+        return res.data
+    }
+}
+
+@_cdecl("ogsdk_ios_upsert_role")
+public func ogsdk_ios_upsert_role(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeCall(requestJson) { req in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        let role = OGSPlayerRole(
+            appId: stringField(req, "app_id", "appId") ?? sdk.config.appId,
+            serverId: stringField(req, "server_id", "serverId") ?? "default",
+            serverName: stringField(req, "server_name", "serverName") ?? "",
+            roleId: stringField(req, "role_id", "roleId") ?? "",
+            roleName: stringField(req, "role_name", "roleName") ?? "",
+            roleLevel: intField(req, "role_level", "roleLevel") ?? 0,
+            vipLevel: intField(req, "vip_level", "vipLevel")
+        )
+        let recorded = try await sdk.auth.upsertPlayerRole(role)
+        return OGSJSONValue.object(["recorded": .bool(recorded)])
+    }
+}
+
+/// Backward-compatible alias for pre-H4 `IOgsNativeBridge.cs` parity.
+@_cdecl("ogsdk_ios_upsert_player_role")
+public func ogsdk_ios_upsert_player_role(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    ogsdk_ios_upsert_role(requestJson)
+}
+
+@_cdecl("ogsdk_ios_get_checkout_sheet")
+public func ogsdk_ios_get_checkout_sheet(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeCall(requestJson) { req in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        guard let skuId = stringField(req, "sku_id", "skuId"), !skuId.isEmpty else {
+            throw OGSSdkError.validation("sku_id is required.")
+        }
+        guard let countryCode = stringField(req, "country_code", "countryCode"), !countryCode.isEmpty else {
+            throw OGSSdkError.validation("country_code is required.")
+        }
+        return try await sdk.billing.getCheckoutSheet(
+            skuId: skuId,
+            countryCode: countryCode,
+            targetScope: targetScopeField(req)
+        )
+    }
+}
+
+@_cdecl("ogsdk_ios_create_order")
+public func ogsdk_ios_create_order(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeCall(requestJson) { req in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        guard let handler = OGSUnityBridgeRuntime.shared.createOrderHandler(for: sdk.buildProfile) else {
+            throw OGSSdkError.policyDenied(
+                "Order creation via this endpoint is not permitted under build profile '\(sdk.buildProfile)'."
+            )
+        }
+        let idemKey = stringField(req, "idempotency_key", "idempotencyKey")
+        return try await handler(sdk, req, idemKey)
+    }
+}
+
+@_cdecl("ogsdk_ios_verify_iap")
+public func ogsdk_ios_verify_iap(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeCall(requestJson) { req in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        guard let provider = stringField(req, "provider"), !provider.isEmpty else {
+            throw OGSSdkError.validation("provider is required.")
+        }
+        guard let skuId = stringField(req, "sku_id", "skuId"), !skuId.isEmpty else {
+            throw OGSSdkError.validation("sku_id is required.")
+        }
+        guard let productId = stringField(req, "product_id", "productId"), !productId.isEmpty else {
+            throw OGSSdkError.validation("product_id is required.")
+        }
+        guard let idemKey = stringField(req, "idempotency_key", "idempotencyKey"), !idemKey.isEmpty else {
+            throw OGSSdkError.validation("idempotency_key is required.")
+        }
+        let verifyReq = OGSIapVerifyRequest(
+            provider: provider,
+            skuId: skuId,
+            productId: productId,
+            signedTransactionJws: stringField(req, "signed_transaction_jws", "signedTransactionJws"),
+            purchaseToken: stringField(req, "purchase_token", "purchaseToken"),
+            targetScope: targetScopeField(req),
+            outOrderNo: stringField(req, "out_order_no", "outOrderNo"),
+            extrasParams: stringField(req, "extras_params", "extrasParams")
+        )
+        return try await sdk.billing.verifyIap(verifyReq, idempotencyKey: idemKey)
+    }
+}
+
+@_cdecl("ogsdk_ios_create_ad_intent")
+public func ogsdk_ios_create_ad_intent(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeCall(requestJson) { req in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        guard let placementId = stringField(req, "placement_id", "placementId"), !placementId.isEmpty else {
+            throw OGSSdkError.validation("placement_id is required.")
+        }
+        return try await sdk.ads.createAdIntent(
+            placementId: placementId,
+            targetScope: targetScopeField(req)
+        )
+    }
+}
+
+@_cdecl("ogsdk_ios_passkey_register_begin")
+public func ogsdk_ios_passkey_register_begin(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeCall(requestJson) { req in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        let label = stringField(req, "label")
+        return try await sdk.auth.beginPasskeyRegister(label: label)
+    }
+}
+
+@_cdecl("ogsdk_ios_passkey_register_finish")
+public func ogsdk_ios_passkey_register_finish(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeCall(requestJson) { req in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        guard let challengeId = stringField(req, "challenge_id", "challengeId"), !challengeId.isEmpty else {
+            throw OGSSdkError.validation("challenge_id is required.")
+        }
+        guard let credential = req["credential"]?.objectValue else {
+            throw OGSSdkError.validation("credential object is required.")
+        }
+        let label = stringField(req, "label")
+        return try await sdk.auth.finishPasskeyRegister(
+            challengeId: challengeId,
+            credential: credential,
+            label: label
+        )
+    }
+}
+
+@_cdecl("ogsdk_ios_passkey_login_begin")
+public func ogsdk_ios_passkey_login_begin(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeCall(requestJson) { req in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        let username = stringField(req, "username")
+        return try await sdk.auth.beginPasskeyLogin(username: username)
+    }
+}
+
+@_cdecl("ogsdk_ios_passkey_login_finish")
+public func ogsdk_ios_passkey_login_finish(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeCall(requestJson) { req in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        guard let challengeId = stringField(req, "challenge_id", "challengeId"), !challengeId.isEmpty else {
+            throw OGSSdkError.validation("challenge_id is required.")
+        }
+        guard let credential = req["credential"]?.objectValue else {
+            throw OGSSdkError.validation("credential object is required.")
+        }
+        return try await sdk.auth.finishPasskeyLogin(challengeId: challengeId, credential: credential)
+    }
+}
+
+@_cdecl("ogsdk_ios_ota_check_for_update")
+public func ogsdk_ios_ota_check_for_update(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeCall(requestJson) { req in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        let checkReq = OGSOTACheckRequest(
+            platform: stringField(req, "platform") ?? "unity_ios",
+            channel: stringField(req, "channel") ?? "prod",
+            bundleType: stringField(req, "bundle_type", "bundleType") ?? "UNITY_ADDRESSABLES",
+            nativeVersion: stringField(req, "native_version", "nativeVersion") ?? sdk.config.version,
+            bundleVersion: stringField(req, "bundle_version", "bundleVersion") ?? sdk.ota.watchdog.activeVersion,
+            deviceId: stringField(req, "device_id", "deviceId"),
+            openid: stringField(req, "openid"),
+            deviceIdHash: stringField(req, "device_id_hash", "deviceIdHash"),
+            compatLegacyMobile: boolField(req, "compat_legacy_mobile", "compatLegacyMobile") ?? false,
+            requireSignature: boolField(req, "require_signature", "requireSignature") ?? false,
+            keyIdFallback: stringField(req, "key_id_fallback", "keyIdFallback")
+        )
+        let res = try await sdk.ota.checkForUpdate(checkReq)
+        switch res {
+        case .upToDate:
+            return OGSJSONValue.object(["status": .string("UP_TO_DATE")])
+        case .forceStoreUpdate(let manifest, let storeUrl, let signatureVerified):
+            return OGSJSONValue.object([
+                "status": .string("FORCE_STORE_UPDATE"),
+                "store_url": .string(storeUrl),
+                "signature_verified": .bool(signatureVerified),
+                "manifest": try toJSONValue(manifest)
+            ])
+        case .updateAvailable(let manifest, let signatureVerified):
+            OGSUnityBridgeRuntime.shared.setLastCheckedManifest(manifest)
+            return OGSJSONValue.object([
+                "status": .string("UPDATE_AVAILABLE"),
+                "signature_verified": .bool(signatureVerified),
+                "manifest": try toJSONValue(manifest)
+            ])
+        }
+    }
+}
+
+@_cdecl("ogsdk_ios_ota_download_update")
+public func ogsdk_ios_ota_download_update(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeCall(requestJson) { req in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        let manifest: OGSOTAManifest
+        if let manifestVal = req["manifest"] {
+            manifest = try decodeModel(OGSOTAManifest.self, from: manifestVal)
+        } else if let cached = OGSUnityBridgeRuntime.shared.getLastCheckedManifest() {
+            manifest = cached
+        } else {
+            throw OGSSdkError.validation("manifest is required for ogsdk_ios_ota_download_update.")
+        }
+        let partialUrl = stringField(req, "partial_file_path", "partialFilePath").map { URL(fileURLWithPath: $0) }
+        let ifRange = stringField(req, "if_range", "ifRange")
+        let maxRetries = intField(req, "max_retries", "maxRetries") ?? 3
+        let requireSig = boolField(req, "require_signature", "requireSignature") ?? false
+        let existingData = stringField(req, "existing_data_b64", "existingDataB64")
+            .flatMap { Data(base64Encoded: $0) } ?? Data()
+
+        let downloaded = try await sdk.ota.downloadUpdate(
+            manifest,
+            existingData: existingData,
+            partialFileURL: partialUrl,
+            ifRange: ifRange,
+            maxRetries: maxRetries,
+            requireSignature: requireSig
+        )
+        OGSUnityBridgeRuntime.shared.storeDownloadedBundle(manifest: manifest, data: downloaded.data)
+        return OGSJSONValue.object([
+            "release_id": .string(manifest.releaseId),
+            "version": .string(manifest.version),
+            "sha256": .string(downloaded.sha256),
+            "size_bytes": .int(downloaded.data.count),
+            "resumed_from_bytes": .int(Int(downloaded.resumedFromBytes))
+        ])
+    }
+}
+
+@_cdecl("ogsdk_ios_ota_apply_update")
+public func ogsdk_ios_ota_apply_update(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeCall(requestJson) { req in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        let manifest: OGSOTAManifest
+        let bundleData: Data
+
+        if let manifestVal = req["manifest"] {
+            manifest = try decodeModel(OGSOTAManifest.self, from: manifestVal)
+            if let b64 = stringField(req, "bundle_data_b64", "bundleDataB64"),
+               let decoded = Data(base64Encoded: b64) {
+                bundleData = decoded
+            } else if let filePath = stringField(req, "bundle_file_path", "bundleFilePath") {
+                bundleData = try Data(contentsOf: URL(fileURLWithPath: filePath))
+            } else if let cached = OGSUnityBridgeRuntime.shared.takeDownloadedBundle(releaseId: manifest.releaseId) {
+                bundleData = cached.data
+            } else {
+                throw OGSSdkError.validation("bundle_data_b64, bundle_file_path, or downloaded release_id is required.")
+            }
+        } else if let relId = stringField(req, "release_id", "releaseId"),
+                  let cached = OGSUnityBridgeRuntime.shared.takeDownloadedBundle(releaseId: relId) {
+            manifest = cached.manifest
+            bundleData = cached.data
+        } else {
+            throw OGSSdkError.validation("manifest or downloaded release_id is required for ogsdk_ios_ota_apply_update.")
+        }
+
+        let requireSig = boolField(req, "require_signature", "requireSignature") ?? false
+        guard let applyHook = OGSUnityBridgeRuntime.shared.getOtaApplyHandler() else {
+            throw OGSSdkError.validation(
+                "OTA_APPLY_HANDLER_NOT_CONFIGURED: No native OTA apply handler is registered on OGSUnityBridgeRuntime."
+            )
+        }
+        let applyResult = try await sdk.ota.applyUpdate(
+            manifest,
+            bundleData: bundleData,
+            requireSignature: requireSig,
+            apply: applyHook
+        )
+        switch applyResult {
+        case .applied(let version):
+            return OGSJSONValue.object([
+                "status": .string("APPLIED"),
+                "version": .string(version)
+            ])
+        case .deferred(let version, let reason):
+            return OGSJSONValue.object([
+                "status": .string("DEFERRED"),
+                "version": .string(version),
+                "reason": .string(reason)
+            ])
+        }
+    }
+}
+
+@_cdecl("ogsdk_ios_ota_mark_ready")
+public func ogsdk_ios_ota_mark_ready(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeSyncCall(requestJson) { _ in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        let confirmed = sdk.ota.markReady()
+        return OGSJSONValue.object([
+            "confirmed": .bool(confirmed),
+            "active_version": .string(sdk.ota.watchdog.activeVersion),
+            "last_known_good_version": .string(sdk.ota.watchdog.lastKnownGoodVersion),
+            "state": .string(sdk.ota.watchdog.state.rawValue)
+        ])
+    }
+}
+
+@_cdecl("ogsdk_ios_ota_set_apply_blocked")
+public func ogsdk_ios_ota_set_apply_blocked(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeSyncCall(requestJson) { req in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        guard let blocked = boolField(req, "blocked") else {
+            throw OGSSdkError.validation("blocked boolean field is required.")
+        }
+        sdk.ota.setApplyBlocked(blocked)
+        return OGSJSONValue.object(["blocked": .bool(sdk.ota.isApplyBlocked())])
+    }
+}
+
+@_cdecl("ogsdk_ios_ota_report_telemetry")
+public func ogsdk_ios_ota_report_telemetry(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeCall(requestJson) { req in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        let telemetry = try decodeModel(OGSOTATelemetryRequest.self, from: .object(req))
+        let accepted = try await sdk.ota.reportTelemetry(telemetry)
+        return OGSJSONValue.object(["accepted": .bool(accepted)])
+    }
+}
+
+@_cdecl("ogsdk_ios_invoke_profile_method")
+public func ogsdk_ios_invoke_profile_method(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeCall(requestJson) { req in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        guard let methodName = stringField(req, "method_name", "methodName"), !methodName.isEmpty else {
+            throw OGSSdkError.validation("method_name is required.")
+        }
+        let payload = req["payload"]?.objectValue ?? [:]
+        let idemKey = stringField(req, "idempotency_key", "idempotencyKey")
+
+        // Strict fail-closed STORE_SAFE allowlist: only explicitly permitted STORE_SAFE introspection methods
+        // or registered profile handlers for non-store builds may execute.
+        if sdk.buildProfile == "STORE_SAFE" {
+            switch methodName {
+            case "getBuildProfile":
+                return OGSJSONValue.object([
+                    "build_profile": .string(sdk.buildProfile),
+                    "allowed_providers": .array(sdk.allowedProviders.map { .string($0) })
+                ])
+            default:
+                throw OGSSdkError.policyDenied(
+                    "Profile method '\(methodName)' is forbidden under STORE_SAFE build profile."
+                )
+            }
+        }
+
+        guard let handler = OGSUnityBridgeRuntime.shared.profileMethodHandler(for: sdk.buildProfile) else {
+            throw OGSSdkError.policyDenied(
+                "Profile method '\(methodName)' has no registered handler for build profile '\(sdk.buildProfile)'."
+            )
+        }
+        return try await handler(sdk, methodName, payload, idemKey)
+    }
+}

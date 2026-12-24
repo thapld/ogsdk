@@ -1,0 +1,11 @@
+{
+  "name": "OGSDK.Editor",
+  "rootNamespace": "OgsStudio.Sdk.Editor",
+  "references": [
+    "OGSDK.Core"
+  ],
+  "includePlatforms": [
+    "Editor"
+  ],
+  "autoReferenced": true
+}

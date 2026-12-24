@@ -1,0 +1,385 @@
+{
+  "vector_version": "2.0.0",
+  "description": "Shared OGS OTA Ed25519 canonical signing (v1 legacy + v2 hardened), stable SHA-256 canary bucketing, and Legacy Mobile camelCase compatibility golden test vectors for Go, Rust, Kotlin, Swift, Unity C#, and pure-JS Web SDKs (Chrome 83 compatible).",
+  "canonical_format": "v1|<tenant_id>|<app_id>|<platform>|<channel>|<bundle_type>|<version>|<min_native_version>|<sha256>|<size_bytes>",
+  "canonical_format_v2": "v2|<tenant_id>|<app_id>|<platform>|<channel>|<bundle_type>|<version>|<min_native_version>|<sha256>|<size_bytes>|<force_store_update>|<store_url>|<files_sha256>|<pointer_version>",
+  "files_sha256_formula": "SHA-256(join(sort_by_path_asc(files).map(f => f.path + '\\u0000' + f.sha256 + '\\u0000' + f.size_bytes + '\\n')))",
+  "empty_files_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "canary_hash_formula": "uint32_be(SHA-256('v1|<tenant_id>|<app_id>|<channel>|<bundle_type>|<version>|<subject>')[0:4]) % 100 < rollout_percent",
+  "test_signing_key": {
+    "key_id": "ogs-ota-test-ed25519-v1",
+    "public_key_b64": "+OgGcAV9nK2ovrUSEwUZwzJs3LZ3TmFojhSJ/9zFWP4=",
+    "public_key_hex": "f8e80670057d9cada8beb512130519c3326cdcb6774e61688e1489ffdcc558fe"
+  },
+  "test_signing_key_v2": {
+    "key_id": "ogs-ota-test-ed25519-v2",
+    "public_key_b64": "9sDfLlLgaAer0/bFZ7c6wEPVXCPwB4dn7d32ooUnpGg=",
+    "public_key_hex": "f6c0df2e52e06807abd3f6c567b73ac043d55c23f0078767edddf6a28527a468"
+  },
+  "signature_vectors": [
+    {
+      "name": "demo_web_bundle_prod",
+      "tenant_id": "tnt_demo",
+      "app_id": "com.ogs.demo",
+      "platform": "android",
+      "channel": "prod",
+      "bundle_type": "WEB_BUNDLE_ZIP",
+      "version": "0.1.1",
+      "min_native_version": "0.1.0",
+      "sha256": "bb244e3c81a8f20f431131f71c6d6d5bfc25e825c2659fb42ec9325f6c8bb9fd",
+      "size_bytes": 8715104,
+      "expected_canonical_string": "v1|tnt_demo|com.ogs.demo|android|prod|WEB_BUNDLE_ZIP|0.1.1|0.1.0|bb244e3c81a8f20f431131f71c6d6d5bfc25e825c2659fb42ec9325f6c8bb9fd|8715104",
+      "expected_ed25519_sig_b64": "1KS6EMepnKWKgPSbvTXO9v2LUEcybJ2EQKceK6z+jodbI98g0XqFZwoXplo2rygSW+3ABnRm1vAwI7deYY+qAg=="
+    },
+    {
+      "name": "arcade_unity_addressables_prod",
+      "tenant_id": "tnt_arcade",
+      "app_id": "sample-arcade",
+      "platform": "unity_ios",
+      "channel": "prod",
+      "bundle_type": "UNITY_ADDRESSABLES",
+      "version": "2.4.0",
+      "min_native_version": "2.3.0",
+      "sha256": "4e99e8c12de7e01535248d2bac85e732c0f6c5429e123456789abcdef0123456",
+      "size_bytes": 64225280,
+      "expected_canonical_string": "v1|tnt_arcade|sample-arcade|unity_ios|prod|UNITY_ADDRESSABLES|2.4.0|2.3.0|4e99e8c12de7e01535248d2bac85e732c0f6c5429e123456789abcdef0123456|64225280",
+      "expected_ed25519_sig_b64": "dce0z+FhFzTU+RippISBe+LjIdKqCUpuB+/oG8K2ZIvLsv94thkAzcw5/npLQRB8+LBB5gFXerrSm0PgJNquCQ=="
+    },
+    {
+      "name": "demo_asset_pack_store_safe",
+      "tenant_id": "550e8400-e29b-41d4-a716-446655440000",
+      "app_id": "demo_game",
+      "platform": "ios",
+      "channel": "prod",
+      "bundle_type": "ASSET_PACK_ZIP",
+      "version": "1.2.3",
+      "min_native_version": "1.2.0",
+      "sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+      "size_bytes": 15728640,
+      "expected_canonical_string": "v1|550e8400-e29b-41d4-a716-446655440000|demo_game|ios|prod|ASSET_PACK_ZIP|1.2.3|1.2.0|9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08|15728640",
+      "expected_ed25519_sig_b64": "2opuXpt+HwNuQNBjDGCllr8B8T1wWD5HShFkzlgqRAs2tEqmMNhMb81PMio/jU5T/+Nxd3Vr9uDOR7Nzz7P7DQ=="
+    },
+    {
+      "name": "whitelabel_direct_apk_android",
+      "tenant_id": "tnt_wl_alpha",
+      "app_id": "wl-portal",
+      "platform": "android",
+      "channel": "prod",
+      "bundle_type": "DIRECT_APK",
+      "version": "3.0.1",
+      "min_native_version": "1.0.0",
+      "sha256": "a1b2c3d4e5f60718293a4b5c6d7e8f9011223344556677889900aabbccddeeff",
+      "size_bytes": 42991616,
+      "expected_canonical_string": "v1|tnt_wl_alpha|wl-portal|android|prod|DIRECT_APK|3.0.1|1.0.0|a1b2c3d4e5f60718293a4b5c6d7e8f9011223344556677889900aabbccddeeff|42991616",
+      "expected_ed25519_sig_b64": "TL28ulWwGK+6/HwhfNCZMpFAZab5ImJrmTQaRpYUPZXo7dOkIfurSVcGbiEgErBaPOVoPCSkcg18UFEozRIZBg=="
+    }
+  ],
+  "tamper_vectors": [
+    {
+      "name": "cross_app_replay_blocked",
+      "source_vector": "demo_web_bundle_prod",
+      "tampered_canonical_string": "v1|tnt_demo|com.other.app|android|prod|WEB_BUNDLE_ZIP|0.1.1|0.1.0|bb244e3c81a8f20f431131f71c6d6d5bfc25e825c2659fb42ec9325f6c8bb9fd|8715104",
+      "ed25519_sig_b64": "1KS6EMepnKWKgPSbvTXO9v2LUEcybJ2EQKceK6z+jodbI98g0XqFZwoXplo2rygSW+3ABnRm1vAwI7deYY+qAg==",
+      "expected_valid": false
+    },
+    {
+      "name": "cross_tenant_replay_blocked",
+      "source_vector": "demo_web_bundle_prod",
+      "tampered_canonical_string": "v1|tnt_attacker|com.ogs.demo|android|prod|WEB_BUNDLE_ZIP|0.1.1|0.1.0|bb244e3c81a8f20f431131f71c6d6d5bfc25e825c2659fb42ec9325f6c8bb9fd|8715104",
+      "ed25519_sig_b64": "1KS6EMepnKWKgPSbvTXO9v2LUEcybJ2EQKceK6z+jodbI98g0XqFZwoXplo2rygSW+3ABnRm1vAwI7deYY+qAg==",
+      "expected_valid": false
+    },
+    {
+      "name": "tampered_size_bytes_blocked",
+      "source_vector": "demo_web_bundle_prod",
+      "tampered_canonical_string": "v1|tnt_demo|com.ogs.demo|android|prod|WEB_BUNDLE_ZIP|0.1.1|0.1.0|bb244e3c81a8f20f431131f71c6d6d5bfc25e825c2659fb42ec9325f6c8bb9fd|8715105",
+      "ed25519_sig_b64": "1KS6EMepnKWKgPSbvTXO9v2LUEcybJ2EQKceK6z+jodbI98g0XqFZwoXplo2rygSW+3ABnRm1vAwI7deYY+qAg==",
+      "expected_valid": false
+    }
+  ],
+  "signature_v2_vectors": [
+    {
+      "name": "demo_web_bundle_prod_v2",
+      "tenant_id": "tnt_demo",
+      "app_id": "com.ogs.demo",
+      "platform": "android",
+      "channel": "prod",
+      "bundle_type": "WEB_BUNDLE_ZIP",
+      "version": "0.1.1",
+      "min_native_version": "0.1.0",
+      "sha256": "bb244e3c81a8f20f431131f71c6d6d5bfc25e825c2659fb42ec9325f6c8bb9fd",
+      "size_bytes": 8715104,
+      "force_store_update": false,
+      "store_url": "",
+      "files": [],
+      "pointer_version": 1,
+      "expected_files_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "expected_canonical_string": "v2|tnt_demo|com.ogs.demo|android|prod|WEB_BUNDLE_ZIP|0.1.1|0.1.0|bb244e3c81a8f20f431131f71c6d6d5bfc25e825c2659fb42ec9325f6c8bb9fd|8715104|false||e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855|1",
+      "expected_ed25519_sig_b64": "xGvdWy74vBjPSou3wLeJEKcljpPSbzmhq80+Apnt543RZa7Pg3usz548/2i2fMDYATW089Yj4gBWiGkMYif7DA=="
+    },
+    {
+      "name": "demo_force_store_update_v2",
+      "tenant_id": "tnt_demo",
+      "app_id": "com.ogs.demo",
+      "platform": "android",
+      "channel": "prod",
+      "bundle_type": "WEB_BUNDLE_ZIP",
+      "version": "0.2.0",
+      "min_native_version": "0.2.0",
+      "sha256": "",
+      "size_bytes": 0,
+      "force_store_update": true,
+      "store_url": "https://play.google.com/store/apps/details?id=com.ogs.demo",
+      "files": [],
+      "pointer_version": 2,
+      "expected_files_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "expected_canonical_string": "v2|tnt_demo|com.ogs.demo|android|prod|WEB_BUNDLE_ZIP|0.2.0|0.2.0||0|true|https://play.google.com/store/apps/details?id=com.ogs.demo|e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855|2",
+      "expected_ed25519_sig_b64": "N59S/npw0KYIKiVK6dcDFC5S+/RUYRwnZ4PP5SIIhxmppbP6glELtL0s2XTIqByHRUeGHLCdM7meKeqOF1nDCw=="
+    },
+    {
+      "name": "demo_asset_pack_with_files_v2",
+      "tenant_id": "550e8400-e29b-41d4-a716-446655440000",
+      "app_id": "demo_game",
+      "platform": "ios",
+      "channel": "prod",
+      "bundle_type": "ASSET_PACK_ZIP",
+      "version": "1.2.3",
+      "min_native_version": "1.2.0",
+      "sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+      "size_bytes": 15728640,
+      "force_store_update": false,
+      "store_url": "",
+      "files": [
+        {
+          "path": "fonts/inter.woff2",
+          "sha256": "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae",
+          "size_bytes": 81920
+        },
+        {
+          "path": "art/hero.webp",
+          "sha256": "4e99e8c12de7e01535248d2bac85e732c0f6c5429e123456789abcdef0123456",
+          "size_bytes": 245760
+        },
+        {
+          "path": "assets/i18n/vi.json",
+          "sha256": "bb244e3c81a8f20f431131f71c6d6d5bfc25e825c2659fb42ec9325f6c8bb9fd",
+          "size_bytes": 4096
+        }
+      ],
+      "pointer_version": 7,
+      "expected_files_sha256": "1f93dda78cea19de2b801b6ad5ed0b8a16314768149cbc8a894031dec6d8003d",
+      "expected_canonical_string": "v2|550e8400-e29b-41d4-a716-446655440000|demo_game|ios|prod|ASSET_PACK_ZIP|1.2.3|1.2.0|9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08|15728640|false||1f93dda78cea19de2b801b6ad5ed0b8a16314768149cbc8a894031dec6d8003d|7",
+      "expected_ed25519_sig_b64": "KqONXoTOZn/c2w69lbEW5RNYoQkyIZy/p4NZeeqSGt8MDTo+X2uQ7vZWKc9qILdDCtNHq4qg738qzc/duOSJAg=="
+    },
+    {
+      "name": "demo_compat_platform_all_v2",
+      "tenant_id": "tnt_demo",
+      "app_id": "com.ogs.demo",
+      "platform": "all",
+      "channel": "prod",
+      "bundle_type": "WEB_BUNDLE_ZIP",
+      "version": "0.1.2",
+      "min_native_version": "0.1.0",
+      "sha256": "bb244e3c81a8f20f431131f71c6d6d5bfc25e825c2659fb42ec9325f6c8bb9fd",
+      "size_bytes": 9102400,
+      "force_store_update": false,
+      "store_url": "",
+      "files": [],
+      "pointer_version": 4,
+      "expected_files_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "expected_canonical_string": "v2|tnt_demo|com.ogs.demo|all|prod|WEB_BUNDLE_ZIP|0.1.2|0.1.0|bb244e3c81a8f20f431131f71c6d6d5bfc25e825c2659fb42ec9325f6c8bb9fd|9102400|false||e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855|4",
+      "expected_ed25519_sig_b64": "9Tc6NwqZsz6NNXWEid85dvMbkSDNRHUbN2k4inNHldYvv3fJmXTm7RLCFcpOHNz8mnjxQl/uRmR2txu4X7OeCg=="
+    },
+    {
+      "name": "rollback_pointer_version_monotonic_v2",
+      "tenant_id": "tnt_demo",
+      "app_id": "com.ogs.demo",
+      "platform": "android",
+      "channel": "prod",
+      "bundle_type": "WEB_BUNDLE_ZIP",
+      "version": "0.1.0",
+      "min_native_version": "0.1.0",
+      "sha256": "a1b2c3d4e5f60718293a4b5c6d7e8f9011223344556677889900aabbccddeeff",
+      "size_bytes": 8200000,
+      "force_store_update": false,
+      "store_url": "",
+      "files": [],
+      "pointer_version": 5,
+      "expected_files_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "expected_canonical_string": "v2|tnt_demo|com.ogs.demo|android|prod|WEB_BUNDLE_ZIP|0.1.0|0.1.0|a1b2c3d4e5f60718293a4b5c6d7e8f9011223344556677889900aabbccddeeff|8200000|false||e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855|5",
+      "expected_ed25519_sig_b64": "JGidQrj+RqWpgPmMiWtLu+uk4m0vINgI6DUzuzEbnTDfhcuoq75b+DwoqI2vu8XiYVreFfmzCcuRSslgO6oOBw=="
+    }
+  ],
+  "tamper_v2_vectors": [
+    {
+      "name": "tampered_store_url_blocked",
+      "source_vector": "demo_force_store_update_v2",
+      "tampered_canonical_string": "v2|tnt_demo|com.ogs.demo|android|prod|WEB_BUNDLE_ZIP|0.2.0|0.2.0||0|true|https://evil.example/app.apk|e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855|2",
+      "ed25519_sig_b64": "N59S/npw0KYIKiVK6dcDFC5S+/RUYRwnZ4PP5SIIhxmppbP6glELtL0s2XTIqByHRUeGHLCdM7meKeqOF1nDCw==",
+      "expected_valid": false
+    },
+    {
+      "name": "tampered_force_store_update_flag_blocked",
+      "source_vector": "demo_web_bundle_prod_v2",
+      "tampered_canonical_string": "v2|tnt_demo|com.ogs.demo|android|prod|WEB_BUNDLE_ZIP|0.1.1|0.1.0|bb244e3c81a8f20f431131f71c6d6d5bfc25e825c2659fb42ec9325f6c8bb9fd|8715104|true||e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855|1",
+      "ed25519_sig_b64": "xGvdWy74vBjPSou3wLeJEKcljpPSbzmhq80+Apnt543RZa7Pg3usz548/2i2fMDYATW089Yj4gBWiGkMYif7DA==",
+      "expected_valid": false
+    },
+    {
+      "name": "tampered_files_sha256_blocked",
+      "source_vector": "demo_asset_pack_with_files_v2",
+      "tampered_canonical_string": "v2|550e8400-e29b-41d4-a716-446655440000|demo_game|ios|prod|ASSET_PACK_ZIP|1.2.3|1.2.0|9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08|15728640|false||e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855|7",
+      "ed25519_sig_b64": "KqONXoTOZn/c2w69lbEW5RNYoQkyIZy/p4NZeeqSGt8MDTo+X2uQ7vZWKc9qILdDCtNHq4qg738qzc/duOSJAg==",
+      "expected_valid": false
+    },
+    {
+      "name": "tampered_pointer_version_replay_blocked",
+      "source_vector": "rollback_pointer_version_monotonic_v2",
+      "tampered_canonical_string": "v2|tnt_demo|com.ogs.demo|android|prod|WEB_BUNDLE_ZIP|0.1.0|0.1.0|a1b2c3d4e5f60718293a4b5c6d7e8f9011223344556677889900aabbccddeeff|8200000|false||e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855|1",
+      "ed25519_sig_b64": "JGidQrj+RqWpgPmMiWtLu+uk4m0vINgI6DUzuzEbnTDfhcuoq75b+DwoqI2vu8XiYVreFfmzCcuRSslgO6oOBw==",
+      "expected_valid": false
+    },
+    {
+      "name": "tampered_platform_all_vs_android_blocked",
+      "source_vector": "demo_compat_platform_all_v2",
+      "tampered_canonical_string": "v2|tnt_demo|com.ogs.demo|android|prod|WEB_BUNDLE_ZIP|0.1.2|0.1.0|bb244e3c81a8f20f431131f71c6d6d5bfc25e825c2659fb42ec9325f6c8bb9fd|9102400|false||e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855|4",
+      "ed25519_sig_b64": "9Tc6NwqZsz6NNXWEid85dvMbkSDNRHUbN2k4inNHldYvv3fJmXTm7RLCFcpOHNz8mnjxQl/uRmR2txu4X7OeCg==",
+      "expected_valid": false
+    }
+  ],
+  "canary_hash_vectors": [
+    {
+      "name": "canary_device_in_10pct",
+      "tenant_id": "tnt_demo",
+      "app_id": "com.ogs.demo",
+      "channel": "prod",
+      "bundle_type": "WEB_BUNDLE_ZIP",
+      "version": "0.1.1",
+      "subject": "dev_01J9Z8X7W6",
+      "rollout_percent": 10,
+      "expected_hash_input": "v1|tnt_demo|com.ogs.demo|prod|WEB_BUNDLE_ZIP|0.1.1|dev_01J9Z8X7W6",
+      "expected_sha256_hex": "d025858d988dcf371d55762f65570a4bff8108c357c0c89cd3fb62bacaae16be",
+      "expected_bucket": 49,
+      "expected_eligible": false
+    },
+    {
+      "name": "canary_device_in_50pct",
+      "tenant_id": "tnt_demo",
+      "app_id": "com.ogs.demo",
+      "channel": "prod",
+      "bundle_type": "WEB_BUNDLE_ZIP",
+      "version": "0.1.1",
+      "subject": "dev_01J9Z8X7W6",
+      "rollout_percent": 50,
+      "expected_hash_input": "v1|tnt_demo|com.ogs.demo|prod|WEB_BUNDLE_ZIP|0.1.1|dev_01J9Z8X7W6",
+      "expected_sha256_hex": "d025858d988dcf371d55762f65570a4bff8108c357c0c89cd3fb62bacaae16be",
+      "expected_bucket": 49,
+      "expected_eligible": true
+    },
+    {
+      "name": "canary_openid_in_25pct",
+      "tenant_id": "tnt_demo",
+      "app_id": "com.ogs.demo",
+      "channel": "prod",
+      "bundle_type": "WEB_BUNDLE_ZIP",
+      "version": "0.1.1",
+      "subject": "ogs_01JPLAYER42",
+      "rollout_percent": 25,
+      "expected_hash_input": "v1|tnt_demo|com.ogs.demo|prod|WEB_BUNDLE_ZIP|0.1.1|ogs_01JPLAYER42",
+      "expected_sha256_hex": "a9c43b3bbc3ce11e97f204699d7db09f011f60ac73ad3e4ca5c492c5179ebcfa",
+      "expected_bucket": 23,
+      "expected_eligible": true
+    },
+    {
+      "name": "canary_zero_always_false",
+      "tenant_id": "tnt_demo",
+      "app_id": "com.ogs.demo",
+      "channel": "prod",
+      "bundle_type": "WEB_BUNDLE_ZIP",
+      "version": "0.1.1",
+      "subject": "ogs_01JPLAYER42",
+      "rollout_percent": 0,
+      "expected_hash_input": "v1|tnt_demo|com.ogs.demo|prod|WEB_BUNDLE_ZIP|0.1.1|ogs_01JPLAYER42",
+      "expected_sha256_hex": "a9c43b3bbc3ce11e97f204699d7db09f011f60ac73ad3e4ca5c492c5179ebcfa",
+      "expected_bucket": 23,
+      "expected_eligible": false
+    },
+    {
+      "name": "canary_hundred_always_true",
+      "tenant_id": "tnt_demo",
+      "app_id": "com.ogs.demo",
+      "channel": "prod",
+      "bundle_type": "WEB_BUNDLE_ZIP",
+      "version": "0.1.1",
+      "subject": "ogs_01JPLAYER42",
+      "rollout_percent": 100,
+      "expected_hash_input": "v1|tnt_demo|com.ogs.demo|prod|WEB_BUNDLE_ZIP|0.1.1|ogs_01JPLAYER42",
+      "expected_sha256_hex": "a9c43b3bbc3ce11e97f204699d7db09f011f60ac73ad3e4ca5c492c5179ebcfa",
+      "expected_bucket": 23,
+      "expected_eligible": true
+    }
+  ],
+  "demo_ogs_compat_fixture": {
+    "route": "/api/v1/mobile/ota/manifest",
+    "query": {
+      "platform": "android",
+      "nativeVersion": "0.1.0",
+      "bundleVersion": "0.1.0",
+      "channel": "prod"
+    },
+    "expected_headers": {
+      "Cache-Control": "no-store"
+    },
+    "expected_200_body": {
+      "version": "0.1.1",
+      "channel": "prod",
+      "url": "https://cdn.your-domain.com/ota/tnt_demo/com.ogs.demo/prod/demo-ogs-0.1.1.zip",
+      "sha256": "bb244e3c81a8f20f431131f71c6d6d5bfc25e825c2659fb42ec9325f6c8bb9fd",
+      "sizeBytes": 8715104,
+      "minNativeVersion": "0.1.0",
+      "mandatory": false,
+      "forceStoreUpdate": false,
+      "storeUrl": "",
+      "releaseNotesVi": "Cải thiện độ mượt bàn chơi và tối ưu tốc độ tải.",
+      "signature": "1KS6EMepnKWKgPSbvTXO9v2LUEcybJ2EQKceK6z+jodbI98g0XqFZwoXplo2rygSW+3ABnRm1vAwI7deYY+qAg==",
+      "signedPlatform": "android",
+      "pointerVersion": 1,
+      "signatureVersion": 1,
+      "ed25519KeyId": "ogs-ota-test-ed25519-v1",
+      "publishedAt": "2026-12-23T09:00:00.000Z"
+    },
+    "expected_no_update_status": 204,
+    "expected_force_store_update": {
+      "nativeVersion": "0.0.9",
+      "forceStoreUpdate": true,
+      "storeUrl": "https://play.google.com/store/apps/details?id=com.ogs.demo"
+    }
+  },
+  "demo_ogs_compat_v2_all_platform_fixture": {
+    "route": "/api/v1/mobile/ota/manifest",
+    "query": {
+      "platform": "ios",
+      "nativeVersion": "0.1.0",
+      "bundleVersion": "0.1.0",
+      "channel": "prod"
+    },
+    "expected_200_body": {
+      "version": "0.1.2",
+      "channel": "prod",
+      "url": "https://cdn.your-domain.com/ota/tnt_demo/com.ogs.demo/prod/demo-ogs-0.1.2.zip",
+      "sha256": "bb244e3c81a8f20f431131f71c6d6d5bfc25e825c2659fb42ec9325f6c8bb9fd",
+      "sizeBytes": 9102400,
+      "minNativeVersion": "0.1.0",
+      "mandatory": false,
+      "forceStoreUpdate": false,
+      "storeUrl": "",
+      "releaseNotesVi": "Cập nhật đa nền tảng cho iOS và Android.",
+      "signedPlatform": "all",
+      "pointerVersion": 4,
+      "signatureVersion": 2,
+      "ed25519SigV2B64": "9Tc6NwqZsz6NNXWEid85dvMbkSDNRHUbN2k4inNHldYvv3fJmXTm7RLCFcpOHNz8mnjxQl/uRmR2txu4X7OeCg==",
+      "ed25519KeyId": "ogs-ota-test-ed25519-v2",
+      "publishedAt": "2026-12-23T09:00:00.000Z"
+    }
+  }
+}

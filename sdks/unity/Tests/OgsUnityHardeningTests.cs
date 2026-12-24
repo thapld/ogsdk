@@ -1,0 +1,865 @@
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Threading;
+using System.Threading.Tasks;
+
+#if OGS_STANDALONE_CSHARP_TESTS
+namespace UnityEngine
+{
+    public enum RuntimeInitializeLoadType
+    {
+        AfterSceneLoad = 0,
+        BeforeSceneLoad = 1
+    }
+
+    [AttributeUsage(AttributeTargets.Method)]
+    public sealed class RuntimeInitializeOnLoadMethodAttribute : Attribute
+    {
+        public RuntimeInitializeLoadType LoadType { get; }
+        public RuntimeInitializeOnLoadMethodAttribute(RuntimeInitializeLoadType loadType = RuntimeInitializeLoadType.AfterSceneLoad)
+        {
+            LoadType = loadType;
+        }
+    }
+
+    public static class PlayerPrefs
+    {
+        private static readonly Dictionary<string, string> Store = new Dictionary<string, string>(StringComparer.Ordinal);
+        public static int MainThreadId { get; set; } = Thread.CurrentThread.ManagedThreadId;
+        public static bool EnforceMainThread { get; set; } = true;
+
+        private static void AssertMainThread(string op)
+        {
+            if (EnforceMainThread && Thread.CurrentThread.ManagedThreadId != MainThreadId)
+            {
+                throw new InvalidOperationException(
+                    $"PlayerPrefs.{op} called from off-main thread {Thread.CurrentThread.ManagedThreadId} (expected main thread {MainThreadId}).");
+            }
+        }
+
+        public static void DeleteAll()
+        {
+            AssertMainThread("DeleteAll");
+            Store.Clear();
+        }
+
+        public static bool HasKey(string key)
+        {
+            AssertMainThread("HasKey");
+            return Store.ContainsKey(key);
+        }
+
+        public static string GetString(string key, string defaultValue = "")
+        {
+            AssertMainThread("GetString");
+            return Store.TryGetValue(key, out string v) ? v : defaultValue;
+        }
+
+        public static void SetString(string key, string value)
+        {
+            AssertMainThread("SetString");
+            Store[key] = value ?? "";
+        }
+
+        public static void DeleteKey(string key)
+        {
+            AssertMainThread("DeleteKey");
+            Store.Remove(key);
+        }
+
+        public static void Save()
+        {
+            AssertMainThread("Save");
+        }
+    }
+
+    public static class AndroidJNI
+    {
+        private static int _attachCount;
+        private static int _detachCount;
+        public static int AttachCount => Volatile.Read(ref _attachCount);
+        public static int DetachCount => Volatile.Read(ref _detachCount);
+
+        public static void ResetCounts()
+        {
+            Interlocked.Exchange(ref _attachCount, 0);
+            Interlocked.Exchange(ref _detachCount, 0);
+        }
+
+        public static int AttachCurrentThread()
+        {
+            Interlocked.Increment(ref _attachCount);
+            return 0;
+        }
+
+        public static int DetachCurrentThread()
+        {
+            Interlocked.Increment(ref _detachCount);
+            return 0;
+        }
+    }
+
+    public class AndroidJavaObject : IDisposable
+    {
+        public string ClassName { get; }
+        public AndroidJavaObject(string className = "") { ClassName = className; }
+        public T GetStatic<T>(string fieldName) => default;
+        public T Call<T>(string methodName, params object[] args) => default;
+        public void CallStatic(string methodName, params object[] args) { }
+        public T CallStatic<T>(string methodName, params object[] args) => default;
+        public void Dispose() { }
+    }
+
+    public sealed class AndroidJavaClass : AndroidJavaObject
+    {
+        public AndroidJavaClass(string className) : base(className) { }
+    }
+
+    public static class Debug
+    {
+        public static readonly List<string> LoggedErrors = new List<string>();
+        public static void LogError(object message) => LoggedErrors.Add(message?.ToString() ?? "");
+    }
+
+    public class Object
+    {
+        public static void DontDestroyOnLoad(Object target) { }
+    }
+
+    public class Component : Object
+    {
+        public GameObject gameObject { get; internal set; }
+    }
+
+    public class Behaviour : Component { }
+    public class MonoBehaviour : Behaviour { }
+
+    public class GameObject : Object
+    {
+        public string name { get; set; }
+        public GameObject(string name) { this.name = name; }
+        public T AddComponent<T>() where T : Component, new() => new T { gameObject = this };
+    }
+}
+#endif
+
+namespace OgsStudio.Sdk.Tests
+{
+    /// <summary>
+    /// Deterministic single-threaded SynchronizationContext simulating Unity's main thread / WebGL event loop.
+    /// Every posted continuation executes exclusively on the owner thread when pumped.
+    /// </summary>
+    internal sealed class SingleThreadSyncContext : SynchronizationContext
+    {
+        private readonly BlockingCollection<(SendOrPostCallback Callback, object State)> _queue =
+            new BlockingCollection<(SendOrPostCallback, object)>();
+
+        public int MainThreadId { get; } = Thread.CurrentThread.ManagedThreadId;
+        public int PostCount => Volatile.Read(ref _postCount);
+        private int _postCount;
+
+        public override void Post(SendOrPostCallback d, object state)
+        {
+            Interlocked.Increment(ref _postCount);
+            _queue.Add((d, state));
+        }
+
+        public override void Send(SendOrPostCallback d, object state)
+        {
+            if (Thread.CurrentThread.ManagedThreadId == MainThreadId)
+            {
+                d(state);
+                return;
+            }
+            using var done = new ManualResetEventSlim(false);
+            Exception captured = null;
+            Post(_ =>
+            {
+                try { d(state); }
+                catch (Exception ex) { captured = ex; }
+                finally { done.Set(); }
+            }, null);
+            done.Wait();
+            if (captured != null) throw captured;
+        }
+
+        public T RunOnMainThread<T>(Func<Task<T>> asyncFunc, Action<SingleThreadSyncContext> tickAction = null)
+        {
+            SynchronizationContext prev = SynchronizationContext.Current;
+            SynchronizationContext.SetSynchronizationContext(this);
+            try
+            {
+                Task<T> task = asyncFunc();
+                DateTime deadline = DateTime.UtcNow.AddSeconds(5);
+                while (!task.IsCompleted)
+                {
+                    tickAction?.Invoke(this);
+                    if (_queue.TryTake(out var item, 10))
+                    {
+                        item.Callback(item.State);
+                    }
+                    else if (DateTime.UtcNow > deadline)
+                    {
+                        throw new TimeoutException("SingleThreadSyncContext timed out waiting for async task (possible ConfigureAwait(false) deadlock).");
+                    }
+                }
+                while (_queue.TryTake(out var remaining, 0))
+                {
+                    remaining.Callback(remaining.State);
+                }
+                return task.GetAwaiter().GetResult();
+            }
+            finally
+            {
+                SynchronizationContext.SetSynchronizationContext(prev);
+            }
+        }
+    }
+
+    internal sealed class MockNativeBridge : IOgsNativeBridge
+    {
+        public Func<string, string> OnOtaCheckForUpdate { get; set; }
+        public Func<string, string> OnOtaApplyUpdate { get; set; }
+        public Func<string, string> OnOtaMarkReady { get; set; }
+        public Func<string, string> OnOtaReportTelemetry { get; set; }
+        public Func<string, string> OnLoginGuest { get; set; }
+        public int LoginGuestThreadId { get; private set; }
+        public int CheckForUpdateThreadId { get; private set; }
+        public int ApplyUpdateThreadId { get; private set; }
+
+        public string InitializeJson(string requestJson) => "{\"ok\":true,\"data\":{\"initialized\":true,\"build_profile\":\"STORE_SAFE\"}}";
+        public string LoginGuestJson(string requestJson)
+        {
+            LoginGuestThreadId = Thread.CurrentThread.ManagedThreadId;
+            return OnLoginGuest != null
+                ? OnLoginGuest(requestJson)
+                : "{\"ok\":true,\"data\":{\"access_token\":\"jwt.1\",\"refresh_token\":\"refresh_1234567890\",\"token_type\":\"Bearer\",\"expires_in\":900,\"openid\":\"ogs_u_1\"}}";
+        }
+        public string LoginOidcJson(string requestJson) => "{\"ok\":true,\"data\":{}}";
+        public string RefreshTokenJson(string requestJson) => "{\"ok\":true,\"data\":{}}";
+        public string FetchManifestJson(string requestJson) => "{\"ok\":true,\"data\":{}}";
+        public string FetchRuntimeConfigJson(string requestJson) => "{\"ok\":true,\"data\":{}}";
+        public string UpsertRoleJson(string requestJson) => "{\"ok\":true,\"data\":{\"recorded\":true}}";
+        public string GetCheckoutSheetJson(string requestJson) => "{\"ok\":true,\"data\":{}}";
+        public string CreateOrderJson(string requestJson) => "{\"ok\":false,\"error\":{\"code\":\"OGS_PROFILE_POLICY_DENIED\",\"message\":\"forbidden\"}}";
+        public string VerifyIapJson(string requestJson) => "{\"ok\":true,\"data\":{}}";
+        public string CreateAdIntentJson(string requestJson) => "{\"ok\":true,\"data\":{}}";
+        public string PasskeyRegisterBeginJson(string requestJson) => "{\"ok\":true,\"data\":{}}";
+        public string PasskeyRegisterFinishJson(string requestJson) => "{\"ok\":true,\"data\":{}}";
+        public string PasskeyLoginBeginJson(string requestJson) => "{\"ok\":true,\"data\":{}}";
+        public string PasskeyLoginFinishJson(string requestJson) => "{\"ok\":true,\"data\":{}}";
+        public string OtaCheckForUpdateJson(string requestJson)
+        {
+            CheckForUpdateThreadId = Thread.CurrentThread.ManagedThreadId;
+            return OnOtaCheckForUpdate != null
+                ? OnOtaCheckForUpdate(requestJson)
+                : "{\"ok\":true,\"data\":{\"status\":\"UP_TO_DATE\"}}";
+        }
+        public string OtaDownloadUpdateJson(string requestJson) => "{\"ok\":true,\"data\":{\"release_id\":\"rel_1\",\"sha256\":\"" + new string('a', 64) + "\"}}";
+        public string OtaApplyUpdateJson(string requestJson)
+        {
+            ApplyUpdateThreadId = Thread.CurrentThread.ManagedThreadId;
+            return OnOtaApplyUpdate != null
+                ? OnOtaApplyUpdate(requestJson)
+                : "{\"ok\":true,\"data\":{\"status\":\"APPLIED\",\"version\":\"1.2.0\"}}";
+        }
+        public string OtaMarkReadyJson(string requestJson) => OnOtaMarkReady != null ? OnOtaMarkReady(requestJson) : "{\"ok\":true,\"data\":{\"confirmed\":true}}";
+        public string OtaSetApplyBlockedJson(string requestJson) => "{\"ok\":true,\"data\":{\"blocked\":false}}";
+        public string OtaReportTelemetryJson(string requestJson) => OnOtaReportTelemetry != null ? OnOtaReportTelemetry(requestJson) : "{\"ok\":true,\"data\":{\"accepted\":true}}";
+        public string InvokeProfileMethodJson(string requestJson) => "{\"ok\":false,\"error\":{\"code\":\"OGS_PROFILE_POLICY_DENIED\",\"message\":\"forbidden\"}}";
+    }
+
+    /// <summary>
+    /// Simulates Unity WebGL single-threaded Promise/SendMessage bridge:
+    /// resolves TaskCompletionSource directly on the main SynchronizationContext with zero ThreadPool threads.
+    /// </summary>
+    internal sealed class MockWebGlAsyncBridge : IOgsNativeBridge, IOgsAsyncNativeBridge
+    {
+        private readonly Queue<(string RequestId, string ResponseJson)> _pendingResponses =
+            new Queue<(string, string)>();
+
+        public Func<string, string, string> Handler { get; set; }
+
+        public string InitializeJson(string requestJson) => "{\"ok\":true,\"data\":{\"initialized\":true,\"build_profile\":\"STORE_SAFE\"}}";
+
+        public Task<string> InvokeAsync(string methodName, string payloadJson)
+        {
+            string reqId = OgsWebGlCallbackDispatcher.Register(out Task<string> task);
+            string response = Handler != null
+                ? Handler(methodName, payloadJson)
+                : "{\"ok\":true,\"data\":{\"status\":\"UP_TO_DATE\"}}";
+            // Inject request_id into envelope just like OgsWebGLBridge.jslib SendMessage does.
+            var dict = OgsMiniJson.DeserializeObject(response);
+            dict["request_id"] = reqId;
+            _pendingResponses.Enqueue((reqId, OgsMiniJson.Serialize(dict)));
+            return task;
+        }
+
+        public void FlushPendingCallbacksOnMainThread()
+        {
+            while (_pendingResponses.Count > 0)
+            {
+                var item = _pendingResponses.Dequeue();
+                OgsWebGlCallbackDispatcher.HandleCallbackJson(item.ResponseJson);
+            }
+        }
+
+        private static string ThrowAsyncOnly(string m) =>
+            throw new OgsSdkException("OGS_WEBGL_ASYNC_REQUIRED", $"WebGL method '{m}' requires async.");
+
+        public string LoginGuestJson(string r) => ThrowAsyncOnly("loginGuest");
+        public string LoginOidcJson(string r) => ThrowAsyncOnly("loginOidc");
+        public string RefreshTokenJson(string r) => ThrowAsyncOnly("refreshToken");
+        public string FetchManifestJson(string r) => ThrowAsyncOnly("fetchManifest");
+        public string FetchRuntimeConfigJson(string r) => ThrowAsyncOnly("fetchRuntimeConfig");
+        public string UpsertRoleJson(string r) => ThrowAsyncOnly("upsertRole");
+        public string GetCheckoutSheetJson(string r) => ThrowAsyncOnly("getCheckoutSheet");
+        public string CreateOrderJson(string r) => ThrowAsyncOnly("createOrder");
+        public string VerifyIapJson(string r) => ThrowAsyncOnly("verifyIap");
+        public string CreateAdIntentJson(string r) => ThrowAsyncOnly("createAdIntent");
+        public string PasskeyRegisterBeginJson(string r) => ThrowAsyncOnly("passkeyRegisterBegin");
+        public string PasskeyRegisterFinishJson(string r) => ThrowAsyncOnly("passkeyRegisterFinish");
+        public string PasskeyLoginBeginJson(string r) => ThrowAsyncOnly("passkeyLoginBegin");
+        public string PasskeyLoginFinishJson(string r) => ThrowAsyncOnly("passkeyLoginFinish");
+        public string OtaCheckForUpdateJson(string r) => ThrowAsyncOnly("otaCheckForUpdate");
+        public string OtaDownloadUpdateJson(string r) => ThrowAsyncOnly("otaDownloadUpdate");
+        public string OtaApplyUpdateJson(string r) => ThrowAsyncOnly("otaApplyUpdate");
+        public string OtaMarkReadyJson(string r) => "{\"ok\":true,\"data\":{\"confirmed\":true}}";
+        public string OtaSetApplyBlockedJson(string r) => "{\"ok\":true,\"data\":{\"blocked\":false}}";
+        public string OtaReportTelemetryJson(string r) => ThrowAsyncOnly("otaReportTelemetry");
+        public string InvokeProfileMethodJson(string r) => ThrowAsyncOnly("invokeProfileMethod");
+    }
+
+    internal sealed class TestStoreSafeProfile : IOgsBillingProfile
+    {
+        public string BuildProfile => "STORE_SAFE";
+        public string[] AllowedStoreProviders => new[] { "APPLE_IAP", "GOOGLE_IAP" };
+    }
+
+    internal sealed class ManualClock : IOtaWatchdogClock
+    {
+        public long NowMs { get; set; } = 1000;
+        public long NowUtcMs() => NowMs;
+    }
+
+    internal sealed class ManualTimer : IOtaWatchdogTimer
+    {
+        public Action PendingCallback { get; private set; }
+        public int ScheduleCount { get; private set; }
+
+        public IDisposable Schedule(int delayMs, Action callback)
+        {
+            ScheduleCount++;
+            PendingCallback = callback;
+            return new Handle(() => PendingCallback = null);
+        }
+
+        public void Fire() => PendingCallback?.Invoke();
+
+        private sealed class Handle : IDisposable
+        {
+            private readonly Action _cancel;
+            public Handle(Action cancel) { _cancel = cancel; }
+            public void Dispose() => _cancel();
+        }
+    }
+
+    internal sealed class StubCatalogHook : IOgsRollbackableAddressablesCatalogHook
+    {
+        public bool Loaded { get; private set; }
+        public string RolledBackTo { get; private set; }
+        public bool AutoMarkReady { get; set; }
+
+        public void LoadCatalogAndPreloadBundles(
+            OgsOtaManifest manifest,
+            OgsOtaDeltaFile[] deltaFiles,
+            Action onReady,
+            Action<string> onFailed)
+        {
+            Loaded = true;
+            if (AutoMarkReady)
+            {
+                onReady?.Invoke();
+            }
+        }
+
+        public void RollbackToVersion(string lastKnownGoodVersion, OgsOtaRollbackEvent rollbackEvent)
+        {
+            RolledBackTo = lastKnownGoodVersion;
+        }
+    }
+
+    public static class OgsUnityHardeningTests
+    {
+        private static void AssertTrue(bool condition, string message)
+        {
+            if (!condition) throw new Exception("ASSERTION FAILED: " + message);
+        }
+
+        private static void AssertThrows<TException>(Action action, string message) where TException : Exception
+        {
+            try
+            {
+                action();
+            }
+            catch (TException)
+            {
+                return;
+            }
+            catch (Exception ex)
+            {
+                throw new Exception($"ASSERTION FAILED ({message}): expected {typeof(TException).Name}, got {ex.GetType().Name}: {ex.Message}");
+            }
+            throw new Exception($"ASSERTION FAILED ({message}): expected {typeof(TException).Name} to be thrown");
+        }
+
+        private static OgsInitOptions CreateOptions(string baseUrl = "https://api.ogs.example.com", bool allowLocalhost = false)
+        {
+            return new OgsInitOptions
+            {
+                BaseUrl = baseUrl,
+                AppId = "arcade-banca",
+                AppKey = "ogs_unity_key_01",
+                TenantId = "tnt_arcade",
+                Version = "1.0.0",
+                OtaInitialBundleVersion = "1.0.0",
+                OtaWatchdogTimeoutMs = 10000,
+                AllowInsecureLocalhost = allowLocalhost
+            };
+        }
+
+        public static void TestFinding1AutoBootCrashRecoveryAndMainThreadDispatch()
+        {
+            var store = new InMemoryOtaStateStore();
+            var bridge = new MockNativeBridge();
+            var profile = new TestStoreSafeProfile();
+            var clock = new ManualClock { NowMs = 1000 };
+            var timer0 = new ManualTimer();
+            var dispatchedActions = new List<Action>();
+            var observedErrors = new List<Exception>();
+
+            var ota0 = new OgsOtaClient(
+                CreateOptions(),
+                profile,
+                bridge,
+                stateStore: store,
+                clock: clock,
+                timer: timer0,
+                mainThreadDispatcher: a => dispatchedActions.Add(a),
+                onRollbackError: ex => observedErrors.Add(ex));
+            AssertTrue(ota0.Watchdog.MaxBootAttempts == 2, "Default MaxBootAttempts must be 2");
+
+            ota0.Watchdog.Arm("2.0.0", _ => throw new InvalidOperationException("simulated rollback cb err"), "rel_200");
+            AssertTrue(timer0.ScheduleCount == 1, "Arm must schedule timer");
+
+            timer0.Fire();
+            AssertTrue(dispatchedActions.Count == 1, "Timer firing must route through mainThreadDispatcher");
+            AssertTrue(ota0.Watchdog.State == OgsOtaWatchdogState.AwaitingReady, "Watchdog must not mutate/callback before dispatcher runs");
+            dispatchedActions[0]();
+            AssertTrue(ota0.Watchdog.State == OgsOtaWatchdogState.RolledBack, "Watchdog must roll back when dispatcher executes");
+            AssertTrue(observedErrors.Count == 1, "Rollback callback exception must be surfaced, not swallowed");
+
+            var storeCrash = new InMemoryOtaStateStore();
+            var wdPre = new OgsOtaWatchdog(timeoutMs: 10000, initialVersion: "1.0.0", stateStore: storeCrash, clock: clock, timer: new ManualTimer());
+            wdPre.Arm("2.1.0", _ => { }, "rel_210");
+            wdPre.Dispose();
+
+            OgsOtaRollbackEvent boot1Evt = null;
+            var opts1 = CreateOptions();
+            opts1.OtaOnBootRollback = evt => boot1Evt = evt;
+            var clientBoot1 = new OgsClient(opts1, profile, bridge, storeCrash);
+            AssertTrue(boot1Evt == null, "Boot 1 healthy startup must NOT rollback immediately");
+            AssertTrue(clientBoot1.Ota.LastBootRollbackEvent == null, "Boot 1 LastBootRollbackEvent must be null");
+            AssertTrue(clientBoot1.Ota.Watchdog.State == OgsOtaWatchdogState.AwaitingReady, "Boot 1 must enter AwaitingReady");
+            AssertTrue(clientBoot1.Ota.Watchdog.BootAttempts == 1, "Boot 1 must increment boot_attempts 0 -> 1");
+            clientBoot1.Ota.Dispose();
+
+            OgsOtaRollbackEvent boot2Evt = null;
+            var opts2 = CreateOptions();
+            opts2.OtaOnBootRollback = evt => boot2Evt = evt;
+            var clientBoot2 = new OgsClient(opts2, profile, bridge, storeCrash);
+            AssertTrue(boot2Evt != null, "Boot 2 MUST auto-rollback inside OgsClient constructor");
+            AssertTrue(boot2Evt.FromVersion == "2.1.0" && boot2Evt.ToVersion == "1.0.0", "Boot 2 must revert 2.1.0 -> 1.0.0");
+            AssertTrue(clientBoot2.Ota.Watchdog.State == OgsOtaWatchdogState.RolledBack, "Boot 2 state must be RolledBack");
+            AssertTrue(clientBoot2.Ota.MarkReady() == false, "Late MarkReady after rollback must return false");
+
+            var tickClock = new ManualClock { NowMs = 5000 };
+            var tickWd = new OgsOtaWatchdog(timeoutMs: 10000, initialVersion: "1.0.0", stateStore: new InMemoryOtaStateStore(), clock: tickClock, timer: new ManualTimer());
+            OgsOtaRollbackEvent tickEvt = null;
+            tickWd.Arm("2.2.0", evt => tickEvt = evt, "rel_220");
+            AssertTrue(tickWd.Tick(14999) == null, "Tick before timeout must not rollback");
+            var fired = tickWd.Tick(15000);
+            AssertTrue(fired != null && tickEvt != null && tickWd.State == OgsOtaWatchdogState.RolledBack, "Tick at timeout must trigger rollback on caller thread");
+        }
+
+        public static void TestRound3MainThreadPlayerPrefsAndAsyncContinuationAndRestartPointer()
+        {
+#if OGS_STANDALONE_CSHARP_TESTS
+            UnityEngine.PlayerPrefs.MainThreadId = Thread.CurrentThread.ManagedThreadId;
+            UnityEngine.PlayerPrefs.EnforceMainThread = true;
+            UnityEngine.PlayerPrefs.DeleteAll();
+            UnityEngine.AndroidJNI.ResetCounts();
+#endif
+            var mainCtx = new SingleThreadSyncContext();
+            int mainThreadId = mainCtx.MainThreadId;
+            string sha = new string('e', 64);
+
+            var bridge = new MockNativeBridge
+            {
+                OnOtaCheckForUpdate = _ =>
+                    "{\"ok\":true,\"data\":{\"status\":\"UPDATE_AVAILABLE\",\"signature_verified\":true,\"manifest\":{"
+                    + "\"release_id\":\"rel_mt_42\",\"tenant_id\":\"tnt_arcade\",\"app_id\":\"arcade-banca\","
+                    + "\"platform\":\"unity_android\",\"channel\":\"prod\",\"bundle_type\":\"UNITY_ADDRESSABLES\","
+                    + "\"build_profile\":\"STORE_SAFE\",\"version\":\"4.2.0\",\"min_native_version\":\"1.0.0\","
+                    + "\"url\":\"https://cdn.ogs.example.com/ota/addr-4.2.0.json\",\"sha256\":\"" + sha + "\","
+                    + "\"size_bytes\":2048,\"signature_version\":2,\"pointer_version\":42,\"ed25519_sig_v2_b64\":\"c2lnNDI=\"}}}",
+                OnOtaApplyUpdate = _ =>
+                    "{\"ok\":false,\"error\":{\"code\":\"OTA_NATIVE_APPLY_ERR\",\"message\":\"disk full\"}}"
+            };
+
+            // Use real PlayerPrefsOtaStateStore (enforcing strict main-thread access!)
+            var client = new OgsClient(CreateOptions(), new TestStoreSafeProfile(), bridge, new PlayerPrefsOtaStateStore());
+
+            // 1. CheckForUpdateAsync: offloads ONLY blocking native bridge call, returns to main thread BEFORE writing PlayerPrefs!
+            var checkRes = mainCtx.RunOnMainThread(() => client.Ota.CheckForUpdateAsync(new OgsOtaCheckRequest
+            {
+                platform = "unity_android",
+                channel = "prod",
+                bundle_type = OgsOtaBundleTypes.UnityAddressables,
+                native_version = "1.0.0",
+                bundle_version = "1.0.0"
+            }));
+            AssertTrue(checkRes.status == "UPDATE_AVAILABLE", "CheckForUpdateAsync must succeed");
+#if !(UNITY_WEBGL && !UNITY_EDITOR)
+            AssertTrue(bridge.CheckForUpdateThreadId != mainThreadId, "Blocking native CheckForUpdateJson must run off main thread on Android/iOS/Editor");
+#endif
+#if UNITY_ANDROID && !UNITY_EDITOR && OGS_STANDALONE_CSHARP_TESTS
+            AssertTrue(UnityEngine.AndroidJNI.AttachCount >= 1 && UnityEngine.AndroidJNI.DetachCount == UnityEngine.AndroidJNI.AttachCount,
+                $"Android off-thread JNI calls must pair AttachCurrentThread/DetachCurrentThread (attach={UnityEngine.AndroidJNI.AttachCount}, detach={UnityEngine.AndroidJNI.DetachCount})");
+#endif
+            AssertTrue(client.Ota.LastPointerVersion == 42, "LastPointerVersion must update to 42 on main thread");
+
+            // 2. Round 3 Finding #11: Restarted OgsOtaClient reading same PlayerPrefs MUST restore LastPointerVersion == 42!
+            var restartedClient = new OgsClient(CreateOptions(), new TestStoreSafeProfile(), bridge, new PlayerPrefsOtaStateStore());
+            AssertTrue(restartedClient.Ota.LastPointerVersion == 42,
+                $"LastPointerVersion must survive cold restart (expected 42, got {restartedClient.Ota.LastPointerVersion})");
+            AssertTrue(restartedClient.Ota.GetLastPointerVersion("tnt_arcade", "arcade-banca", "prod", OgsOtaBundleTypes.UnityAddressables) == 42,
+                "Scoped GetLastPointerVersion must survive cold restart");
+
+            // 3. Round 3 Finding #4: ApplyUpdateAsync native failure must invoke onRollback on MAIN thread AND clear PlayerPrefs pending marker!
+            int rollbackThreadId = -1;
+            OgsOtaRollbackEvent capturedRollback = null;
+            bool applyThrew = false;
+            mainCtx.RunOnMainThread<bool>(async () =>
+            {
+                try
+                {
+                    await client.Ota.ApplyUpdateAsync(checkRes.manifest, evt =>
+                    {
+                        rollbackThreadId = Thread.CurrentThread.ManagedThreadId;
+                        capturedRollback = evt;
+                    });
+                }
+                catch (OgsSdkException)
+                {
+                    applyThrew = true;
+                }
+                return true;
+            });
+            AssertTrue(applyThrew, "ApplyUpdateAsync must propagate native error");
+            AssertTrue(capturedRollback != null, "ApplyUpdateAsync failure must invoke rollback callback");
+            AssertTrue(rollbackThreadId == mainThreadId,
+                $"ApplyUpdateAsync rollback callback MUST execute on main thread {mainThreadId}, got {rollbackThreadId}");
+#if OGS_STANDALONE_CSHARP_TESTS
+            AssertTrue(!UnityEngine.PlayerPrefs.HasKey(OgsOtaWatchdog.DefaultStorageKey),
+                "ApplyUpdateAsync failure must remove pending boot marker from PlayerPrefs cleanly");
+#endif
+
+            // Next boot after failed ApplyUpdateAsync must NOT see unapplied version 4.2.0!
+            var nextBootClient = new OgsClient(CreateOptions(), new TestStoreSafeProfile(), bridge, new PlayerPrefsOtaStateStore());
+            AssertTrue(nextBootClient.Ota.LastBootRollbackEvent == null, "Next boot after cleaned failed apply must have no ghost crash rollback");
+            AssertTrue(nextBootClient.Ota.Watchdog.ActiveVersion == "1.0.0", "Next boot must remain on 1.0.0");
+        }
+
+        public static void TestRound3WebGlSingleThreadedSyncContextNoDeadlock()
+        {
+#if OGS_STANDALONE_CSHARP_TESTS
+            UnityEngine.PlayerPrefs.MainThreadId = Thread.CurrentThread.ManagedThreadId;
+            UnityEngine.PlayerPrefs.EnforceMainThread = true;
+            UnityEngine.PlayerPrefs.DeleteAll();
+#endif
+            var mainCtx = new SingleThreadSyncContext();
+            int mainThreadId = mainCtx.MainThreadId;
+            string sha = new string('f', 64);
+
+            var webGlBridge = new MockWebGlAsyncBridge
+            {
+                Handler = (method, _payload) =>
+                {
+                    AssertTrue(Thread.CurrentThread.ManagedThreadId == mainThreadId,
+                        $"WebGL InvokeAsync('{method}') must run on main thread {mainThreadId}");
+                    if (method == "otaCheckForUpdate")
+                    {
+                        return "{\"ok\":true,\"data\":{\"status\":\"UPDATE_AVAILABLE\",\"signature_verified\":true,\"manifest\":{"
+                            + "\"release_id\":\"rel_wgl_7\",\"tenant_id\":\"tnt_arcade\",\"app_id\":\"arcade-banca\","
+                            + "\"platform\":\"web\",\"channel\":\"prod\",\"bundle_type\":\"WEB_BUNDLE_ZIP\","
+                            + "\"build_profile\":\"STORE_SAFE\",\"version\":\"1.7.0\",\"min_native_version\":\"1.0.0\","
+                            + "\"url\":\"https://cdn.ogs.example.com/ota/wgl-1.7.0.zip\",\"sha256\":\"" + sha + "\","
+                            + "\"size_bytes\":1024,\"signature_version\":2,\"pointer_version\":7,\"ed25519_sig_v2_b64\":\"c2lnNw==\"}}}";
+                    }
+                    if (method == "otaApplyUpdate")
+                    {
+                        return "{\"ok\":true,\"data\":{\"status\":\"APPLIED\",\"version\":\"1.7.0\"}}";
+                    }
+                    if (method == "otaMarkReady")
+                    {
+                        return "{\"ok\":true,\"data\":{\"confirmed\":true}}";
+                    }
+                    return "{\"ok\":true,\"data\":{}}";
+                }
+            };
+
+            var client = new OgsClient(CreateOptions(), new TestStoreSafeProfile(), webGlBridge, new PlayerPrefsOtaStateStore());
+
+            bool completedOnMainThread = mainCtx.RunOnMainThread(async () =>
+            {
+                var check = await client.Ota.CheckForUpdateAsync(new OgsOtaCheckRequest
+                {
+                    platform = "web",
+                    channel = "prod",
+                    bundle_type = OgsOtaBundleTypes.WebBundleZip,
+                    native_version = "1.0.0",
+                    bundle_version = "1.0.0"
+                });
+                AssertTrue(Thread.CurrentThread.ManagedThreadId == mainThreadId, "CheckForUpdateAsync continuation must stay on WebGL main thread");
+                AssertTrue(check.status == "UPDATE_AVAILABLE", "WebGL CheckForUpdateAsync succeeded");
+
+                var apply = await client.Ota.ApplyUpdateAsync(check.manifest);
+                AssertTrue(Thread.CurrentThread.ManagedThreadId == mainThreadId, "ApplyUpdateAsync continuation must stay on WebGL main thread");
+                AssertTrue(OgsJsonHelpers.GetString(apply, "status") == "APPLIED", "WebGL ApplyUpdateAsync succeeded");
+
+                bool ready = await client.Ota.MarkReadyAsync();
+                AssertTrue(Thread.CurrentThread.ManagedThreadId == mainThreadId, "MarkReadyAsync continuation must stay on WebGL main thread");
+                AssertTrue(ready, "WebGL MarkReadyAsync confirmed");
+                return true;
+            }, tickAction: _ => webGlBridge.FlushPendingCallbacksOnMainThread());
+
+            AssertTrue(completedOnMainThread, "WebGL single-threaded async OTA lifecycle completed without hanging");
+            AssertTrue(client.Ota.LastPointerVersion == 7, "WebGL persisted verified v2 pointer_version=7 on main thread");
+        }
+
+        public static void TestFinding6ApplyAddressablesRejectsUnsignedOrUnverifiedProdManifest()
+        {
+            var bridge = new MockNativeBridge();
+            var profile = new TestStoreSafeProfile();
+            var store = new InMemoryOtaStateStore();
+            var client = new OgsClient(CreateOptions(), profile, bridge, store);
+            var hook = new StubCatalogHook { AutoMarkReady = true };
+
+            var unsignedProd = new OgsOtaManifest
+            {
+                release_id = "rel_unsigned_prod",
+                tenant_id = "tnt_arcade",
+                app_id = "arcade-banca",
+                platform = "unity_ios",
+                channel = "prod",
+                bundle_type = OgsOtaBundleTypes.UnityAddressables,
+                build_profile = "STORE_SAFE",
+                version = "2.0.0",
+                min_native_version = "1.0.0",
+                url = "https://cdn.ogs.example.com/ota/addr-2.0.0.json",
+                sha256 = new string('a', 64),
+                size_bytes = 1024,
+                signature_version = 2,
+                pointer_version = 1
+            };
+            AssertThrows<OgsOtaVerificationException>(
+                () => client.Ota.ApplyAddressablesUpdate(unsignedProd, hook),
+                "Unsigned prod manifest must be rejected by ApplyAddressablesUpdate");
+            AssertTrue(!hook.Loaded, "Catalog hook must not execute for unsigned prod manifest");
+
+            var forgedProd = new OgsOtaManifest
+            {
+                release_id = "rel_forged_prod",
+                tenant_id = "tnt_arcade",
+                app_id = "arcade-banca",
+                platform = "unity_ios",
+                channel = "prod",
+                bundle_type = OgsOtaBundleTypes.UnityAddressables,
+                build_profile = "STORE_SAFE",
+                version = "2.0.1",
+                min_native_version = "1.0.0",
+                url = "https://cdn.ogs.example.com/ota/addr-2.0.1.json",
+                sha256 = new string('b', 64),
+                size_bytes = 2048,
+                signature_version = 2,
+                pointer_version = 2,
+                ed25519_sig_v2_b64 = "ZmFrZV9zaWduYXR1cmU=",
+                signature_verified = true
+            };
+            AssertThrows<OgsOtaVerificationException>(
+                () => client.Ota.ApplyAddressablesUpdate(forgedProd, hook),
+                "Bypassed prod manifest without CheckForUpdate provenance must be rejected");
+
+            string shaOk = new string('c', 64);
+            bridge.OnOtaCheckForUpdate = _ =>
+                "{\"ok\":true,\"data\":{\"status\":\"UPDATE_AVAILABLE\",\"signature_verified\":true,\"manifest\":{"
+                + "\"release_id\":\"rel_verified_prod\",\"tenant_id\":\"tnt_arcade\",\"app_id\":\"arcade-banca\","
+                + "\"platform\":\"unity_ios\",\"channel\":\"prod\",\"bundle_type\":\"UNITY_ADDRESSABLES\","
+                + "\"build_profile\":\"STORE_SAFE\",\"version\":\"2.0.2\",\"min_native_version\":\"1.0.0\","
+                + "\"url\":\"https://cdn.ogs.example.com/ota/addr-2.0.2.json\",\"sha256\":\"" + shaOk + "\","
+                + "\"size_bytes\":4096,\"signature_version\":2,\"pointer_version\":3,\"ed25519_sig_v2_b64\":\"dmFsaWRfc2ln\"}}}";
+
+            var checkedRes = client.Ota.CheckForUpdate(new OgsOtaCheckRequest
+            {
+                platform = "unity_ios",
+                channel = "prod",
+                bundle_type = OgsOtaBundleTypes.UnityAddressables,
+                native_version = "1.0.0",
+                bundle_version = "1.0.0"
+            });
+            AssertTrue(checkedRes.status == "UPDATE_AVAILABLE" && checkedRes.signature_verified, "CheckForUpdate should verify prod manifest");
+            bool applied = client.Ota.ApplyAddressablesUpdate(checkedRes.manifest, hook);
+            AssertTrue(applied && hook.Loaded, "Verified prod manifest from CheckForUpdate must apply cleanly");
+        }
+
+        public static void TestFinding8ScopedPointerVersionsAcrossBundleTypes()
+        {
+            var bridge = new MockNativeBridge();
+            var profile = new TestStoreSafeProfile();
+            var store = new InMemoryOtaStateStore();
+            var client = new OgsClient(CreateOptions(), profile, bridge, store);
+            string sha = new string('d', 64);
+
+            bridge.OnOtaCheckForUpdate = _ =>
+                "{\"ok\":true,\"data\":{\"status\":\"UPDATE_AVAILABLE\",\"signature_verified\":true,\"manifest\":{"
+                + "\"release_id\":\"rel_addr_50\",\"tenant_id\":\"tnt_arcade\",\"app_id\":\"arcade-banca\","
+                + "\"platform\":\"unity_ios\",\"channel\":\"prod\",\"bundle_type\":\"UNITY_ADDRESSABLES\","
+                + "\"build_profile\":\"STORE_SAFE\",\"version\":\"3.0.0\",\"min_native_version\":\"1.0.0\","
+                + "\"url\":\"https://cdn.ogs.example.com/ota/addr-50.json\",\"sha256\":\"" + sha + "\","
+                + "\"size_bytes\":2048,\"signature_version\":2,\"pointer_version\":50,\"ed25519_sig_v2_b64\":\"c2lnNTA=\"}}}";
+            var addrRes = client.Ota.CheckForUpdate(new OgsOtaCheckRequest
+            {
+                platform = "unity_ios",
+                channel = "prod",
+                bundle_type = OgsOtaBundleTypes.UnityAddressables,
+                native_version = "1.0.0",
+                bundle_version = "1.0.0"
+            });
+            AssertTrue(addrRes.status == "UPDATE_AVAILABLE", "UNITY_ADDRESSABLES ptr=50 must succeed");
+
+            bridge.OnOtaCheckForUpdate = _ =>
+                "{\"ok\":true,\"data\":{\"status\":\"UPDATE_AVAILABLE\",\"signature_verified\":true,\"manifest\":{"
+                + "\"release_id\":\"rel_pack_3\",\"tenant_id\":\"tnt_arcade\",\"app_id\":\"arcade-banca\","
+                + "\"platform\":\"unity_ios\",\"channel\":\"prod\",\"bundle_type\":\"ASSET_PACK_ZIP\","
+                + "\"build_profile\":\"STORE_SAFE\",\"version\":\"1.1.0\",\"min_native_version\":\"1.0.0\","
+                + "\"url\":\"https://cdn.ogs.example.com/ota/pack-3.zip\",\"sha256\":\"" + sha + "\","
+                + "\"size_bytes\":1024,\"signature_version\":2,\"pointer_version\":3,\"ed25519_sig_v2_b64\":\"c2lnMw==\"}}}";
+            var packRes = client.Ota.CheckForUpdate(new OgsOtaCheckRequest
+            {
+                platform = "unity_ios",
+                channel = "prod",
+                bundle_type = OgsOtaBundleTypes.AssetPackZip,
+                native_version = "1.0.0",
+                bundle_version = "1.0.0"
+            });
+            AssertTrue(packRes.status == "UPDATE_AVAILABLE", "ASSET_PACK_ZIP ptr=3 must NOT be blocked by UNITY_ADDRESSABLES ptr=50");
+            AssertTrue(client.Ota.GetLastPointerVersion("tnt_arcade", "arcade-banca", "prod", OgsOtaBundleTypes.UnityAddressables) == 50, "UNITY_ADDRESSABLES scope must keep ptr=50");
+            AssertTrue(client.Ota.GetLastPointerVersion("tnt_arcade", "arcade-banca", "prod", OgsOtaBundleTypes.AssetPackZip) == 3, "ASSET_PACK_ZIP scope must keep ptr=3");
+
+            bridge.OnOtaCheckForUpdate = _ =>
+                "{\"ok\":true,\"data\":{\"status\":\"UPDATE_AVAILABLE\",\"signature_verified\":true,\"manifest\":{"
+                + "\"release_id\":\"rel_pack_2\",\"tenant_id\":\"tnt_arcade\",\"app_id\":\"arcade-banca\","
+                + "\"platform\":\"unity_ios\",\"channel\":\"prod\",\"bundle_type\":\"ASSET_PACK_ZIP\","
+                + "\"build_profile\":\"STORE_SAFE\",\"version\":\"1.0.9\",\"min_native_version\":\"1.0.0\","
+                + "\"url\":\"https://cdn.ogs.example.com/ota/pack-2.zip\",\"sha256\":\"" + sha + "\","
+                + "\"size_bytes\":1024,\"signature_version\":2,\"pointer_version\":2,\"ed25519_sig_v2_b64\":\"c2lnMg==\"}}}";
+            AssertThrows<OgsOtaVerificationException>(
+                () => client.Ota.CheckForUpdate(new OgsOtaCheckRequest
+                {
+                    platform = "unity_ios",
+                    channel = "prod",
+                    bundle_type = OgsOtaBundleTypes.AssetPackZip,
+                    native_version = "1.0.0",
+                    bundle_version = "1.0.0"
+                }),
+                "Stale ASSET_PACK_ZIP ptr=2 must be blocked");
+        }
+
+        public static void TestFindings11_12_15_16AsyncMarkReadyLocalhostSemverAndItunes()
+        {
+            AssertThrows<OgsValidationException>(
+                () => OgsContractValidator.ValidateBaseUrl("http://localhost:8080"),
+                "http://localhost must fail when AllowInsecureLocalhost is false");
+            AssertThrows<OgsValidationException>(
+                () => OgsContractValidator.ValidateBaseUrl("http://localhost.evil.com:8080", allowInsecureLocalhost: true),
+                "http://localhost.evil.com must always fail");
+            OgsContractValidator.ValidateBaseUrl("http://localhost:8080", allowInsecureLocalhost: true);
+            OgsContractValidator.ValidateBaseUrl("http://127.0.0.1:8080", allowInsecureLocalhost: true);
+
+            AssertThrows<OgsValidationException>(
+                () => OgsOtaCanonical.ParseSemver("1.2.3+build.42"),
+                "SemVer +build must be rejected for cross-SDK parity");
+            AssertTrue(OgsOtaCanonical.CompareSemver("1.2.3-alpha.1", "1.2.3") < 0, "SemVer prerelease compare");
+            OgsOtaCanonical.ValidateStoreUrl("https://itunes.apple.com/app/id123456", "STORE_SAFE");
+            OgsOtaCanonical.ValidateStoreUrl("https://apps.apple.com/app/id123456", "STORE_SAFE");
+            OgsOtaCanonical.ValidateStoreUrl("https://play.google.com/store/apps/details?id=com.ogs.demo", "STORE_SAFE");
+
+            var mainCtx = new SingleThreadSyncContext();
+            int mainThreadId = mainCtx.MainThreadId;
+            var bridge = new MockNativeBridge
+            {
+                OnOtaMarkReady = _ => "{\"ok\":true,\"data\":{\"confirmed\":false}}"
+            };
+            var client = new OgsClient(CreateOptions(), new TestStoreSafeProfile(), bridge, new InMemoryOtaStateStore());
+            AssertTrue(client.Ota.MarkReady() == false, "MarkReady MUST return false when native bridge returns confirmed: false");
+
+            bool markAsyncRes = mainCtx.RunOnMainThread(() => client.Ota.MarkReadyAsync());
+            AssertTrue(markAsyncRes == false, "MarkReadyAsync MUST return false when native returns confirmed: false");
+
+            var pair = mainCtx.RunOnMainThread(async () =>
+            {
+                var p = await client.LoginGuestAsync("0123456789abcdef0123456789abcdef");
+                AssertTrue(Thread.CurrentThread.ManagedThreadId == mainThreadId,
+                    "LoginGuestAsync continuation MUST return to main thread");
+                return p;
+            });
+            AssertTrue(pair.openid == "ogs_u_1", "LoginGuestAsync returned valid openid");
+#if !(UNITY_WEBGL && !UNITY_EDITOR)
+            AssertTrue(bridge.LoginGuestThreadId != mainThreadId,
+                $"LoginGuestJson blocking native bridge call MUST run off main thread {mainThreadId}, ran on {bridge.LoginGuestThreadId}");
+#endif
+        }
+
+        public static int RunAll()
+        {
+            var suites = new (string Name, Action Fn)[]
+            {
+                ("Finding #1: Auto Crash-Surviving 2-Boot Watchdog, Main-Thread Dispatch & Tick", TestFinding1AutoBootCrashRecoveryAndMainThreadDispatch),
+                ("Round 3 Findings #3/#4/#8/#11: Main-Thread PlayerPrefs Guard, Android JNI Attach/Detach, Rollback Cleanup & Restart LastPointerVersion", TestRound3MainThreadPlayerPrefsAndAsyncContinuationAndRestartPointer),
+                ("Round 3 Findings #2/#8: WebGL Single-Threaded SyncContext Zero-Deadlock OTA Lifecycle", TestRound3WebGlSingleThreadedSyncContextNoDeadlock),
+                ("Finding #6: ApplyAddressablesUpdate Rejects Unsigned/Unverified Prod Manifest", TestFinding6ApplyAddressablesRejectsUnsignedOrUnverifiedProdManifest),
+                ("Finding #8: Scoped pointer_version Across Channel & Bundle Types", TestFinding8ScopedPointerVersionsAcrossBundleTypes),
+                ("Findings #11/#12/#15/#16: Off-Thread Native Bridge + Main-Thread Continuation, MarkReady=false, AllowInsecureLocalhost, SemVer & itunes.apple.com", TestFindings11_12_15_16AsyncMarkReadyLocalhostSemverAndItunes)
+            };
+
+            int passed = 0;
+            foreach (var s in suites)
+            {
+                s.Fn();
+                passed++;
+                Console.WriteLine($"PASS [{passed}/{suites.Length}]: {s.Name}");
+            }
+            Console.WriteLine($"ALL {passed}/{suites.Length} OGSDK UNITY HARDENING TESTS PASSED.");
+            return 0;
+        }
+    }
+}
+
+#if OGS_STANDALONE_CSHARP_TESTS
+public static class OgsUnityHardeningTestEntrypoint
+{
+    public static int Main() => OgsStudio.Sdk.Tests.OgsUnityHardeningTests.RunAll();
+}
+#endif

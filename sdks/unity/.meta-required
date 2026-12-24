@@ -1,0 +1,4 @@
+# Armed by SDK-H4: scripts/check_store_safe_hygiene.sh enforces that every Unity asset
+# and directory under sdks/unity/{package.json,Runtime,Editor,Plugins} commits a valid
+# Unity .meta file with a unique 32-lowercase-hex GUID.
+required=true

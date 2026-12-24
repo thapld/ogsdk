@@ -1,0 +1,54 @@
+{
+  "vector_version": "1.0.0",
+  "description": "Shared decimal-string money validation and SKU entitlement golden vectors across Thin Native SDKs and Go/Rust Core.",
+  "valid_decimals": [
+    "0",
+    "1",
+    "99.99",
+    "100000",
+    "100000.0000",
+    "0.00000001",
+    "999999999999.12345678"
+  ],
+  "invalid_decimals": [
+    "",
+    "-1",
+    "-0.01",
+    "01",
+    "1e5",
+    "1E-2",
+    "12.345678901",
+    "100.",
+    ".50",
+    "NaN",
+    "Infinity",
+    "1,000.00"
+  ],
+  "sku_fixture": {
+    "sku_id": "drama_coin_500_vip",
+    "tenant_id": "550e8400-e29b-41d4-a716-446655440000",
+    "app_id": "drama",
+    "wallet_ownership_mode": "APP_OWNED_LEDGER",
+    "product_type": "CONSUMABLE_CURRENCY",
+    "settlement": {
+      "currency": "VND",
+      "price_dec": "100000.0000",
+      "store_product_ids": {
+        "apple_product_id": "com.drama.coin500",
+        "google_product_id": "drama_coin_500"
+      }
+    },
+    "grant_payload": {
+      "currency_code": "DRAMA_COIN",
+      "amount": "500",
+      "bonus_amount": "50",
+      "bonus_ttl_days": 30
+    },
+    "target_scope_policy": {
+      "require_server_id": false,
+      "require_role_id": false,
+      "require_content_ref": false
+    },
+    "allowed_build_profiles": ["STORE_SAFE", "WEB_PORTAL_MINIAPP"]
+  }
+}

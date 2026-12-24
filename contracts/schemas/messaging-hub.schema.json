@@ -1,0 +1,87 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.ogs.internal/v1/messaging-hub.schema.json",
+  "title": "OGS Messaging Hub Policy (SMS Multi-Provider Failover & Telegram Dual-Bot)",
+  "description": "Defines 3-tier SMS failover routing with 4-layer anti-SMS-pumping protection and strict Telegram User Bot vs Ops Alert Bot token separation.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "tenant_id",
+    "app_id",
+    "sms_policy",
+    "telegram_policy"
+  ],
+  "properties": {
+    "tenant_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+    "app_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+    "sms_policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "enabled",
+        "country_allowlist",
+        "cooldown_seconds",
+        "daily_cap_per_recipient",
+        "daily_cap_per_ip",
+        "provider_chain"
+      ],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "country_allowlist": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "type": "string", "pattern": "^[A-Z]{2}$" }
+        },
+        "cooldown_seconds": { "type": "integer", "minimum": 60 },
+        "daily_cap_per_recipient": { "type": "integer", "minimum": 1, "maximum": 50 },
+        "daily_cap_per_ip": { "type": "integer", "minimum": 1, "maximum": 500 },
+        "provider_chain": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["provider_id", "priority", "brandname", "credential_ref"],
+            "properties": {
+              "provider_id": { "type": "string", "minLength": 1 },
+              "priority": { "type": "integer", "minimum": 1 },
+              "brandname": { "type": "string", "minLength": 1, "maxLength": 32 },
+              "credential_ref": { "type": "string", "minLength": 1 },
+              "max_unit_cost_dec": {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]{1,8})?$"
+              }
+            }
+          }
+        }
+      }
+    },
+    "telegram_policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "miniapp_login_enabled",
+        "user_otp_bot_credential_ref",
+        "ops_alert_bot_credential_ref",
+        "stars_enabled",
+        "referral_enabled"
+      ],
+      "properties": {
+        "miniapp_login_enabled": { "type": "boolean" },
+        "user_otp_bot_credential_ref": {
+          "type": "string",
+          "minLength": 4,
+          "description": "Credential reference for Player OTP/2FA & Mini App Bot (must differ from ops_alert_bot_credential_ref)"
+        },
+        "ops_alert_bot_credential_ref": {
+          "type": "string",
+          "minLength": 4,
+          "description": "Dedicated credential reference for Ops/CSKH Alert Bot (strictly isolated token)"
+        },
+        "stars_enabled": { "type": "boolean" },
+        "referral_enabled": { "type": "boolean" }
+      }
+    }
+  }
+}

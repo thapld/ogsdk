@@ -1,0 +1,19 @@
+{
+  "name": "OGSDK.Tests",
+  "rootNamespace": "OgsStudio.Sdk.Tests",
+  "references": [
+    "OGSDK.Core",
+    "OGSDK.StoreSafe"
+  ],
+  "includePlatforms": [
+    "Editor"
+  ],
+  "excludePlatforms": [],
+  "allowUnsafeCode": false,
+  "overrideReferences": false,
+  "precompiledReferences": [],
+  "autoReferenced": false,
+  "defineConstraints": [],
+  "versionDefines": [],
+  "noEngineReferences": false
+}

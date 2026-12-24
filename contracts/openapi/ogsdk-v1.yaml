@@ -1,0 +1,1374 @@
+openapi: 3.1.0
+info:
+  title: OGSDK v1 Public & Runtime API
+  version: 1.0.0
+  description: >
+    Non-invasive OGSDK v1 runtime API (Thin Native SDK contract SSOT) covering all 6 touchpoints:
+    (1) Runtime Config & canonical snake_case Assets/i18n/Fonts Manifest,
+    (2) Identity/Auth (EdDSA JWKS, OIDC, Passkey CRUD, Guest, Telegram Mini App, Legacy uid->openid, Multi-Server Roles),
+    (3) Billing/IAP/Dynamic Checkout Sheet/Orders/Subscriptions,
+    (4) Rewarded Ads SSV (GET & POST callbacks, AdMob priority #1),
+    (5) SMS OTP (send & verify) + Telegram Hub + QuickSDK Compatibility Shim (quicksdk.com/doc-1039.html),
+    (6) OGS OTA & Multi-Engine Hot Update Core (GET /v1/ota/manifest snake_case, GET /api/v1/mobile/ota/manifest Legacy Mobile camelCase compat, POST /v1/ota/telemetry).
+    All monetary values are strictly decimal strings (never JSON numbers).
+servers:
+  - url: https://ogs.your-domain.com
+    description: OGS Edge Gateway
+tags:
+  - name: Config
+  - name: Identity
+  - name: PlayerRoles
+  - name: Billing
+  - name: AdsSSV
+  - name: Messaging
+  - name: QuickSDK
+  - name: OTA
+paths:
+  /v1/runtime-config:
+    get:
+      tags: [Config]
+      operationId: getRuntimeConfig
+      summary: Fetch 3-tier resolved runtime config for OGSDK.init()
+      parameters:
+        - name: appId
+          in: query
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 64 }
+        - name: tenantHint
+          in: query
+          required: false
+          schema: { type: string, maxLength: 128 }
+        - name: platform
+          in: query
+          required: true
+          schema: { type: string, enum: [ANDROID, IOS, UNITY_ANDROID, UNITY_IOS, WEB, TELEGRAM_MINIAPP] }
+        - name: buildProfile
+          in: query
+          required: true
+          schema: { $ref: '#/components/schemas/BuildProfile' }
+        - name: version
+          in: query
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 32 }
+        - name: locale
+          in: query
+          required: false
+          schema: { type: string, default: en }
+        - name: If-None-Match
+          in: header
+          required: false
+          schema: { type: string }
+      responses:
+        '200':
+          description: Resolved runtime config snapshot
+          headers:
+            ETag:
+              schema: { type: string }
+            X-OGS-Config-Hash:
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RuntimeConfigResponse' }
+        '304':
+          description: Not Modified
+        '400':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /v1/manifest/{gameSlug}:
+    get:
+      tags: [Config]
+      operationId: getGameManifest
+      summary: CMS-managed canonical snake_case per-game assets, fonts, i18n, art, audio and SKU manifest served via OGS Edge
+      parameters:
+        - name: gameSlug
+          in: path
+          required: true
+          schema: { type: string, pattern: '^[a-z0-9-]+$' }
+        - name: tenant
+          in: query
+          required: false
+          schema: { type: string }
+        - name: locale
+          in: query
+          required: false
+          schema: { type: string, default: en }
+        - name: platform
+          in: query
+          required: true
+          schema: { type: string, enum: [ANDROID, IOS, WEB, UNITY] }
+        - name: X-OGS-App-Key
+          in: header
+          required: true
+          schema: { type: string, minLength: 8 }
+        - name: If-None-Match
+          in: header
+          required: false
+          schema: { type: string }
+      responses:
+        '200':
+          description: Canonical snake_case manifest with absolute CDN URLs and ?v=<sha256[0..8]> cache busters
+          headers:
+            ETag:
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GameManifestResponse' }
+        '304':
+          description: Not Modified
+
+  /.well-known/jwks.json:
+    get:
+      tags: [Identity]
+      operationId: getJWKS
+      summary: Public Ed25519 (EdDSA) JWKS for zero-hop Game Server JWT verification
+      responses:
+        '200':
+          description: EdDSA JWKS document
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [keys]
+                properties:
+                  keys:
+                    type: array
+                    items:
+                      type: object
+                      required: [kty, crv, alg, use, kid, x]
+                      properties:
+                        kty: { type: string, enum: [OKP] }
+                        crv: { type: string, enum: [Ed25519] }
+                        alg: { type: string, enum: [EdDSA] }
+                        use: { type: string, enum: [sig] }
+                        kid: { type: string }
+                        x: { type: string }
+
+  /v1/auth/guest:
+    post:
+      tags: [Identity]
+      operationId: authGuest
+      summary: Issue guest EdDSA session bound to device installation fingerprint (upgradeable to OIDC/Passkey)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [tenant_id, app_id, device_id_hash]
+              properties:
+                tenant_id: { type: string }
+                app_id: { type: string }
+                device_id_hash: { type: string, minLength: 16, maxLength: 128 }
+                locale: { type: string }
+      responses:
+        '200':
+          description: Guest session issued
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuthTokenPairResponse' }
+
+  /v1/auth/oauth/apple:
+    post:
+      tags: [Identity]
+      operationId: authOAuthApple
+      summary: Authenticate with Sign in with Apple OIDC ID token
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OAuthTokenRequest' }
+      responses:
+        '200':
+          description: Issued EdDSA access token + rotating refresh token
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuthTokenPairResponse' }
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /v1/auth/oauth/google:
+    post:
+      tags: [Identity]
+      operationId: authOAuthGoogle
+      summary: Authenticate with Google OIDC ID token
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OAuthTokenRequest' }
+      responses:
+        '200':
+          description: Issued EdDSA access token + rotating refresh token
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuthTokenPairResponse' }
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /v1/auth/passkey/register/begin:
+    post:
+      tags: [Identity]
+      operationId: passkeyRegisterBegin
+      summary: Begin WebAuthn Passkey registration
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                label: { type: string, maxLength: 64 }
+      responses:
+        '200':
+          description: WebAuthn challenge and creation options
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PasskeyBeginResponse' }
+
+  /v1/auth/passkey/register/finish:
+    post:
+      tags: [Identity]
+      operationId: passkeyRegisterFinish
+      summary: Complete WebAuthn Passkey registration
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PasskeyFinishRequest' }
+      responses:
+        '201':
+          description: Passkey registered
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PasskeySummary' }
+
+  /v1/auth/passkey/login/begin:
+    post:
+      tags: [Identity]
+      operationId: passkeyLoginBegin
+      summary: Begin WebAuthn Passkey login (discoverable or username-scoped)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [tenant_id, app_id]
+              properties:
+                tenant_id: { type: string }
+                app_id: { type: string }
+                username: { type: string }
+      responses:
+        '200':
+          description: WebAuthn assertion options
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PasskeyBeginResponse' }
+
+  /v1/auth/passkey/login/finish:
+    post:
+      tags: [Identity]
+      operationId: passkeyLoginFinish
+      summary: Complete WebAuthn Passkey login with SignCount clone detection
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PasskeyFinishRequest' }
+      responses:
+        '200':
+          description: Authenticated session
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuthTokenPairResponse' }
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /v1/auth/passkeys:
+    get:
+      tags: [Identity]
+      operationId: listPasskeys
+      summary: List registered passkey summaries for authenticated player (no public key bytes exposed)
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Registered passkeys
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [passkeys]
+                properties:
+                  passkeys:
+                    type: array
+                    items: { $ref: '#/components/schemas/PasskeySummary' }
+
+  /v1/auth/passkeys/{credential_id}:
+    delete:
+      tags: [Identity]
+      operationId: deletePasskey
+      summary: Delete a registered passkey by base64url credential_id
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: credential_id
+          in: path
+          required: true
+          schema: { type: string, minLength: 8 }
+      responses:
+        '200':
+          description: Passkey deleted
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [deleted]
+                properties:
+                  deleted: { type: boolean }
+        '404':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /v1/auth/telegram/miniapp:
+    post:
+      tags: [Identity]
+      operationId: authTelegramMiniApp
+      summary: 1-Tap Login using Telegram Mini App initData HMAC-SHA256 verification
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [tenant_id, app_id, init_data]
+              properties:
+                tenant_id: { type: string }
+                app_id: { type: string }
+                init_data: { type: string }
+                start_param: { type: string }
+      responses:
+        '200':
+          description: Authenticated session
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuthTokenPairResponse' }
+
+  /v1/auth/refresh:
+    post:
+      tags: [Identity]
+      operationId: authRefreshToken
+      summary: Rotate refresh token with 12-second idempotent multi-tab grace window
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [refresh_token]
+              properties:
+                refresh_token: { type: string, minLength: 16 }
+      responses:
+        '200':
+          description: Rotated token pair
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuthTokenPairResponse' }
+
+  /v1/auth/legacy/link:
+    post:
+      tags: [Identity]
+      operationId: linkLegacyUID
+      summary: Bind legacy game UID (QuickSDK / existing backend) to canonical OGS openid
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [app_id, legacy_provider, legacy_uid, proof_token]
+              properties:
+                app_id: { type: string }
+                legacy_provider: { type: string }
+                legacy_uid: { type: string }
+                proof_token: { type: string }
+      responses:
+        '200':
+          description: Legacy UID bound to OGS openid
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [openid, app_id, legacy_uid]
+                properties:
+                  openid: { type: string }
+                  app_id: { type: string }
+                  legacy_uid: { type: string }
+
+  /v1/player/role:
+    post:
+      tags: [PlayerRoles]
+      operationId: reportPlayerRole
+      summary: Report multi-server player role metadata (Sample RPG / Sample Arcade / Web Top-Up)
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PlayerRoleReport' }
+      responses:
+        '200':
+          description: Role snapshot recorded
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [recorded]
+                properties:
+                  recorded: { type: boolean }
+
+  /v1/billing/checkout-sheet:
+    post:
+      tags: [Billing]
+      operationId: getCheckoutSheet
+      summary: Resolve dynamic in-game checkout methods locked by (buildProfile, country, tenant, app)
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [sku_id, build_profile, country_code]
+              properties:
+                sku_id: { type: string }
+                build_profile: { $ref: '#/components/schemas/BuildProfile' }
+                country_code: { type: string, pattern: '^[A-Z]{2}$' }
+                target_scope: { $ref: '#/components/schemas/TargetScope' }
+      responses:
+        '200':
+          description: Policy-filtered payment plugins (STORE_SAFE strictly returns APPLE_IAP/GOOGLE_IAP only)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CheckoutSheetResponse' }
+
+  /v1/billing/orders:
+    post:
+      tags: [Billing]
+      operationId: createBillingOrder
+      summary: Create a non-IAP payment order (Web Top-Up, QR/MoMo/VNPay/Stripe/USDT/Platform Coin; forbidden on STORE_SAFE)
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, minLength: 8, maxLength: 128 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [sku_id, build_profile, provider]
+              properties:
+                sku_id: { type: string }
+                build_profile: { $ref: '#/components/schemas/BuildProfile' }
+                provider: { type: string }
+                target_scope: { $ref: '#/components/schemas/TargetScope' }
+                out_order_no: { type: string, maxLength: 64 }
+                return_url: { type: string, format: uri }
+      responses:
+        '201':
+          description: Billing order created with checkout action
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BillingOrderResponse' }
+        '403':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /v1/billing/iap/verify:
+    post:
+      tags: [Billing]
+      operationId: verifyIAPReceipt
+      summary: Verify Apple StoreKit 2 JWS or Google Play purchase token and enqueue S2S fulfillment outbox
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, minLength: 8, maxLength: 128 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/IAPVerifyRequest' }
+      responses:
+        '200':
+          description: Idempotent replay of previously verified IAP order
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BillingOrderResponse' }
+        '201':
+          description: IAP receipt verified and S2S fulfillment enqueued
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BillingOrderResponse' }
+        '409':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /v1/billing/webhooks/apple-asn2:
+    post:
+      tags: [Billing]
+      operationId: webhookAppleASN2
+      summary: Receive Apple App Store Server Notifications v2 (consumable refunds & auto-renewable subscriptions)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [signedPayload]
+              properties:
+                signedPayload: { type: string }
+      responses:
+        '200':
+          description: Notification accepted
+
+  /v1/billing/webhooks/google-rtdn:
+    post:
+      tags: [Billing]
+      operationId: webhookGoogleRTDN
+      summary: Receive Google Play Real-Time Developer Notifications (subscriptions & voided purchases)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [message]
+              properties:
+                message:
+                  type: object
+                  required: [data, messageId]
+                  properties:
+                    data: { type: string }
+                    messageId: { type: string }
+      responses:
+        '200':
+          description: RTDN accepted
+
+  /v1/ads/intents:
+    post:
+      tags: [AdsSSV]
+      operationId: createAdIntent
+      summary: Create anti-fraud rewarded ad intent enforcing cooldown and vnDay daily cap
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [placement_id]
+              properties:
+                placement_id: { type: string }
+                target_scope: { $ref: '#/components/schemas/TargetScope' }
+      responses:
+        '201':
+          description: Ad intent created
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [intent_id, placement_id, expires_at]
+                properties:
+                  intent_id: { type: string }
+                  placement_id: { type: string }
+                  expires_at: { type: string, format: date-time }
+
+  /v1/ads/ssv/{network}:
+    get:
+      tags: [AdsSSV]
+      operationId: receiveAdSSVGet
+      summary: Receive GET query-parameter Ad Network SSV (Google AdMob ECDSA priority #1, AppLovin MAX SHA-256, ironSource/Unity HMAC)
+      parameters:
+        - name: network
+          in: path
+          required: true
+          schema: { type: string, enum: [ADMOB, APPLOVIN_MAX, IRONSOURCE, UNITY_ADS] }
+        - name: transaction_id
+          in: query
+          required: true
+          schema: { type: string }
+        - name: custom_data
+          in: query
+          required: false
+          schema: { type: string, description: 'Encoded intent_id and scope reference' }
+        - name: reward_amount
+          in: query
+          required: false
+          schema: { $ref: '#/components/schemas/DecimalAmount' }
+        - name: signature
+          in: query
+          required: true
+          schema: { type: string }
+        - name: key_id
+          in: query
+          required: false
+          schema: { type: string }
+      responses:
+        '200':
+          description: SSV verified (idempotent on UNIQUE(network, ssv_tx_id))
+    post:
+      tags: [AdsSSV]
+      operationId: receiveAdSSVPost
+      summary: Receive JSON POST Ad Network SSV (normalized internal or webhook relay)
+      parameters:
+        - name: network
+          in: path
+          required: true
+          schema: { type: string, enum: [ADMOB, APPLOVIN_MAX, IRONSOURCE, UNITY_ADS] }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AdSSVCallbackRequest' }
+      responses:
+        '200':
+          description: SSV verified (idempotent on UNIQUE(network, ssv_tx_id))
+
+  /v1/messaging/sms/otp:
+    post:
+      tags: [Messaging]
+      operationId: sendSMSOTP
+      summary: Send OTP via 3-tier SMS Multi-Provider Hub with 4-layer anti-SMS-pumping protection
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, minLength: 8, maxLength: 128 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [tenant_id, app_id, country_code, phone_e164, purpose]
+              properties:
+                tenant_id: { type: string }
+                app_id: { type: string }
+                country_code: { type: string, pattern: '^[A-Z]{2}$' }
+                phone_e164: { type: string, pattern: '^\+[1-9][0-9]{6,14}$' }
+                purpose: { type: string, enum: [LOGIN_OTP, BIND_PHONE, STEP_UP_MFA, RECOVERY] }
+                device_fingerprint: { type: string }
+      responses:
+        '202':
+          description: OTP accepted for delivery (never returns plaintext OTP or echoes phone number)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [dispatch_id, cooldown_sec]
+                properties:
+                  dispatch_id: { type: string }
+                  cooldown_sec: { type: integer, minimum: 60 }
+        '429':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /v1/messaging/sms/otp/verify:
+    post:
+      tags: [Messaging]
+      operationId: verifySMSOTP
+      summary: Verify an issued SMS OTP code (constant-time hash comparison, strict attempt cap)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [tenant_id, app_id, dispatch_id, otp_code]
+              properties:
+                tenant_id: { type: string }
+                app_id: { type: string }
+                dispatch_id: { type: string }
+                otp_code: { type: string, pattern: '^[0-9]{6}$' }
+      responses:
+        '200':
+          description: OTP verified and session or verification token issued
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [verified]
+                properties:
+                  verified: { type: boolean }
+                  auth: { $ref: '#/components/schemas/AuthTokenPairResponse' }
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /v1/messaging/telegram/otp:
+    post:
+      tags: [Messaging]
+      operationId: sendTelegramOTP
+      summary: Deliver zero-SMS-cost OTP via Player Telegram Bot (strictly isolated from Ops Alert Bot token)
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, minLength: 8, maxLength: 128 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [tenant_id, app_id, telegram_user_id, purpose]
+              properties:
+                tenant_id: { type: string }
+                app_id: { type: string }
+                telegram_user_id: { type: string }
+                purpose: { type: string, enum: [LOGIN_OTP, STEP_UP_MFA, SECURITY_NOTICE] }
+      responses:
+        '202':
+          description: Telegram OTP dispatched
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [dispatch_id, cooldown_sec]
+                properties:
+                  dispatch_id: { type: string }
+                  cooldown_sec: { type: integer }
+
+  /compat/quicksdk/checkUserInfo:
+    get:
+      tags: [QuickSDK]
+      operationId: quickSDKCheckUserInfoGet
+      summary: QuickSDK legacy checkUserInfo compatibility endpoint (quicksdk.com/doc-1039.html)
+      parameters:
+        - name: uid
+          in: query
+          required: true
+          schema: { type: string }
+        - name: token
+          in: query
+          required: true
+          schema: { type: string }
+        - name: product_code
+          in: query
+          required: false
+          schema: { type: string }
+      responses:
+        '200':
+          description: QuickSDK checkUserInfo response
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/QuickSDKCheckUserResponse' }
+    post:
+      tags: [QuickSDK]
+      operationId: quickSDKCheckUserInfoPost
+      summary: QuickSDK legacy checkUserInfo compatibility endpoint (POST form/JSON)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [uid, token]
+              properties:
+                uid: { type: string }
+                token: { type: string }
+                product_code: { type: string }
+      responses:
+        '200':
+          description: QuickSDK checkUserInfo response
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/QuickSDKCheckUserResponse' }
+
+  /v1/ota/manifest:
+    get:
+      tags: [OTA]
+      operationId: getOTAManifest
+      summary: Resolve canonical snake_case multi-engine OTA hot-update manifest (Cache-Control no-store, 204 when up to date or outside canary)
+      parameters:
+        - name: X-OGS-App-Key
+          in: header
+          required: true
+          description: App key bound to (tenant_id, app_id, build_profile); missing or invalid key returns 401 Unauthorized, scope mismatch returns 403 Forbidden
+          schema: { type: string, minLength: 8, maxLength: 128 }
+        - name: tenant_id
+          in: query
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 64 }
+        - name: app_id
+          in: query
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 64 }
+        - name: platform
+          in: query
+          required: true
+          schema: { $ref: '#/components/schemas/OTAPlatform' }
+        - name: channel
+          in: query
+          required: true
+          schema: { $ref: '#/components/schemas/OTAChannel' }
+        - name: bundle_type
+          in: query
+          required: true
+          schema: { $ref: '#/components/schemas/OTABundleType' }
+        - name: build_profile
+          in: query
+          required: true
+          schema: { $ref: '#/components/schemas/BuildProfile' }
+        - name: native_version
+          in: query
+          required: true
+          schema: { type: string, pattern: '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$' }
+        - name: bundle_version
+          in: query
+          required: true
+          schema: { type: string, pattern: '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$' }
+        - name: device_id
+          in: query
+          required: false
+          description: Stable client device identifier for deterministic canary rollout bucketing (0..99)
+          schema: { type: string, maxLength: 128 }
+        - name: openid
+          in: query
+          required: false
+          description: Optional authenticated player openid used for deterministic canary bucketing
+          schema: { type: string, maxLength: 128 }
+      responses:
+        '200':
+          description: Active OTA release manifest (or force_store_update directive)
+          headers:
+            Cache-Control:
+              description: Strictly no-store (never cached by CDN/WebView)
+              schema: { type: string, enum: [no-store] }
+            X-OGS-OTA-Canary-Bucket:
+              description: Computed deterministic canary bucket (0..99)
+              schema: { type: integer, minimum: 0, maximum: 99 }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OTAManifestResponse' }
+        '204':
+          description: No newer OTA release available or device outside canary rollout percentage
+          headers:
+            Cache-Control:
+              schema: { type: string, enum: [no-store] }
+        '400':
+          $ref: '#/components/responses/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/UnauthorizedProblemResponse'
+        '403':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /api/v1/mobile/ota/manifest:
+    get:
+      tags: [OTA]
+      operationId: getMobileOTAManifestCompat
+      summary: Legacy Mobile (com.ogs.demo) backward-compatible camelCase OTA manifest endpoint (1:1 with live Capacitor app)
+      parameters:
+        - name: platform
+          in: query
+          required: true
+          schema: { type: string, enum: [ios, android] }
+        - name: nativeVersion
+          in: query
+          required: true
+          schema: { type: string, pattern: '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$' }
+        - name: bundleVersion
+          in: query
+          required: true
+          schema: { type: string, pattern: '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$' }
+        - name: channel
+          in: query
+          required: true
+          schema: { type: string, enum: [staging, prod] }
+        - name: appId
+          in: query
+          required: false
+          schema: { type: string, default: com.ogs.demo }
+        - name: deviceId
+          in: query
+          required: false
+          schema: { type: string, maxLength: 128 }
+      responses:
+        '200':
+          description: Active Legacy Mobile camelCase manifest (or forceStoreUpdate directive)
+          headers:
+            Cache-Control:
+              schema: { type: string, enum: [no-store] }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LegacyMobileOTAManifestCompatResponse' }
+        '204':
+          description: No newer OTA release available (empty body)
+          headers:
+            Cache-Control:
+              schema: { type: string, enum: [no-store] }
+        '400':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /v1/ota/telemetry:
+    post:
+      tags: [OTA]
+      operationId: reportOTATelemetry
+      summary: Report OGSDK.ota lifecycle telemetry (download, verify, apply, markReady, 10s watchdog auto-rollback) without PII
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OTATelemetryRequest' }
+      responses:
+        '202':
+          description: OTA telemetry event accepted
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [accepted]
+                properties:
+                  accepted: { type: boolean }
+        '400':
+          $ref: '#/components/responses/ErrorResponse'
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT (EdDSA)
+
+  responses:
+    ErrorResponse:
+      description: Structured error payload
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [code, message]
+            properties:
+              code: { type: string }
+              message: { type: string }
+              request_id: { type: string }
+    UnauthorizedProblemResponse:
+      description: Unauthorized — missing or invalid X-OGS-App-Key (RFC 7807 Problem Details)
+      headers:
+        Cache-Control:
+          schema: { type: string, enum: [no-store] }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/ProblemDetails' }
+        application/json:
+          schema: { $ref: '#/components/schemas/ProblemDetails' }
+
+  schemas:
+    ProblemDetails:
+      type: object
+      description: RFC 7807 Problem Details error response with backward-compatible code/message fields
+      required: [code, message]
+      properties:
+        type: { type: string, format: uri }
+        title: { type: string }
+        status: { type: integer, minimum: 400, maximum: 599 }
+        detail: { type: string }
+        instance: { type: string }
+        code: { type: string }
+        message: { type: string }
+        request_id: { type: string }
+    DecimalAmount:
+      type: string
+      description: Canonical decimal string for money/currency values (never float/number)
+      pattern: '^(0|[1-9][0-9]*)(\.[0-9]{1,8})?$'
+
+    BuildProfile:
+      type: string
+      enum: [STORE_SAFE, WEB_PORTAL_MINIAPP, WHITELABEL_CASINO, QUICKSDK_SHIM]
+
+    WalletOwnershipMode:
+      type: string
+      enum: [APP_OWNED_LEDGER, OGS_MANAGED_WALLET, EXTERNAL_SEAMLESS]
+
+    TargetScope:
+      type: object
+      properties:
+        server_id: { type: string, default: default }
+        role_id: { type: string }
+        content_ref:
+          type: string
+          maxLength: 64
+          description: 'VarChar(64) content ref: drama:<bookId>:ep:<chapterId> | story:<storyId>:ch:<chapterId> | audio:<seriesId>:tr:<trackId> | game:<gameId> | game_iap:<gameId>:<sku> | coin_pack:<goodsSku> | vip:<vipPlanSku>'
+
+    RuntimeConfigResponse:
+      type: object
+      required:
+        - tenantId
+        - appId
+        - configHash
+        - buildProfile
+        - authMethods
+        - paymentPolicy
+        - adPlacements
+        - manifestUrls
+        - maintenance
+        - minVersion
+        - forceUpdate
+        - featureFlags
+      properties:
+        tenantId: { type: string }
+        appId: { type: string }
+        configHash: { type: string, pattern: '^[a-f0-9]{16,64}$' }
+        buildProfile: { $ref: '#/components/schemas/BuildProfile' }
+        authMethods:
+          type: array
+          items: { type: string, enum: [APPLE, GOOGLE, PASSKEY, TELEGRAM_MINIAPP, SMS_OTP, GUEST] }
+        paymentPolicy:
+          type: object
+          required: [allowedMethods, walletOwnershipMode]
+          properties:
+            allowedMethods:
+              type: array
+              items: { type: string }
+            walletOwnershipMode: { $ref: '#/components/schemas/WalletOwnershipMode' }
+        adPlacements:
+          type: array
+          items:
+            type: object
+            required: [placementId, network, dailyCap]
+            properties:
+              placementId: { type: string }
+              network: { type: string }
+              dailyCap: { type: integer, minimum: 0 }
+        manifestUrls:
+          type: object
+          required: [i18n, fonts, art, audio]
+          properties:
+            i18n: { type: string, format: uri }
+            fonts: { type: string, format: uri }
+            art: { type: string, format: uri }
+            audio: { type: string, format: uri }
+        maintenance: { type: boolean }
+        minVersion: { type: string }
+        forceUpdate: { type: boolean }
+        featureFlags:
+          type: object
+          additionalProperties: true
+
+    GameManifestResponse:
+      type: object
+      description: Canonical snake_case per-game asset manifest aligned with app-manifest.schema.json
+      required: [game_slug, tenant_id, locale, config_hash, fonts, i18n, art, audio, skus]
+      properties:
+        game_slug: { type: string }
+        tenant_id: { type: string }
+        locale: { type: string }
+        config_hash: { type: string, pattern: '^[a-f0-9]{16,64}$' }
+        fonts:
+          type: array
+          items:
+            type: object
+            required: [family, url, sha256]
+            properties:
+              family: { type: string }
+              url: { type: string, format: uri }
+              sha256: { type: string }
+        i18n: { type: string, format: uri }
+        art:
+          type: object
+          additionalProperties: { type: string, format: uri }
+        audio:
+          type: object
+          additionalProperties: { type: string, format: uri }
+        skus:
+          type: array
+          items:
+            type: object
+            required: [sku_id, currency, price_dec]
+            properties:
+              sku_id: { type: string }
+              currency: { type: string }
+              price_dec: { $ref: '#/components/schemas/DecimalAmount' }
+
+    OAuthTokenRequest:
+      type: object
+      required: [tenant_id, app_id, id_token]
+      properties:
+        tenant_id: { type: string }
+        app_id: { type: string }
+        id_token: { type: string }
+        nonce: { type: string }
+        display_name: { type: string, maxLength: 40 }
+
+    AuthTokenPairResponse:
+      type: object
+      required: [access_token, refresh_token, token_type, expires_in, openid]
+      properties:
+        access_token: { type: string }
+        refresh_token: { type: string }
+        token_type: { type: string, enum: [Bearer] }
+        expires_in: { type: integer, description: Access token TTL in seconds (900s = 15m) }
+        openid: { type: string }
+        legacy_uid: { type: string }
+
+    PasskeyBeginResponse:
+      type: object
+      required: [challenge_id, options]
+      properties:
+        challenge_id: { type: string }
+        options: { type: object }
+
+    PasskeyFinishRequest:
+      type: object
+      required: [challenge_id, credential]
+      properties:
+        challenge_id: { type: string }
+        tenant_id: { type: string }
+        app_id: { type: string }
+        label: { type: string, maxLength: 64 }
+        credential: { type: object }
+
+    PasskeySummary:
+      type: object
+      required: [credential_id, label, transports, backup_eligible, backup_state, created_at]
+      properties:
+        credential_id: { type: string }
+        label: { type: string }
+        transports:
+          type: array
+          items: { type: string }
+        backup_eligible: { type: boolean }
+        backup_state: { type: boolean }
+        created_at: { type: string, format: date-time }
+        last_used_at: { type: string, format: date-time }
+
+    PlayerRoleReport:
+      type: object
+      required: [app_id, server_id, server_name, role_id, role_name, role_level]
+      properties:
+        app_id: { type: string }
+        server_id: { type: string }
+        server_name: { type: string }
+        role_id: { type: string }
+        role_name: { type: string }
+        role_level: { type: integer, minimum: 0 }
+        vip_level: { type: integer, minimum: 0 }
+
+    CheckoutSheetResponse:
+      type: object
+      required: [sku_id, currency, price_dec, build_profile, methods]
+      properties:
+        sku_id: { type: string }
+        currency: { type: string }
+        price_dec: { $ref: '#/components/schemas/DecimalAmount' }
+        build_profile: { $ref: '#/components/schemas/BuildProfile' }
+        methods:
+          type: array
+          items:
+            type: object
+            required: [provider, display_name, flow_type]
+            properties:
+              provider: { type: string }
+              display_name: { type: string }
+              flow_type: { type: string, enum: [STORE_IAP, NATIVE_QR, REDIRECT_WEBVIEW, PLATFORM_COIN] }
+
+    IAPVerifyRequest:
+      type: object
+      required: [provider, sku_id, product_id]
+      properties:
+        provider: { type: string, enum: [APPLE_IAP, GOOGLE_IAP] }
+        sku_id: { type: string }
+        product_id: { type: string }
+        signed_transaction_jws: { type: string }
+        purchase_token: { type: string }
+        target_scope: { $ref: '#/components/schemas/TargetScope' }
+        out_order_no: { type: string, maxLength: 64 }
+        extras_params: { type: string }
+
+    BillingOrderResponse:
+      type: object
+      required: [external_order_id, status, sku_id, currency, gross_fiat_dec, wallet_ownership_mode]
+      properties:
+        external_order_id: { type: string }
+        status: { type: string, enum: [PENDING, VERIFIED, FULFILLMENT_PENDING, FULFILLED, REFUNDED, CHARGEBACK] }
+        sku_id: { type: string }
+        currency: { type: string }
+        gross_fiat_dec: { $ref: '#/components/schemas/DecimalAmount' }
+        wallet_ownership_mode: { $ref: '#/components/schemas/WalletOwnershipMode' }
+        checkout_url: { type: string, format: uri }
+
+    AdSSVCallbackRequest:
+      type: object
+      required: [ssv_tx_id, intent_id, placement_id, signature]
+      properties:
+        ssv_tx_id: { type: string }
+        intent_id: { type: string }
+        placement_id: { type: string }
+        reward_amount_dec: { $ref: '#/components/schemas/DecimalAmount' }
+        signature: { type: string }
+        key_id: { type: string }
+        timestamp_unix: { type: integer }
+
+    QuickSDKCheckUserResponse:
+      type: object
+      required: [status, message, data]
+      properties:
+        status: { type: boolean }
+        message: { type: string }
+        data:
+          type: object
+          required: [uid, isGuest, age]
+          properties:
+            uid: { type: string }
+            isGuest: { type: boolean }
+            age: { type: integer, minimum: 0 }
+
+    OTAPlatform:
+      type: string
+      enum: [ios, android, web, unity_ios, unity_android, all]
+
+    OTAChannel:
+      type: string
+      enum: [dev, staging, prod]
+
+    OTABundleType:
+      type: string
+      description: 6 multi-engine bundle types locked by build_profile (DIRECT_APK strictly forbidden in STORE_SAFE; ASSET_PACK_ZIP forbids executable code)
+      enum: [WEB_BUNDLE_ZIP, UNITY_ADDRESSABLES, COCOS_MANIFEST, RN_JS_BUNDLE, ASSET_PACK_ZIP, DIRECT_APK]
+
+    OTADeltaFile:
+      type: object
+      required: [path, sha256, size_bytes]
+      properties:
+        path: { type: string, minLength: 1, maxLength: 512 }
+        sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+        size_bytes: { type: integer, format: int64, minimum: 1 }
+        url: { type: string, format: uri }
+
+    OTAManifestResponse:
+      type: object
+      description: Canonical OGSDK v1 snake_case OTA manifest aligned with contracts/schemas/ota-manifest.schema.json (url/sha256/size_bytes/ed25519_sig_b64/files omitted when force_store_update=true; ed25519_sig_v2_b64 signs v2 canonical payload including force_store_update, store_url, files_sha256, and pointer_version)
+      required:
+        - release_id
+        - tenant_id
+        - app_id
+        - platform
+        - channel
+        - bundle_type
+        - build_profile
+        - version
+        - min_native_version
+        - rollout_percent
+        - mandatory
+        - force_store_update
+        - store_url
+        - published_at
+      properties:
+        release_id: { type: string }
+        tenant_id: { type: string }
+        app_id: { type: string }
+        platform: { $ref: '#/components/schemas/OTAPlatform' }
+        channel: { $ref: '#/components/schemas/OTAChannel' }
+        bundle_type: { $ref: '#/components/schemas/OTABundleType' }
+        build_profile: { $ref: '#/components/schemas/BuildProfile' }
+        version: { type: string, pattern: '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$' }
+        min_native_version: { type: string, pattern: '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$' }
+        url: { type: string, format: uri }
+        sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+        size_bytes: { type: integer, format: int64, minimum: 1 }
+        rollout_percent: { type: integer, minimum: 0, maximum: 100 }
+        mandatory: { type: boolean }
+        force_store_update: { type: boolean }
+        store_url: { type: string }
+        release_notes: { type: string }
+        signature_version:
+          type: integer
+          enum: [1, 2]
+          description: Canonical OTA Ed25519 signing version (2 when ed25519_sig_v2_b64 is present, 1 for legacy v1-only signatures)
+        pointer_version:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Monotonically increasing channel pointer version (incremented on Activate/Rollback/Rollout) bound into canonical v2 signature for anti-replay while permitting deliberate rollbacks
+        ed25519_sig_b64:
+          type: string
+          description: Legacy v1 signature (mandatory on prod when force_store_update is false). Base64-encoded 64-byte Ed25519 signature over v1|<tenant_id>|<app_id>|<platform>|<channel>|<bundle_type>|<version>|<min_native_version>|<sha256>|<size_bytes>
+          pattern: '^[A-Za-z0-9+/]{86}==$'
+        ed25519_sig_v2_b64:
+          type: string
+          description: Canonical v2 Base64-encoded 64-byte Ed25519 signature over v2|<tenant_id>|<app_id>|<platform>|<channel>|<bundle_type>|<version>|<min_native_version>|<sha256>|<size_bytes>|<force_store_update>|<store_url>|<files_sha256>|<pointer_version> (always signed by server when signer is configured, including force_store_update=true)
+          pattern: '^[A-Za-z0-9+/]{86}==$'
+        ed25519_key_id: { type: string }
+        files:
+          type: array
+          items: { $ref: '#/components/schemas/OTADeltaFile' }
+        published_at: { type: string, format: date-time }
+
+    LegacyMobileOTAManifestCompatResponse:
+      type: object
+      description: 1:1 camelCase compatibility manifest for live Legacy Mobile (com.ogs.demo) Capacitor client (url/sha256/sizeBytes/signature omitted when forceStoreUpdate=true; signedPlatform, pointerVersion, signatureVersion, and ed25519SigV2B64 provide canonical v2 & platform=all verification)
+      required:
+        - version
+        - channel
+        - minNativeVersion
+        - mandatory
+        - forceStoreUpdate
+        - storeUrl
+        - releaseNotesVi
+        - publishedAt
+      properties:
+        version: { type: string }
+        channel: { type: string, enum: [staging, prod] }
+        url: { type: string, format: uri }
+        sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+        sizeBytes: { type: integer, format: int64, minimum: 1 }
+        minNativeVersion: { type: string }
+        mandatory: { type: boolean }
+        forceStoreUpdate: { type: boolean }
+        storeUrl: { type: string }
+        releaseNotesVi: { type: string }
+        signature: { type: string }
+        signedPlatform:
+          $ref: '#/components/schemas/OTAPlatform'
+          description: Exact platform token signed into the Ed25519 canonical payload (e.g. ios, android, or all)
+        pointerVersion:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Monotonically increasing channel pointer version bound into canonical v2 signature
+        signatureVersion:
+          type: integer
+          enum: [1, 2]
+          description: Canonical OTA Ed25519 signing version (2 when ed25519SigV2B64 is present)
+        ed25519SigV2B64:
+          type: string
+          pattern: '^[A-Za-z0-9+/]{86}==$'
+          description: Base64-encoded 64-byte Ed25519 signature over canonical v2 string (signed even when forceStoreUpdate=true)
+        ed25519KeyId:
+          type: string
+          minLength: 1
+          maxLength: 128
+        publishedAt: { type: string, format: date-time }
+
+    OTATelemetryRequest:
+      type: object
+      required: [tenant_id, app_id, platform, channel, bundle_type, build_profile, current_version, native_version, event]
+      properties:
+        tenant_id: { type: string, minLength: 1, maxLength: 64 }
+        app_id: { type: string, minLength: 1, maxLength: 64 }
+        platform: { $ref: '#/components/schemas/OTAPlatform' }
+        channel: { $ref: '#/components/schemas/OTAChannel' }
+        bundle_type: { $ref: '#/components/schemas/OTABundleType' }
+        build_profile: { $ref: '#/components/schemas/BuildProfile' }
+        release_id: { type: string }
+        current_version: { type: string }
+        target_version: { type: string }
+        native_version: { type: string }
+        event:
+          type: string
+          enum: [CHECKED, DOWNLOAD_STARTED, DOWNLOAD_COMPLETED, VERIFIED, APPLIED, MARKED_READY, ROLLBACK_TRIGGERED, VERIFY_FAILED, STORE_REDIRECT]
+        error_code: { type: string, maxLength: 64 }
+        rollback_reason: { type: string, maxLength: 256 }
+        watchdog_elapsed_ms: { type: integer, minimum: 0 }
+        device_id_hash: { type: string, maxLength: 128 }

@@ -1,0 +1,317 @@
+openapi: 3.1.0
+info:
+  title: OGS Managed Wallet S2S Contract
+  version: 1.0.0
+  description: >
+    Server-to-Server (S2S) Managed Wallet API exposed by OGS Core for lightweight casual game
+    backends operating in `OGS_MANAGED_WALLET` mode (apps using `APP_OWNED_LEDGER` or
+    `EXTERNAL_SEAMLESS` are rejected fail-closed with HTTP 403 `WALLET_MODE_NOT_MANAGED`).
+    All monetary amounts are encoded strictly as canonical decimal strings (`NUMERIC(24,8)`,
+    zero float/double/JSON numbers). Mutating endpoints enforce `Idempotency-Key` deduplication
+    and atomic double-entry posting with non-negative `USER_MAIN` overdraft checks.
+servers:
+  - url: https://ogs-core.internal
+    description: OGS Core Internal S2S Gateway
+security:
+  - ServiceKeyAuth: []
+  - MutualTLS: []
+paths:
+  /internal/ogs/v1/wallet/balance:
+    get:
+      operationId: getManagedWalletBalance
+      summary: Query current OGS_MANAGED_WALLET balance for a player account
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+        - name: tenant_id
+          in: query
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 128 }
+        - name: app_id
+          in: query
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 128 }
+        - name: openid
+          in: query
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 128 }
+        - name: currency
+          in: query
+          required: true
+          description: Product currency code (e.g. COIN, GEM, GOLD)
+          schema: { type: string, pattern: '^[A-Z0-9_]{2,32}$' }
+      responses:
+        '200':
+          description: Current balance snapshot in decimal string form
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WalletBalanceResponse' }
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/WalletModeNotManaged'
+
+  /internal/ogs/v1/wallet/debit:
+    post:
+      operationId: debitManagedWallet
+      summary: Debit player managed wallet for gameplay spend (USER_MAIN -> PLATFORM_REVENUE)
+      description: >
+        Posts an atomic double-entry journal debiting `USER_MAIN:<openid>` and crediting
+        `PLATFORM_REVENUE:<currency>` with `allow_negative=false`. Fails closed with HTTP 422
+        `INSUFFICIENT_FUNDS` if balance would become negative, or HTTP 409 RFC 7807 on
+        `Idempotency-Key` payload mismatch.
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/WalletDebitRequest' }
+      responses:
+        '200':
+          description: Debit posted or idempotently replayed
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WalletMutationResponse' }
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/WalletModeNotManaged'
+        '409':
+          $ref: '#/components/responses/ConflictProblem'
+        '422':
+          $ref: '#/components/responses/InsufficientFundsProblem'
+
+  /internal/ogs/v1/wallet/credit:
+    post:
+      operationId: creditManagedWallet
+      summary: Credit player managed wallet for gameplay reward (HOUSE_PROMO -> USER_MAIN)
+      description: >
+        Posts an atomic double-entry journal debiting `HOUSE_PROMO:<currency>` and crediting
+        `USER_MAIN:<openid>` with strict `Idempotency-Key` deduplication.
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/WalletCreditRequest' }
+      responses:
+        '200':
+          description: Credit posted or idempotently replayed
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WalletMutationResponse' }
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/WalletModeNotManaged'
+        '409':
+          $ref: '#/components/responses/ConflictProblem'
+
+  /internal/ogs/v1/wallet/refund:
+    post:
+      operationId: refundManagedWallet
+      summary: Reverse a prior gameplay debit back to player managed wallet (PLATFORM_REVENUE -> USER_MAIN)
+      description: >
+        Posts an atomic double-entry journal debiting `PLATFORM_REVENUE:<currency>` and crediting
+        `USER_MAIN:<openid>` referencing `original_reference_id`, with `Idempotency-Key` deduplication.
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/WalletRefundRequest' }
+      responses:
+        '200':
+          description: Refund posted or idempotently replayed
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WalletMutationResponse' }
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/WalletModeNotManaged'
+        '409':
+          $ref: '#/components/responses/ConflictProblem'
+        '422':
+          $ref: '#/components/responses/UnprocessableProblem'
+
+components:
+  securitySchemes:
+    ServiceKeyAuth:
+      type: apiKey
+      in: header
+      name: X-OGS-Service-Key
+      description: Per-tenant/app S2S service key verified in constant time (SHA-256 digest registry)
+    MutualTLS:
+      type: mutualTLS
+      description: Internal mTLS client certificate pinned to an authorized game backend identity
+
+  parameters:
+    RequestId:
+      name: X-Request-Id
+      in: header
+      required: true
+      description: Caller correlation ID propagated in structured logs (never PII)
+      schema: { type: string, minLength: 8, maxLength: 128 }
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: Unique idempotency token per logical wallet mutation (replays require identical payload)
+      schema: { type: string, minLength: 8, maxLength: 128 }
+
+  responses:
+    BadRequest:
+      description: Invalid parameters or malformed decimal string
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/ProblemDetails' }
+    Unauthorized:
+      description: Missing or invalid X-OGS-Service-Key / mTLS client identity
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/ProblemDetails' }
+    WalletModeNotManaged:
+      description: App is not configured for wallet_ownership_mode=OGS_MANAGED_WALLET
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/ProblemDetails' }
+    ConflictProblem:
+      description: Idempotency-Key reused with a different request payload (RFC 7807)
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/ProblemDetails' }
+    InsufficientFundsProblem:
+      description: Player USER_MAIN balance is insufficient for the requested debit (INSUFFICIENT_FUNDS)
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/ProblemDetails' }
+    UnprocessableProblem:
+      description: Refund cannot be applied to the referenced transaction
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/ProblemDetails' }
+
+  schemas:
+    DecimalAmount:
+      type: string
+      description: Non-negative canonical decimal string (up to 8 fractional digits, matching NUMERIC(24,8))
+      pattern: '^(0|[1-9][0-9]*)(\.[0-9]{1,8})?$'
+
+    PositiveDecimalAmount:
+      type: string
+      description: Strictly positive (> 0) canonical decimal string (up to 8 fractional digits, never float/number)
+      pattern: '^([1-9][0-9]*(\.[0-9]{1,8})?|0\.([1-9][0-9]{0,7}|0[1-9][0-9]{0,6}|00[1-9][0-9]{0,5}|000[1-9][0-9]{0,4}|0000[1-9][0-9]{0,3}|00000[1-9][0-9]{0,2}|000000[1-9][0-9]?|0000000[1-9]))$'
+
+    WalletBalanceResponse:
+      type: object
+      required: [tenant_id, app_id, openid, account_id, currency, balance_dec]
+      properties:
+        tenant_id: { type: string }
+        app_id: { type: string }
+        openid: { type: string }
+        account_id: { type: string, description: 'Canonical ledger account ID: USER_MAIN:<openid>' }
+        currency: { type: string, pattern: '^[A-Z0-9_]{2,32}$' }
+        balance_dec: { $ref: '#/components/schemas/DecimalAmount' }
+        updated_at:
+          type: ['string', 'null']
+          format: date-time
+          description: Timestamp of the most recent posted entry (null when account has no entries)
+
+    WalletDebitRequest:
+      type: object
+      required: [tenant_id, app_id, openid, currency, amount_dec, reason_code, reference_id]
+      properties:
+        tenant_id: { type: string, minLength: 1, maxLength: 128 }
+        app_id: { type: string, minLength: 1, maxLength: 128 }
+        openid: { type: string, minLength: 1, maxLength: 128 }
+        currency: { type: string, pattern: '^[A-Z0-9_]{2,32}$' }
+        amount_dec: { $ref: '#/components/schemas/PositiveDecimalAmount' }
+        reason_code: { type: string, minLength: 1, maxLength: 64 }
+        reference_id: { type: string, minLength: 1, maxLength: 128 }
+        memo: { type: string, maxLength: 256 }
+        metadata:
+          type: object
+          additionalProperties: { type: string }
+
+    WalletCreditRequest:
+      type: object
+      required: [tenant_id, app_id, openid, currency, amount_dec, reason_code, reference_id]
+      properties:
+        tenant_id: { type: string, minLength: 1, maxLength: 128 }
+        app_id: { type: string, minLength: 1, maxLength: 128 }
+        openid: { type: string, minLength: 1, maxLength: 128 }
+        currency: { type: string, pattern: '^[A-Z0-9_]{2,32}$' }
+        amount_dec: { $ref: '#/components/schemas/PositiveDecimalAmount' }
+        reason_code: { type: string, minLength: 1, maxLength: 64 }
+        reference_id: { type: string, minLength: 1, maxLength: 128 }
+        memo: { type: string, maxLength: 256 }
+        metadata:
+          type: object
+          additionalProperties: { type: string }
+
+    WalletRefundRequest:
+      type: object
+      required: [tenant_id, app_id, openid, currency, original_reference_id, amount_dec, reason_code]
+      properties:
+        tenant_id: { type: string, minLength: 1, maxLength: 128 }
+        app_id: { type: string, minLength: 1, maxLength: 128 }
+        openid: { type: string, minLength: 1, maxLength: 128 }
+        currency: { type: string, pattern: '^[A-Z0-9_]{2,32}$' }
+        original_reference_id: { type: string, minLength: 1, maxLength: 128 }
+        reference_id: { type: string, minLength: 1, maxLength: 128 }
+        amount_dec: { $ref: '#/components/schemas/PositiveDecimalAmount' }
+        reason_code: { type: string, minLength: 1, maxLength: 64 }
+        memo: { type: string, maxLength: 256 }
+        metadata:
+          type: object
+          additionalProperties: { type: string }
+
+    WalletMutationResponse:
+      type: object
+      required: [ledger_tx_id, idempotent_replay, tenant_id, app_id, openid, currency, amount_dec, balance_dec, committed_at]
+      properties:
+        ledger_tx_id: { type: string }
+        idempotent_replay: { type: boolean }
+        tenant_id: { type: string }
+        app_id: { type: string }
+        openid: { type: string }
+        currency: { type: string, pattern: '^[A-Z0-9_]{2,32}$' }
+        amount_dec: { $ref: '#/components/schemas/PositiveDecimalAmount' }
+        balance_dec: { $ref: '#/components/schemas/DecimalAmount' }
+        committed_at: { type: string, format: date-time }
+
+    ProblemDetails:
+      type: object
+      description: RFC 7807 Problem Details with structured OGS error code
+      required: [type, title, status, detail, code]
+      properties:
+        type: { type: string, format: uri }
+        title: { type: string }
+        status: { type: integer, minimum: 400, maximum: 599 }
+        detail: { type: string }
+        code:
+          type: string
+          enum:
+            - INVALID_ARGUMENT
+            - UNAUTHORIZED
+            - WALLET_MODE_NOT_MANAGED
+            - IDEMPOTENCY_CONFLICT
+            - ALREADY_EXISTS
+            - INSUFFICIENT_FUNDS
+            - NOT_FOUND
+            - INTERNAL
+        message: { type: string }

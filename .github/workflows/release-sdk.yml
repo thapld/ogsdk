@@ -1,0 +1,77 @@
+name: OGSDK Multi-Platform CI & Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+jobs:
+  web-sdk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Build Web SDK (ESM + UMD) & audit STORE_SAFE
+        working-directory: sdks/web
+        run: node scripts/build.mjs
+
+  ios-swiftpm:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build root SwiftPM package
+        run: swift build
+
+  android-sdk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+      - name: Assemble all 4 Android flavors
+        working-directory: sdks/android
+        run: |
+          gradle --no-daemon \
+            assembleStoreSafeRelease \
+            assembleWebPortalMiniappRelease \
+            assembleWhitelabelCasinoRelease \
+            assembleQuicksdkShimRelease
+
+  unity-csharp:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+      - name: Compile and run Unity C# STORE_SAFE hardening tests
+        run: |
+          WORK_DIR="/tmp/ogsdk-unity-ci"
+          rm -rf "$WORK_DIR" && mkdir -p "$WORK_DIR"
+          cat <<PROJ > "$WORK_DIR/OgsUnityTests.csproj"
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup>
+              <OutputType>Exe</OutputType>
+              <TargetFramework>net8.0</TargetFramework>
+              <DefineConstants>OGS_PROFILE_STORE_SAFE;OGS_STANDALONE_CSHARP_TESTS</DefineConstants>
+              <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+              <Nullable>disable</Nullable>
+            </PropertyGroup>
+            <ItemGroup>
+              <Compile Include="${PWD}/sdks/unity/Runtime/Core/*.cs" />
+              <Compile Include="${PWD}/sdks/unity/Runtime/StoreSafe/*.cs" />
+              <Compile Include="${PWD}/sdks/unity/Tests/OgsUnityHardeningTests.cs" />
+            </ItemGroup>
+          </Project>
+          PROJ
+          dotnet run --project "$WORK_DIR/OgsUnityTests.csproj" --configuration Release
+          rm -rf "$WORK_DIR"
