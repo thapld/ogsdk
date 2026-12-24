@@ -1,0 +1,25 @@
+[package]
+name = "ogs-server-sdk"
+version = "1.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Lightweight OGS Server Helper SDK for Rust: EdDSA JWKS Verifier with sv revocation, S2S Webhook Verifier (Ed25519 + HMAC-SHA256), and Managed Wallet Client."
+
+[dependencies]
+async-trait = "0.1"
+base64 = "0.22"
+ed25519-dalek = "3.0"
+hex = "0.4"
+hmac = "0.12"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "ring", "tls12", "webpki-tokio", "webpki-roots"] }
+hyper-util = { version = "0.1", features = ["client", "client-legacy", "http1", "tokio"] }
+rust_decimal = { version = "1.43", features = ["serde-with-str"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "2.0"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }

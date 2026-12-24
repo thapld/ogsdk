@@ -176,15 +176,20 @@ public final class OGSHttpClient: @unchecked Sendable {
     private let appKey: String
     private let transport: OGSHttpTransport
     private let sessionStore: OGSSessionStore
+    private let maxSafeRetries: Int
     private let lock = NSLock()
     private var etagCache: [String: (etag: String, configHash: String?, data: Data)] = [:]
+    private var serverTimeObserver: (@Sendable (String) -> Void)?
+    private var ensureFreshSessionHandler: (@Sendable () async throws -> Void)?
+    private var refreshOnUnauthorizedHandler: (@Sendable () async -> Bool)?
 
     public init(
         baseUrl: String,
         appKey: String = "",
         transport: OGSHttpTransport,
         sessionStore: OGSSessionStore,
-        allowInsecureLocalhost: Bool = false
+        allowInsecureLocalhost: Bool = false,
+        maxSafeRetries: Int = 2
     ) throws {
         let trimmed = OGSURLValidator.stripTrailingSlashes(baseUrl)
         _ = try OGSURLValidator.validateHTTPSURL(
@@ -196,6 +201,19 @@ public final class OGSHttpClient: @unchecked Sendable {
         self.appKey = appKey
         self.transport = transport
         self.sessionStore = sessionStore
+        self.maxSafeRetries = max(0, min(5, maxSafeRetries))
+    }
+
+    public func configureSessionHooks(
+        onServerTime: (@Sendable (String) -> Void)?,
+        ensureFreshSession: (@Sendable () async throws -> Void)?,
+        refreshOnUnauthorized: (@Sendable () async -> Bool)?
+    ) {
+        lock.lock()
+        serverTimeObserver = onServerTime
+        ensureFreshSessionHandler = ensureFreshSession
+        refreshOnUnauthorizedHandler = refreshOnUnauthorized
+        lock.unlock()
     }
 
     public func buildURL(path: String, query: [String: String?] = [:]) throws -> URL {
@@ -224,24 +242,104 @@ public final class OGSHttpClient: @unchecked Sendable {
         bodyData: Data? = nil,
         authenticated: Bool = false,
         includeAppKey: Bool = false,
-        idempotencyKey: String? = nil
+        idempotencyKey: String? = nil,
+        extraHeaders: [String: String] = [:],
+        skipAutoRefresh: Bool = false,
+        retrySafe: Bool? = nil
     ) async throws -> Response {
-        let url = try buildURL(path: path, query: query)
-        let headers = try buildHeaders(
-            hasBody: bodyData != nil,
-            authenticated: authenticated,
-            includeAppKey: includeAppKey,
-            idempotencyKey: idempotencyKey
-        )
-        let response = try await transport.send(
-            OGSHttpRequest(method: method, url: url, headers: headers, body: bodyData)
-        )
-        try ensureSuccess(response)
-        do {
-            return try JSONDecoder().decode(Response.self, from: response.body)
-        } catch {
-            throw OGSSdkError.validation("Failed to decode JSON response: \(error.localizedDescription)")
+        let (ensureFresh, refresh401) = lock.withLock {
+            (ensureFreshSessionHandler, refreshOnUnauthorizedHandler)
         }
+        if authenticated && !skipAutoRefresh, let ensureFresh {
+            try await ensureFresh()
+        }
+
+        let canReplay401 = authenticated && !skipAutoRefresh && refresh401 != nil && !Self.isNonReplayAuthPath(path)
+        let canRetryTransient: Bool
+        if let explicit = retrySafe {
+            canRetryTransient = explicit
+        } else if method.uppercased() == "GET" {
+            canRetryTransient = true
+        } else {
+            canRetryTransient = false
+        }
+        let maxAttempts = canRetryTransient ? (maxSafeRetries + 1) : 1
+
+        func executeOnce() async throws -> Response {
+            let url = try buildURL(path: path, query: query)
+            var headers = try buildHeaders(
+                hasBody: bodyData != nil,
+                authenticated: authenticated,
+                includeAppKey: includeAppKey,
+                idempotencyKey: idempotencyKey
+            )
+            for (k, v) in extraHeaders {
+                headers[k] = v
+            }
+            let response = try await transport.send(
+                OGSHttpRequest(method: method, url: url, headers: headers, body: bodyData)
+            )
+            captureServerTime(response)
+            try ensureSuccess(response)
+            do {
+                return try JSONDecoder().decode(Response.self, from: response.body)
+            } catch {
+                throw OGSSdkError.validation("Failed to decode JSON response: \(error.localizedDescription)")
+            }
+        }
+
+        var did401Replay = false
+        for attempt in 0..<maxAttempts {
+            do {
+                return try await executeOnce()
+            } catch let err as OGSSdkError {
+                if canReplay401 && !did401Replay, case .api(let payload) = err,
+                   Self.isAccessTokenUnauthorized(path: path, httpStatus: payload.httpStatus, code: payload.code),
+                   let refresh401 {
+                    let refreshed = await refresh401()
+                    if refreshed {
+                        did401Replay = true
+                        return try await executeOnce()
+                    }
+                }
+                let isRetryable: Bool
+                switch err {
+                case .network: isRetryable = true
+                case .api(let payload): isRetryable = payload.isRetryable
+                default: isRetryable = false
+                }
+                if canRetryTransient && isRetryable && (attempt + 1) < maxAttempts {
+                    let delayNs = UInt64(10_000_000) * UInt64(1 << attempt)
+                    try? await Task.sleep(nanoseconds: delayNs)
+                    continue
+                }
+                throw err
+            }
+        }
+        throw OGSSdkError.network("Request failed after retries.")
+    }
+
+    private static let accessToken401Codes: Set<String> = [
+        "UNAUTHORIZED",
+        "TOKEN_EXPIRED",
+        "INVALID_TOKEN",
+        "INVALID_ACCESS_TOKEN",
+        "ACCESS_TOKEN_EXPIRED",
+        "MISSING_TOKEN",
+        "OGS_HTTP_401"
+    ]
+
+    private static func isNonReplayAuthPath(_ path: String) -> Bool {
+        path == "/v1/auth/refresh" ||
+            path == "/v1/auth/guest" ||
+            path.hasPrefix("/v1/auth/oauth/") ||
+            path.hasPrefix("/v1/auth/passkey/login/") ||
+            path.hasPrefix("/v1/auth/telegram/")
+    }
+
+    private static func isAccessTokenUnauthorized(path: String, httpStatus: Int, code: String) -> Bool {
+        guard httpStatus == 401, !isNonReplayAuthPath(path) else { return false }
+        return accessToken401Codes.contains(code.uppercased())
     }
 
     public func requestRaw(
@@ -307,6 +405,7 @@ public final class OGSHttpClient: @unchecked Sendable {
         path: String,
         query: [String: String?] = [:],
         includeAppKey: Bool = false,
+        extraHeaders: [String: String] = [:],
         validate: ((Response) throws -> Void)? = nil
     ) async throws -> OGSCachedResult<Response> {
         let url = try buildURL(path: path, query: query)
@@ -319,45 +418,74 @@ public final class OGSHttpClient: @unchecked Sendable {
             includeAppKey: includeAppKey,
             idempotencyKey: nil
         )
-        if let cached {
+        for (k, v) in extraHeaders {
+            headers[k] = v
+        }
+        if let cached, headers["If-None-Match"] == nil {
             headers["If-None-Match"] = cached.etag
         }
 
-        let response = try await transport.send(OGSHttpRequest(method: "GET", url: url, headers: headers))
-        if response.statusCode == 304 {
-            guard let cached else {
-                throw OGSSdkError.api(
-                    OGSApiErrorPayload(
-                        httpStatus: 304,
-                        code: "OGS_CACHE_MISS_304",
-                        message: "Received 304 Not Modified without cached snapshot."
+        let maxAttempts = maxSafeRetries + 1
+        for attempt in 0..<maxAttempts {
+            do {
+                let response = try await transport.send(OGSHttpRequest(method: "GET", url: url, headers: headers))
+                captureServerTime(response)
+                if response.statusCode == 304 {
+                    guard let cached else {
+                        throw OGSSdkError.api(
+                            OGSApiErrorPayload(
+                                httpStatus: 304,
+                                code: "OGS_CACHE_MISS_304",
+                                message: "Received 304 Not Modified without cached snapshot."
+                            )
+                        )
+                    }
+                    let decoded = try JSONDecoder().decode(Response.self, from: cached.data)
+                    return OGSCachedResult(
+                        data: decoded,
+                        etag: cached.etag,
+                        configHash: cached.configHash,
+                        notModified: true
                     )
-                )
+                }
+
+                try ensureSuccess(response)
+                let decoded: Response
+                do {
+                    decoded = try JSONDecoder().decode(Response.self, from: response.body)
+                } catch {
+                    throw OGSSdkError.validation("Failed to decode cached JSON response: \(error.localizedDescription)")
+                }
+                try validate?(decoded)
+
+                let etag = response.header("ETag")
+                let configHash = response.header("X-OGS-Config-Hash")
+                if let etag {
+                    writeCache(for: cacheKey, value: (etag, configHash, response.body))
+                }
+                return OGSCachedResult(data: decoded, etag: etag, configHash: configHash, notModified: false)
+            } catch let err as OGSSdkError {
+                let isRetryable: Bool
+                switch err {
+                case .network: isRetryable = true
+                case .api(let payload): isRetryable = payload.isRetryable
+                default: isRetryable = false
+                }
+                if isRetryable && (attempt + 1) < maxAttempts {
+                    let delayNs = UInt64(10_000_000) * UInt64(1 << attempt)
+                    try? await Task.sleep(nanoseconds: delayNs)
+                    continue
+                }
+                throw err
             }
-            let decoded = try JSONDecoder().decode(Response.self, from: cached.data)
-            return OGSCachedResult(
-                data: decoded,
-                etag: cached.etag,
-                configHash: cached.configHash,
-                notModified: true
-            )
         }
+        throw OGSSdkError.network("GET request failed after retries.")
+    }
 
-        try ensureSuccess(response)
-        let decoded: Response
-        do {
-            decoded = try JSONDecoder().decode(Response.self, from: response.body)
-        } catch {
-            throw OGSSdkError.validation("Failed to decode cached JSON response: \(error.localizedDescription)")
-        }
-        try validate?(decoded)
-
-        let etag = response.header("ETag")
-        let configHash = response.header("X-OGS-Config-Hash")
-        if let etag {
-            writeCache(for: cacheKey, value: (etag, configHash, response.body))
-        }
-        return OGSCachedResult(data: decoded, etag: etag, configHash: configHash, notModified: false)
+    private func captureServerTime(_ response: OGSHttpResponse) {
+        guard let val = response.header("X-OGS-Server-Time") else { return }
+        let obs = lock.withLock { serverTimeObserver }
+        obs?(val)
     }
 
     private func buildHeaders(
@@ -366,7 +494,10 @@ public final class OGSHttpClient: @unchecked Sendable {
         includeAppKey: Bool,
         idempotencyKey: String?
     ) throws -> [String: String] {
-        var headers: [String: String] = ["Accept": "application/json"]
+        var headers: [String: String] = [
+            "Accept": "application/json",
+            "X-OGS-Client": "ogsdk"
+        ]
         if hasBody {
             headers["Content-Type"] = "application/json"
         }
@@ -406,6 +537,43 @@ public final class OGSHttpClient: @unchecked Sendable {
             let code = (obj["code"] as? String) ?? derivedCode ?? "HTTP_\(response.statusCode)"
             let message = (obj["message"] as? String) ?? detail ?? title ?? "OGS API error HTTP \(response.statusCode)"
             let reqId = (obj["request_id"] as? String) ?? fallbackRequestId
+            if response.statusCode == 428 || code == "STEP_UP_REQUIRED" {
+                let challengeId = (obj["challenge_id"] as? String) ?? ""
+                let scope = (obj["scope"] as? String) ?? ""
+                let allowedMethods = (obj["allowed_methods"] as? [String]) ?? []
+                let expiresIn = (obj["expires_in"] as? Int) ?? 300
+                return .stepUpRequired(
+                    OGSStepUpChallenge(
+                        code: code,
+                        message: message,
+                        challengeId: challengeId,
+                        scope: scope,
+                        allowedMethods: allowedMethods,
+                        expiresIn: expiresIn,
+                        requestId: reqId
+                    )
+                )
+            }
+            if response.statusCode == 403 && code == "CAPTCHA_REQUIRED" {
+                let provider = (obj["provider"] as? String) ?? "altcha"
+                let riskTier = (obj["risk_tier"] as? String) ?? "medium"
+                var altcha: OGSAltchaChallenge?
+                if let chObj = obj["challenge"],
+                   let chData = try? JSONSerialization.data(withJSONObject: chObj),
+                   let decoded = try? JSONDecoder().decode(OGSAltchaChallenge.self, from: chData) {
+                    altcha = decoded
+                }
+                return .captchaRequired(
+                    OGSCaptchaChallengeError(
+                        code: code,
+                        message: message,
+                        provider: provider,
+                        riskTier: riskTier,
+                        challenge: altcha,
+                        requestId: reqId
+                    )
+                )
+            }
             return .api(
                 OGSApiErrorPayload(
                     httpStatus: response.statusCode,

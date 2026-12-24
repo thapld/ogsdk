@@ -1104,6 +1104,7 @@ private func verifyUnityCAbiBridge() throws {
     }
 
     OGSUnityBridgeRuntime.shared.setTransportOverride(transport)
+    OGSUnityBridgeRuntime.shared.setSessionStoreOverride(OGSInMemorySessionStore())
     OGSUnityBridgeRuntime.shared.setOtaStateStoreOverride(OGSInMemoryOTAStateStore())
 
     func callBridge(
@@ -1234,6 +1235,7 @@ private func verifyUnityCAbiBridge() throws {
         return OGSHttpResponse(statusCode: 200, headers: ["Cache-Control": "no-store"], body: Data(body.utf8))
     }
     OGSUnityBridgeRuntime.shared.setTransportOverride(forceTransport)
+    OGSUnityBridgeRuntime.shared.setSessionStoreOverride(OGSInMemorySessionStore())
     let reInit = try callBridge(
         ogsdk_ios_initialize,
         #"{"base_url":"https://api.ogs.example.com","app_id":"arcade","app_key":"ogs_unity_key_01","tenant_id":"tnt_u","version":"1.0.0","build_profile":"STORE_SAFE","ota_public_keys":{"k_u":"\#(pubKeyB64)"}}"#
@@ -1543,10 +1545,12 @@ private func verifyRound2V1DowngradeForceStoreAndMidStreamResume() async throws 
             tenantId: "tnt_r2",
             version: "1.0.0",
             otaPublicKeys: ["k_r2": pubKeyB64],
-            otaStateStore: OGSInMemoryOTAStateStore()
+            otaStateStore: OGSInMemoryOTAStateStore(),
+            trustedDeviceCrypto: OGSTrustedDeviceCrypto(useKeychain: false)
         ),
         adapter: NonStoreProbeAdapter(),
-        transport: evilForceTransport
+        transport: evilForceTransport,
+        sessionStore: OGSInMemorySessionStore()
     )
     do {
         _ = try await nonStoreSdk.ota.checkForUpdate(

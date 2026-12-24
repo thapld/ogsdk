@@ -953,6 +953,7 @@ private enum OGSDKContractTestRunner {
             }
         }
         OGSUnityBridgeRuntime.shared.setTransportOverride(transport)
+        OGSUnityBridgeRuntime.shared.setSessionStoreOverride(OGSInMemorySessionStore())
 
         func invoke(_ fn: (UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?, _ json: String) throws -> String {
             let ptr = json.withCString { fn($0) }
@@ -1014,7 +1015,7 @@ final class OGSDKContractXCTests: XCTestCase {
 #if canImport(Testing)
 import Testing
 
-@Suite("OGSDK iOS Contract & Profile Suite")
+@Suite("OGSDK iOS Contract & Profile Suite", .serialized)
 struct OGSDKSwiftTestingSuite {
     @Test func checkoutSkuDecimalVectors() throws {
         try OGSDKContractTestRunner.verifyCheckoutSkuDecimalVectors()

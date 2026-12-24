@@ -51,6 +51,12 @@ public struct OgsInitConfig: Sendable {
     @objc public let otaDefaultPublicKeyB64: String?
     @objc public let otaWatchdogTimeoutSeconds: TimeInterval
     public let otaStateStore: OGSOTAStateStore?
+    @objc public let deviceId: String?
+    @objc public let proactiveRefreshThresholdSeconds: TimeInterval
+    @objc public let maxSafeRetries: Int
+    public let configCacheStore: OGSConfigCacheStore?
+    public let uptimeProvider: (@Sendable () -> TimeInterval)?
+    public let trustedDeviceCrypto: OGSTrustedDeviceCrypto?
 
     public init(
         baseUrl: String,
@@ -66,7 +72,13 @@ public struct OgsInitConfig: Sendable {
         otaPublicKeys: [String: String] = [:],
         otaDefaultPublicKeyB64: String? = nil,
         otaWatchdogTimeoutSeconds: TimeInterval = OGSOTAWatchdog.defaultTimeoutSeconds,
-        otaStateStore: OGSOTAStateStore? = nil
+        otaStateStore: OGSOTAStateStore? = nil,
+        deviceId: String? = nil,
+        proactiveRefreshThresholdSeconds: TimeInterval = 60.0,
+        maxSafeRetries: Int = 2,
+        configCacheStore: OGSConfigCacheStore? = nil,
+        uptimeProvider: (@Sendable () -> TimeInterval)? = nil,
+        trustedDeviceCrypto: OGSTrustedDeviceCrypto? = nil
     ) {
         self.baseUrl = baseUrl
         self.appId = appId
@@ -82,6 +94,12 @@ public struct OgsInitConfig: Sendable {
         self.otaDefaultPublicKeyB64 = otaDefaultPublicKeyB64
         self.otaWatchdogTimeoutSeconds = otaWatchdogTimeoutSeconds
         self.otaStateStore = otaStateStore
+        self.deviceId = deviceId
+        self.proactiveRefreshThresholdSeconds = proactiveRefreshThresholdSeconds
+        self.maxSafeRetries = max(0, min(5, maxSafeRetries))
+        self.configCacheStore = configCacheStore
+        self.uptimeProvider = uptimeProvider
+        self.trustedDeviceCrypto = trustedDeviceCrypto
         super.init()
     }
 
@@ -346,6 +364,8 @@ public enum OGSSdkError: Error, Sendable, Equatable, LocalizedError {
     case policyDenied(String)
     case network(String)
     case api(OGSApiErrorPayload)
+    case stepUpRequired(OGSStepUpChallenge)
+    case captchaRequired(OGSCaptchaChallengeError)
 
     public var errorCode: String {
         switch self {
@@ -360,6 +380,8 @@ public enum OGSSdkError: Error, Sendable, Equatable, LocalizedError {
         case .policyDenied: return "OGS_POLICY_DENIED"
         case .network: return "OGS_NETWORK_ERROR"
         case .api(let payload): return payload.code
+        case .stepUpRequired(let ch): return ch.code
+        case .captchaRequired(let ch): return ch.code
         }
     }
 
@@ -369,6 +391,8 @@ public enum OGSSdkError: Error, Sendable, Equatable, LocalizedError {
         case .policyDenied(let msg): return msg
         case .network(let msg): return msg
         case .api(let payload): return payload.message
+        case .stepUpRequired(let ch): return ch.message
+        case .captchaRequired(let ch): return ch.message
         }
     }
 
@@ -382,6 +406,15 @@ public enum OGSSdkError: Error, Sendable, Equatable, LocalizedError {
             if let reqId = payload.requestId {
                 userInfo["request_id"] = reqId
             }
+        } else if case .stepUpRequired(let ch) = self {
+            userInfo["http_status"] = 428
+            userInfo["challenge_id"] = ch.challengeId
+            userInfo["scope"] = ch.scope
+            userInfo["allowed_methods"] = ch.allowedMethods
+        } else if case .captchaRequired(let ch) = self {
+            userInfo["http_status"] = 403
+            userInfo["provider"] = ch.provider
+            userInfo["risk_tier"] = ch.riskTier
         }
         let codeInt: Int
         switch self {
@@ -389,6 +422,8 @@ public enum OGSSdkError: Error, Sendable, Equatable, LocalizedError {
         case .policyDenied: codeInt = 1003
         case .network: codeInt = 1004
         case .api(let payload): codeInt = payload.httpStatus
+        case .stepUpRequired: codeInt = 428
+        case .captchaRequired: codeInt = 403
         }
         return NSError(domain: "com.ogsstudio.sdk", code: codeInt, userInfo: userInfo)
     }
@@ -487,6 +522,7 @@ public enum OGSSdkError: Error, Sendable, Equatable, LocalizedError {
     @objc public let expiresIn: Int
     @objc public let openid: String
     @objc public let legacyUid: String?
+    @objc public let deviceId: String?
 
     enum CodingKeys: String, CodingKey {
         case accessToken = "access_token"
@@ -495,6 +531,7 @@ public enum OGSSdkError: Error, Sendable, Equatable, LocalizedError {
         case expiresIn = "expires_in"
         case openid
         case legacyUid = "legacy_uid"
+        case deviceId = "device_id"
     }
 
     @objc public init(
@@ -503,7 +540,8 @@ public enum OGSSdkError: Error, Sendable, Equatable, LocalizedError {
         tokenType: String = "Bearer",
         expiresIn: Int = 900,
         openid: String,
-        legacyUid: String? = nil
+        legacyUid: String? = nil,
+        deviceId: String? = nil
     ) {
         self.accessToken = accessToken
         self.refreshToken = refreshToken
@@ -511,7 +549,23 @@ public enum OGSSdkError: Error, Sendable, Equatable, LocalizedError {
         self.expiresIn = expiresIn
         self.openid = openid
         self.legacyUid = legacyUid
+        self.deviceId = deviceId
         super.init()
+    }
+
+    internal func withDeviceId(_ boundDeviceId: String?) -> OGSSession {
+        guard let boundDeviceId, !boundDeviceId.isEmpty, boundDeviceId != deviceId else {
+            return self
+        }
+        return OGSSession(
+            accessToken: accessToken,
+            refreshToken: refreshToken,
+            tokenType: tokenType,
+            expiresIn: expiresIn,
+            openid: openid,
+            legacyUid: legacyUid,
+            deviceId: boundDeviceId
+        )
     }
 
     public override var description: String {
@@ -773,6 +827,7 @@ public struct OGSPasskeyFinishRequest: Sendable, Codable, Equatable {
     public let tenantId: String?
     public let appId: String?
     public let label: String?
+    public let deviceId: String?
     public let credential: [String: OGSJSONValue]
 
     enum CodingKeys: String, CodingKey {
@@ -780,6 +835,7 @@ public struct OGSPasskeyFinishRequest: Sendable, Codable, Equatable {
         case tenantId = "tenant_id"
         case appId = "app_id"
         case label
+        case deviceId = "device_id"
         case credential
     }
 
@@ -788,12 +844,14 @@ public struct OGSPasskeyFinishRequest: Sendable, Codable, Equatable {
         tenantId: String? = nil,
         appId: String? = nil,
         label: String? = nil,
+        deviceId: String? = nil,
         credential: [String: OGSJSONValue]
     ) {
         self.challengeId = challengeId
         self.tenantId = tenantId
         self.appId = appId
         self.label = label
+        self.deviceId = deviceId
         self.credential = credential
     }
 }

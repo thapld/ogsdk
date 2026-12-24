@@ -18,32 +18,66 @@ import {
   type OtaTelemetryEventType,
   type OtaTelemetryRequest,
 } from "./ota.ts";
-import { InMemorySessionStore } from "./session.ts";
+import {
+  createWebAuthnPasskeyCredential,
+  getWebAuthnPasskeyAssertion,
+  OgsTrustedDeviceManager,
+  randomHex,
+  solveAltchaChallenge,
+  type WebAuthnCredentialsContainerLike,
+} from "./security.ts";
+import {
+  CrossTabRefreshCoordinator,
+  InMemorySessionStore,
+  MonotonicSessionClock,
+} from "./session.ts";
+import { OgsTelemetryClient } from "./telemetry.ts";
 import type {
+  AccountDeleteResponse,
   AdIntentRequest,
   AdIntentResponse,
+  AltchaChallenge,
+  AltchaPayload,
   AuthTokenPairResponse,
   BillingOrderResponse,
   CachedResult,
+  CaptchaTokenOptions,
   CheckoutSheetRequest,
   CheckoutSheetResponse,
   GameManifestResponse,
   GuestLoginRequest,
   IapVerifyRequest,
   JwksDocument,
+  LogoutAllResponse,
+  LogoutResponse,
   OAuthTokenRequest,
   OgsBillingProfile,
+  OgsConfigCacheStorage,
+  OgsErrorReport,
   OgsInitConfig,
+  OgsMaintenanceInfo,
   OgsManifestPlatform,
   OgsRuntimePlatform,
   OgsSession,
   OgsSessionStore,
+  OgsTelemetryEvent,
   PasskeyBeginResponse,
   PasskeyFinishRequest,
   PasskeySummary,
   PlayerRoleReport,
   PlayerRoleReportResponse,
+  RecoveryCodesResponse,
+  RevokeDeviceResponse,
   RuntimeConfigResponse,
+  SessionSummary,
+  StepUpVerifyRequest,
+  StepUpVerifyResponse,
+  TargetScope,
+  TotpActivateResponse,
+  TotpDisableResponse,
+  TotpEnrollResponse,
+  TrustDeviceRequest,
+  TrustedDeviceSummary,
 } from "./types.ts";
 import {
   filterAllowedProviders,
@@ -55,13 +89,25 @@ import {
 } from "./validators.ts";
 
 const DEFAULT_TIMEOUT_MS = 10_000;
+const DEFAULT_PROACTIVE_REFRESH_THRESHOLD_SEC = 60;
 
 export class OgsCoreClient {
   readonly profile: OgsBillingProfile;
   readonly ota: OgsOtaClient;
+  readonly telemetry: OgsTelemetryClient;
+  readonly trustedDevice: OgsTrustedDeviceManager;
   protected readonly config: OgsInitConfig;
   protected readonly sessionStore: OgsSessionStore;
+  protected readonly sessionClock: MonotonicSessionClock;
+  protected readonly refreshCoordinator: CrossTabRefreshCoordinator;
   protected readonly transport: OgsHttpTransport;
+  private readonly configCacheStorage?: OgsConfigCacheStorage;
+  private readonly configCacheKey: string;
+  private readonly proactiveRefreshThresholdSec: number;
+  private cachedRuntimeConfig: RuntimeConfigResponse | null = null;
+  private readonly maintenanceListeners: Array<(info: OgsMaintenanceInfo) => void> = [];
+  private readonly forceUpdateListeners: Array<(minVersion: string, storeUrl: string) => void> = [];
+  private readonly killSwitchListeners: Array<(module: string, reason: string) => void> = [];
 
   constructor(config: OgsInitConfig, profile: OgsBillingProfile) {
     if (!config.appId || config.appId.length > 64) {
@@ -77,6 +123,34 @@ export class OgsCoreClient {
     this.profile = profile;
     this.config = config;
     this.sessionStore = config.sessionStore ?? new InMemorySessionStore();
+    this.sessionClock = new MonotonicSessionClock(config.monotonicNowMs);
+    this.proactiveRefreshThresholdSec =
+      config.proactiveRefreshThresholdSec !== undefined && config.proactiveRefreshThresholdSec >= 0
+        ? config.proactiveRefreshThresholdSec
+        : DEFAULT_PROACTIVE_REFRESH_THRESHOLD_SEC;
+    this.refreshCoordinator = new CrossTabRefreshCoordinator(config.appId, {
+      onRemoteSessionCleared: () => {
+        this.sessionStore.clear();
+        this.sessionClock.clearSession();
+      },
+    });
+    this.trustedDevice = new OgsTrustedDeviceManager(config.trustedDeviceKeyStore);
+    this.telemetry = new OgsTelemetryClient(config.appId, profile.buildProfile, config.telemetry);
+    this.configCacheStorage = config.configCacheStorage;
+    this.configCacheKey = `ogs_runtime_cfg:${config.appId}:${profile.buildProfile}`;
+
+    if (config.liveOps?.onMaintenance) {
+      this.maintenanceListeners.push(config.liveOps.onMaintenance);
+    }
+    if (config.liveOps?.onForceUpdate) {
+      this.forceUpdateListeners.push(config.liveOps.onForceUpdate);
+    }
+    if (config.liveOps?.onKillSwitch) {
+      this.killSwitchListeners.push(config.liveOps.onKillSwitch);
+    }
+
+    this.loadCachedRuntimeConfigFromDisk();
+
     this.transport = new OgsHttpTransport({
       baseUrl: config.baseUrl,
       appKey: config.appKey,
@@ -84,6 +158,29 @@ export class OgsCoreClient {
       allowInsecureLocalhost: config.allowInsecureLocalhost,
       fetchImpl,
       sessionStore: this.sessionStore,
+      useCookieRefresh: config.useCookieRefresh,
+      maxSafeRetries: config.maxSafeRetries,
+      retryBaseDelayMs: config.retryBaseDelayMs,
+      onServerTime: (headerValue) => this.sessionClock.observeServerTimeHeader(headerValue),
+      ensureFreshSession: async () => {
+        if (!this.canRefreshSession()) {
+          return;
+        }
+        if (this.sessionClock.isExpiringSoon(this.proactiveRefreshThresholdSec)) {
+          await this.refreshToken();
+        }
+      },
+      refreshOnUnauthorized: async () => {
+        if (!this.canRefreshSession()) {
+          return false;
+        }
+        try {
+          await this.refreshToken();
+          return true;
+        } catch {
+          return false;
+        }
+      },
     });
     this.ota = new OgsOtaClient({
       tenantId: config.tenantId,
@@ -112,10 +209,68 @@ export class OgsCoreClient {
 
   clearSession(): void {
     this.sessionStore.clear();
+    this.sessionClock.clearSession();
+    this.refreshCoordinator.notifySessionCleared();
   }
 
   clearCache(): void {
     this.transport.clearCache();
+    this.cachedRuntimeConfig = null;
+    try {
+      this.configCacheStorage?.removeItem?.(this.configCacheKey);
+    } catch {
+      // Ignore non-critical cache eviction errors.
+    }
+  }
+
+  getEstimatedServerUnixSec(): number {
+    return this.sessionClock.estimatedServerUnixSec();
+  }
+
+  getEstimatedClockSkewSec(): number | null {
+    return this.sessionClock.estimatedClockSkewSec();
+  }
+
+  getAccessTokenRemainingSeconds(): number | null {
+    return this.sessionClock.remainingSeconds();
+  }
+
+  protected resolveBoundDeviceId(
+    explicitDeviceId?: string,
+    deviceProof?: string,
+  ): string | undefined {
+    if (explicitDeviceId && explicitDeviceId.length > 0) {
+      return explicitDeviceId;
+    }
+    if (deviceProof && deviceProof.length > 0) {
+      const parts = deviceProof.split(".");
+      if (parts.length === 4 && parts[0].length > 0) {
+        return parts[0];
+      }
+    }
+    return this.config.deviceId;
+  }
+
+  protected persistSession(
+    session: AuthTokenPairResponse,
+    boundDeviceId?: string,
+  ): AuthTokenPairResponse {
+    const resolvedDeviceId = boundDeviceId ?? session.device_id;
+    const stored: AuthTokenPairResponse =
+      resolvedDeviceId && session.device_id !== resolvedDeviceId
+        ? { ...session, device_id: resolvedDeviceId }
+        : session;
+    this.sessionStore.set(stored);
+    this.sessionClock.recordSessionIssued(stored.expires_in);
+    return stored;
+  }
+
+  private canRefreshSession(): boolean {
+    if (this.config.useCookieRefresh) {
+      return this.sessionStore.get() !== null;
+    }
+    const rt = this.sessionStore.get()?.refresh_token;
+    return typeof rt === "string" && rt.length >= 16;
   }
 
   protected resolveTenantId(override?: string): string {
@@ -132,6 +287,176 @@ export class OgsCoreClient {
         `Payment provider '${provider}' is forbidden under build profile '${this.profile.buildProfile}'.`,
       );
     }
+  }
+
+  protected buildSecurityHeaders(opts?: {
+    readonly stepUpToken?: string;
+    readonly captcha?: CaptchaTokenOptions;
+  }): Record<string, string> | undefined {
+    const headers: Record<string, string> = {};
+    if (opts?.stepUpToken) {
+      headers["X-OGS-Step-Up-Token"] = opts.stepUpToken;
+    }
+    if (opts?.captcha?.captcha_provider) {
+      headers["X-OGS-Captcha-Provider"] = opts.captcha.captcha_provider;
+    }
+    if (opts?.captcha?.captcha_token) {
+      headers["X-OGS-Captcha-Token"] = opts.captcha.captcha_token;
+    }
+    if (opts?.captcha?.device_proof) {
+      headers["X-OGS-Device-Proof"] = opts.captcha.device_proof;
+    }
+    return Object.keys(headers).length > 0 ? headers : undefined;
+  }
+
+  // --- LiveOps Callbacks & Typed Feature Flags (Non-Sensitive Disk Cache) ---
+
+  onMaintenance(listener: (info: OgsMaintenanceInfo) => void): () => void {
+    this.maintenanceListeners.push(listener);
+    return () => {
+      const idx = this.maintenanceListeners.indexOf(listener);
+      if (idx >= 0) this.maintenanceListeners.splice(idx, 1);
+    };
+  }
+
+  onForceUpdate(listener: (minVersion: string, storeUrl: string) => void): () => void {
+    this.forceUpdateListeners.push(listener);
+    return () => {
+      const idx = this.forceUpdateListeners.indexOf(listener);
+      if (idx >= 0) this.forceUpdateListeners.splice(idx, 1);
+    };
+  }
+
+  onKillSwitch(listener: (module: string, reason: string) => void): () => void {
+    this.killSwitchListeners.push(listener);
+    return () => {
+      const idx = this.killSwitchListeners.indexOf(listener);
+      if (idx >= 0) this.killSwitchListeners.splice(idx, 1);
+    };
+  }
+
+  getCachedRuntimeConfig(): RuntimeConfigResponse | null {
+    return this.cachedRuntimeConfig;
+  }
+
+  getFlagBool(key: string, defaultValue = false): boolean {
+    const flags = this.cachedRuntimeConfig?.featureFlags;
+    if (!flags || !Object.prototype.hasOwnProperty.call(flags, key)) {
+      return defaultValue;
+    }
+    const val = flags[key];
+    if (typeof val === "boolean") return val;
+    if (typeof val === "string") {
+      if (val.toLowerCase() === "true" || val === "1") return true;
+      if (val.toLowerCase() === "false" || val === "0") return false;
+    }
+    if (typeof val === "number") return val !== 0;
+    return defaultValue;
+  }
+
+  getFlagString(key: string, defaultValue = ""): string {
+    const flags = this.cachedRuntimeConfig?.featureFlags;
+    if (!flags || !Object.prototype.hasOwnProperty.call(flags, key)) {
+      return defaultValue;
+    }
+    const val = flags[key];
+    return typeof val === "string" ? val : String(val);
+  }
+
+  getFlagInt(key: string, defaultValue = 0): number {
+    const flags = this.cachedRuntimeConfig?.featureFlags;
+    if (!flags || !Object.prototype.hasOwnProperty.call(flags, key)) {
+      return defaultValue;
+    }
+    const val = flags[key];
+    if (typeof val === "number" && Number.isFinite(val)) {
+      return Math.trunc(val);
+    }
+    if (typeof val === "string") {
+      const parsed = Number.parseInt(val, 10);
+      if (Number.isFinite(parsed)) return parsed;
+    }
+    return defaultValue;
+  }
+
+  private loadCachedRuntimeConfigFromDisk(): void {
+    if (!this.configCacheStorage) {
+      return;
+    }
+    try {
+      const raw = this.configCacheStorage.getItem(this.configCacheKey);
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as RuntimeConfigResponse;
+      if (parsed && typeof parsed === "object" && typeof parsed.configHash === "string") {
+        this.cachedRuntimeConfig = parsed;
+      }
+    } catch {
+      // Ignore corrupt non-sensitive cache cleanly.
+    }
+  }
+
+  private saveRuntimeConfigAndNotifyLiveOps(cfg: RuntimeConfigResponse): void {
+    this.cachedRuntimeConfig = cfg;
+    if (this.configCacheStorage) {
+      try {
+        this.configCacheStorage.setItem(this.configCacheKey, JSON.stringify(cfg));
+      } catch {
+        // Ignore storage quota errors cleanly.
+      }
+    }
+
+    if (cfg.maintenance) {
+      const info: OgsMaintenanceInfo = {
+        maintenance: true,
+        configHash: cfg.configHash,
+        message:
+          typeof cfg.featureFlags.maintenance_message === "string"
+            ? cfg.featureFlags.maintenance_message
+            : undefined,
+      };
+      for (let i = 0; i < this.maintenanceListeners.length; i++) {
+        this.maintenanceListeners[i](info);
+      }
+    }
+
+    if (cfg.forceUpdate) {
+      const storeUrl =
+        typeof cfg.featureFlags.store_url === "string" ? cfg.featureFlags.store_url : "";
+      for (let i = 0; i < this.forceUpdateListeners.length; i++) {
+        this.forceUpdateListeners[i](cfg.minVersion, storeUrl);
+      }
+    }
+
+    const flags = cfg.featureFlags ?? {};
+    for (const [k, v] of Object.entries(flags)) {
+      if (k.startsWith("kill_switch.") && (v === true || v === "true" || v === 1)) {
+        const mod = k.slice("kill_switch.".length);
+        const reasonKey = `kill_switch_reason.${mod}`;
+        const reason =
+          typeof flags[reasonKey] === "string" ? String(flags[reasonKey]) : "remote_kill_switch";
+        for (let i = 0; i < this.killSwitchListeners.length; i++) {
+          this.killSwitchListeners[i](mod, reason);
+        }
+      }
+    }
+  }
+
+  // --- Lightweight Telemetry & Error Hooks ---
+
+  track(event: string, props?: Readonly<Record<string, unknown>>): OgsTelemetryEvent | null {
+    return this.telemetry.track(event, props);
+  }
+
+  flushTelemetry(): Promise<readonly OgsTelemetryEvent[]> {
+    return this.telemetry.flush();
+  }
+
+  onError(listener: (report: OgsErrorReport) => void): () => void {
+    return this.telemetry.onError(listener);
+  }
+
+  reportError(error: unknown, context?: Readonly<Record<string, unknown>>): OgsErrorReport {
+    return this.telemetry.reportError(error, context);
   }
 
   // --- Touchpoint 1: Runtime Config & Game Manifest ---
@@ -158,15 +483,19 @@ export class OgsCoreClient {
       this.profile.allowedProviders,
     );
 
+    const resolvedData: RuntimeConfigResponse = {
+      ...result.data,
+      paymentPolicy: {
+        ...result.data.paymentPolicy,
+        allowedMethods: filteredMethods,
+      },
+    };
+
+    this.saveRuntimeConfigAndNotifyLiveOps(resolvedData);
+
     return {
       ...result,
-      data: {
-        ...result.data,
-        paymentPolicy: {
-          ...result.data.paymentPolicy,
-          allowedMethods: filteredMethods,
-        },
-      },
+      data: resolvedData,
     };
   }
 
@@ -176,6 +505,7 @@ export class OgsCoreClient {
       readonly tenant?: string;
       readonly locale?: string;
       readonly platform?: OgsManifestPlatform;
+      readonly cachedETag?: string;
     },
   ): Promise<CachedResult<GameManifestResponse>> {
     const safeSlug = validateGameSlug(gameSlug);
@@ -188,12 +518,33 @@ export class OgsCoreClient {
           locale: options?.locale ?? this.config.locale ?? "en",
           platform: options?.platform ?? this.config.manifestPlatform ?? "WEB",
         },
+        extraHeaders: options?.cachedETag ? { "If-None-Match": options.cachedETag } : undefined,
       },
       validateGameManifestResponse,
     );
   }
 
-  // --- Touchpoint 2: Identity / Auth / Session + Multi-Server Roles ---
+  /**
+   * Canonical alias matching GET /v1/manifest/{gameSlug} with If-None-Match ETag caching.
+   */
+  fetchGameManifest(
+    gameSlug: string,
+    cachedETagOrOptions?:
+      | string
+      | {
+          readonly tenant?: string;
+          readonly locale?: string;
+          readonly platform?: OgsManifestPlatform;
+          readonly cachedETag?: string;
+        },
+  ): Promise<CachedResult<GameManifestResponse>> {
+    if (typeof cachedETagOrOptions === "string") {
+      return this.fetchManifest(gameSlug, { cachedETag: cachedETagOrOptions });
+    }
+    return this.fetchManifest(gameSlug, cachedETagOrOptions);
+  }
+
+  // --- Touchpoint 2: Identity / Auth / Session Security + Multi-Server Roles ---
 
   async fetchJwks(): Promise<JwksDocument> {
     return this.transport.requestJson<JwksDocument>({
@@ -206,18 +557,28 @@ export class OgsCoreClient {
     if (request.device_id_hash.length < 16 || request.device_id_hash.length > 128) {
       throw new OgsValidationError("device_id_hash must be between 16 and 128 characters.");
     }
+    const useCookie = request.use_cookie ?? this.config.useCookieRefresh ?? false;
+    const boundDeviceId = this.resolveBoundDeviceId(request.device_id, request.device_proof);
     const session = await this.transport.requestJson<AuthTokenPairResponse>({
       method: "POST",
       path: "/v1/auth/guest",
+      includeCredentials: useCookie,
+      extraHeaders: this.buildSecurityHeaders({ captcha: request }),
       body: {
         tenant_id: this.resolveTenantId(request.tenant_id),
         app_id: request.app_id ?? this.config.appId,
         device_id_hash: request.device_id_hash,
+        ...(boundDeviceId ? { device_id: boundDeviceId } : {}),
+        ...(request.platform ?? this.config.platform
+          ? { platform: request.platform ?? this.config.platform }
+          : {}),
         locale: request.locale ?? this.config.locale,
+        ...(useCookie ? { use_cookie: true } : {}),
+        ...(request.captcha_provider ? { captcha_provider: request.captcha_provider } : {}),
+        ...(request.captcha_token ? { captcha_token: request.captcha_token } : {}),
       },
     });
-    this.sessionStore.set(session);
-    return session;
+    return this.persistSession(session, boundDeviceId);
   }
 
   async loginOidc(
@@ -227,41 +588,77 @@ export class OgsCoreClient {
     if (!request.id_token) {
       throw new OgsValidationError("id_token is required for OIDC authentication.");
     }
+    const useCookie = request.use_cookie ?? this.config.useCookieRefresh ?? false;
+    const boundDeviceId = this.resolveBoundDeviceId(request.device_id, request.device_proof);
     const session = await this.transport.requestJson<AuthTokenPairResponse>({
       method: "POST",
       path: `/v1/auth/oauth/${provider}`,
+      includeCredentials: useCookie,
+      extraHeaders: this.buildSecurityHeaders({ captcha: request }),
       body: {
         tenant_id: this.resolveTenantId(request.tenant_id),
         app_id: request.app_id ?? this.config.appId,
         id_token: request.id_token,
         nonce: request.nonce,
         display_name: request.display_name,
+        ...(boundDeviceId ? { device_id: boundDeviceId } : {}),
+        ...(request.platform ?? this.config.platform
+          ? { platform: request.platform ?? this.config.platform }
+          : {}),
+        ...(useCookie ? { use_cookie: true } : {}),
       },
     });
-    this.sessionStore.set(session);
-    return session;
+    return this.persistSession(session, boundDeviceId);
   }
 
-  async passkeyRegisterBegin(label?: string): Promise<PasskeyBeginResponse> {
+  async passkeyRegisterBegin(label?: string, stepUpToken?: string): Promise<PasskeyBeginResponse> {
     return this.transport.requestJson<PasskeyBeginResponse>({
       method: "POST",
       path: "/v1/auth/passkey/register/begin",
       auth: true,
+      extraHeaders: this.buildSecurityHeaders({ stepUpToken }),
       body: label !== undefined ? { label } : {},
     });
   }
 
-  async passkeyRegisterFinish(request: PasskeyFinishRequest): Promise<PasskeySummary> {
+  async passkeyRegisterFinish(
+    request: PasskeyFinishRequest,
+    stepUpToken?: string,
+  ): Promise<PasskeySummary> {
     return this.transport.requestJson<PasskeySummary>({
       method: "POST",
       path: "/v1/auth/passkey/register/finish",
       auth: true,
+      extraHeaders: this.buildSecurityHeaders({ stepUpToken }),
       body: {
         ...request,
         tenant_id: request.tenant_id ?? this.config.tenantId,
         app_id: request.app_id ?? this.config.appId,
       },
     });
+  }
+
+  /**
+   * End-to-end browser Passkey registration using navigator.credentials.create().
+   */
+  async registerPasskeyNative(options?: {
+    readonly label?: string;
+    readonly stepUpToken?: string;
+    readonly credentialsContainer?: WebAuthnCredentialsContainerLike;
+  }): Promise<PasskeySummary> {
+    const begin = await this.passkeyRegisterBegin(options?.label, options?.stepUpToken);
+    const credential = await createWebAuthnPasskeyCredential(
+      begin.options,
+      options?.credentialsContainer,
+    );
+    return this.passkeyRegisterFinish(
+      {
+        challenge_id: begin.challenge_id,
+        label: options?.label,
+        credential,
+      },
+      options?.stepUpToken,
+    );
   }
 
   async passkeyLoginBegin(username?: string): Promise<PasskeyBeginResponse> {
@@ -277,17 +674,42 @@ export class OgsCoreClient {
   }
 
   async passkeyLoginFinish(request: PasskeyFinishRequest): Promise<AuthTokenPairResponse> {
+    const useCookie = request.use_cookie ?? this.config.useCookieRefresh ?? false;
+    const boundDeviceId = this.resolveBoundDeviceId(request.device_id);
     const session = await this.transport.requestJson<AuthTokenPairResponse>({
       method: "POST",
       path: "/v1/auth/passkey/login/finish",
+      includeCredentials: useCookie,
       body: {
         ...request,
         tenant_id: this.resolveTenantId(request.tenant_id),
         app_id: request.app_id ?? this.config.appId,
+        ...(boundDeviceId ? { device_id: boundDeviceId } : {}),
+        ...(request.platform ?? this.config.platform
+          ? { platform: request.platform ?? this.config.platform }
+          : {}),
+        ...(useCookie ? { use_cookie: true } : {}),
       },
     });
-    this.sessionStore.set(session);
-    return session;
+    return this.persistSession(session, boundDeviceId);
+  }
+
+  /**
+   * End-to-end browser Passkey login using navigator.credentials.get().
+   */
+  async loginPasskeyNative(options?: {
+    readonly username?: string;
+    readonly credentialsContainer?: WebAuthnCredentialsContainerLike;
+  }): Promise<AuthTokenPairResponse> {
+    const begin = await this.passkeyLoginBegin(options?.username);
+    const credential = await getWebAuthnPasskeyAssertion(
+      begin.options,
+      options?.credentialsContainer,
+    );
+    return this.passkeyLoginFinish({
+      challenge_id: begin.challenge_id,
+      credential,
+    });
   }
 
   async listPasskeys(): Promise<{ readonly passkeys: readonly PasskeySummary[] }> {
@@ -298,7 +720,10 @@ export class OgsCoreClient {
     });
   }
 
-  async deletePasskey(credentialId: string): Promise<{ readonly deleted: boolean }> {
+  async deletePasskey(
+    credentialId: string,
+    stepUpToken?: string,
+  ): Promise<{ readonly deleted: boolean }> {
     if (credentialId.length < 8) {
       throw new OgsValidationError("credential_id must be at least 8 characters.");
     }
@@ -306,21 +731,252 @@ export class OgsCoreClient {
       method: "DELETE",
       path: `/v1/auth/passkeys/${encodeURIComponent(credentialId)}`,
       auth: true,
+      extraHeaders: this.buildSecurityHeaders({ stepUpToken }),
     });
   }
 
-  async refreshToken(refreshTokenOverride?: string): Promise<AuthTokenPairResponse> {
-    const token = refreshTokenOverride ?? this.sessionStore.get()?.refresh_token;
-    if (!token || token.length < 16) {
-      throw new OgsValidationError("A valid refresh_token (>= 16 chars) is required.");
-    }
-    const session = await this.transport.requestJson<AuthTokenPairResponse>({
-      method: "POST",
-      path: "/v1/auth/refresh",
-      body: { refresh_token: token },
+  /**
+   * Single-flight rotating refresh token exchange using cross-tab Web Locks / BroadcastChannel.
+   * Supports both explicit refresh_token mode and HttpOnly cookie refresh mode.
+   */
+  async refreshToken(
+    refreshTokenOverride?: string,
+    deviceIdOverride?: string,
+  ): Promise<AuthTokenPairResponse> {
+    return this.refreshCoordinator.runSingleFlight(async () => {
+      const current = this.sessionStore.get();
+      const useCookie = Boolean(this.config.useCookieRefresh && !refreshTokenOverride);
+      const token = refreshTokenOverride ?? current?.refresh_token;
+      if (!useCookie && (!token || token.length < 16)) {
+        throw new OgsValidationError("A valid refresh_token (>= 16 chars) is required.");
+      }
+      const boundDeviceId =
+        (deviceIdOverride && deviceIdOverride.length > 0 ? deviceIdOverride : undefined) ??
+        (current?.device_id && current.device_id.length > 0 ? current.device_id : undefined) ??
+        this.config.deviceId;
+      const body: Record<string, unknown> = {};
+      if (!useCookie && token) {
+        body.refresh_token = token;
+      }
+      if (boundDeviceId) {
+        body.device_id = boundDeviceId;
+      }
+      if (this.config.platform) {
+        body.platform = this.config.platform;
+      }
+      const session = await this.transport.requestJson<AuthTokenPairResponse>({
+        method: "POST",
+        path: "/v1/auth/refresh",
+        includeCredentials: useCookie,
+        skipAutoRefresh: true,
+        retrySafe: false,
+        extraHeaders: { "X-OGS-Client": "ogsdk" },
+        body,
+      });
+      return this.persistSession(session, boundDeviceId);
     });
-    this.sessionStore.set(session);
-    return session;
+  }
+
+  async logout(refreshTokenOverride?: string): Promise<LogoutResponse> {
+    const session = this.sessionStore.get();
+    const token = refreshTokenOverride ?? session?.refresh_token;
+    const res = await this.transport.requestJson<LogoutResponse>({
+      method: "POST",
+      path: "/v1/auth/logout",
+      auth: Boolean(session?.access_token),
+      includeCredentials: this.config.useCookieRefresh,
+      skipAutoRefresh: true,
+      body: token ? { refresh_token: token } : {},
+    });
+    this.clearSession();
+    return res;
+  }
+
+  async logoutAll(stepUpToken?: string): Promise<LogoutAllResponse> {
+    const res = await this.transport.requestJson<LogoutAllResponse>({
+      method: "POST",
+      path: "/v1/auth/logout-all",
+      auth: true,
+      includeCredentials: this.config.useCookieRefresh,
+      extraHeaders: this.buildSecurityHeaders({ stepUpToken }),
+      body: {},
+    });
+    this.clearSession();
+    return res;
+  }
+
+  async deleteAccount(options?: {
+    readonly reason?: string;
+    readonly stepUpToken?: string;
+  }): Promise<AccountDeleteResponse> {
+    const res = await this.transport.requestJson<AccountDeleteResponse>({
+      method: "POST",
+      path: "/v1/auth/account-delete",
+      auth: true,
+      includeCredentials: this.config.useCookieRefresh,
+      extraHeaders: this.buildSecurityHeaders({ stepUpToken: options?.stepUpToken }),
+      body: options?.reason ? { reason: options.reason } : {},
+    });
+    this.clearSession();
+    return res;
+  }
+
+  async listSessions(): Promise<{ readonly sessions: readonly SessionSummary[] }> {
+    return this.transport.requestJson<{ readonly sessions: readonly SessionSummary[] }>({
+      method: "GET",
+      path: "/v1/auth/sessions",
+      auth: true,
+    });
+  }
+
+  // --- 2FA / TOTP, Recovery Codes & Step-Up ---
+
+  async enrollTotp(issuer?: string, stepUpToken?: string): Promise<TotpEnrollResponse> {
+    return this.transport.requestJson<TotpEnrollResponse>({
+      method: "POST",
+      path: "/v1/auth/mfa/totp/enroll",
+      auth: true,
+      extraHeaders: this.buildSecurityHeaders({ stepUpToken }),
+      body: issuer ? { issuer } : {},
+    });
+  }
+
+  async activateTotp(code: string): Promise<TotpActivateResponse> {
+    if (!code || code.trim().length < 6) {
+      throw new OgsValidationError("6-digit TOTP code is required.");
+    }
+    return this.transport.requestJson<TotpActivateResponse>({
+      method: "POST",
+      path: "/v1/auth/mfa/totp/activate",
+      auth: true,
+      body: { code: code.trim() },
+    });
+  }
+
+  async disableTotp(stepUpToken: string): Promise<TotpDisableResponse> {
+    if (!stepUpToken) {
+      throw new OgsValidationError("stepUpToken is required to disable TOTP.");
+    }
+    return this.transport.requestJson<TotpDisableResponse>({
+      method: "POST",
+      path: "/v1/auth/mfa/totp/disable",
+      auth: true,
+      extraHeaders: this.buildSecurityHeaders({ stepUpToken }),
+      body: {},
+    });
+  }
+
+  async regenerateRecoveryCodes(stepUpToken: string): Promise<RecoveryCodesResponse> {
+    if (!stepUpToken) {
+      throw new OgsValidationError("stepUpToken is required to regenerate recovery codes.");
+    }
+    return this.transport.requestJson<RecoveryCodesResponse>({
+      method: "POST",
+      path: "/v1/auth/mfa/recovery-codes/regenerate",
+      auth: true,
+      extraHeaders: this.buildSecurityHeaders({ stepUpToken }),
+      body: {},
+    });
+  }
+
+  async verifyStepUp(request: StepUpVerifyRequest): Promise<StepUpVerifyResponse> {
+    if (!request.challenge_id) {
+      throw new OgsValidationError("challenge_id is required for step-up verification.");
+    }
+    return this.transport.requestJson<StepUpVerifyResponse>({
+      method: "POST",
+      path: "/v1/auth/mfa/step-up/verify",
+      auth: true,
+      body: request,
+    });
+  }
+
+  // --- Trusted Devices (ES256 P-256 non-extractable) ---
+
+  async trustDevice(
+    request?: TrustDeviceRequest,
+    stepUpToken?: string,
+  ): Promise<TrustedDeviceSummary> {
+    const deviceId = request?.device_id ?? this.config.deviceId ?? `dev_${randomHex(12)}`;
+    let jwk = request?.public_key_jwk;
+    if (!jwk) {
+      const record = await this.trustedDevice.getOrCreateKeyPair(deviceId);
+      jwk = record.publicKeyJwk;
+    }
+    return this.transport.requestJson<TrustedDeviceSummary>({
+      method: "POST",
+      path: "/v1/auth/devices/trust",
+      auth: true,
+      extraHeaders: this.buildSecurityHeaders({ stepUpToken }),
+      body: {
+        device_id: deviceId,
+        public_key_jwk: jwk,
+        ...(request?.device_name ? { device_name: request.device_name } : {}),
+        ...(request?.platform ?? this.config.platform
+          ? { platform: request?.platform ?? this.config.platform }
+          : {}),
+        ...(request?.trust_days !== undefined ? { trust_days: request.trust_days } : {}),
+      },
+    });
+  }
+
+  async listDevices(): Promise<{ readonly devices: readonly TrustedDeviceSummary[] }> {
+    return this.transport.requestJson<{ readonly devices: readonly TrustedDeviceSummary[] }>({
+      method: "GET",
+      path: "/v1/auth/devices",
+      auth: true,
+    });
+  }
+
+  async revokeDevice(deviceId: string, stepUpToken?: string): Promise<RevokeDeviceResponse> {
+    if (!deviceId || deviceId.length < 8) {
+      throw new OgsValidationError("device_id must be at least 8 characters.");
+    }
+    const res = await this.transport.requestJson<RevokeDeviceResponse>({
+      method: "DELETE",
+      path: `/v1/auth/devices/${encodeURIComponent(deviceId)}`,
+      auth: true,
+      extraHeaders: this.buildSecurityHeaders({ stepUpToken }),
+    });
+    await this.trustedDevice.deleteKeyPair(deviceId);
+    return res;
+  }
+
+  async signDeviceProof(
+    nonce: string,
+    tenantId?: string,
+    deviceId?: string,
+  ): Promise<string> {
+    const resolvedTenant = this.resolveTenantId(tenantId);
+    const resolvedDevice = deviceId ?? this.config.deviceId;
+    if (!resolvedDevice) {
+      throw new OgsValidationError("deviceId is required to sign X-OGS-Device-Proof.");
+    }
+    const ts = this.sessionClock.estimatedServerUnixSec();
+    return this.trustedDevice.signDeviceProof(nonce, resolvedTenant, resolvedDevice, ts);
+  }
+
+  // --- Adaptive CAPTCHA & Native ALTCHA SHA-256 PoW ---
+
+  async fetchCaptchaChallenge(
+    action = "login",
+    tenantId?: string,
+  ): Promise<AltchaChallenge> {
+    return this.transport.requestJson<AltchaChallenge>({
+      method: "GET",
+      path: "/v1/auth/captcha/challenge",
+      query: {
+        tenant_id: tenantId ?? this.config.tenantId,
+        action,
+      },
+    });
+  }
+
+  solveAltchaChallenge(
+    challenge: AltchaChallenge,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<{ readonly token: string; readonly payload: AltchaPayload }> {
+    return solveAltchaChallenge(challenge, options);
   }
 
   async upsertPlayerRole(report: PlayerRoleReport): Promise<PlayerRoleReportResponse> {
@@ -379,6 +1035,7 @@ export class OgsCoreClient {
       path: "/v1/billing/iap/verify",
       auth: true,
       idempotencyKey,
+      retrySafe: true,
       body: request,
     });
     assertDecimalAmount(order.gross_fiat_dec, "gross_fiat_dec");
@@ -490,6 +1147,12 @@ export function normalizeInitConfig(
       "allow_insecure_localhost",
       "AllowInsecureLocalhost",
     ]),
+    useCookieRefresh: pickBoolField(rec, [
+      "useCookieRefresh",
+      "use_cookie_refresh",
+      "UseCookieRefresh",
+    ]),
+    deviceId: pickField<string>(rec, ["deviceId", "device_id", "DeviceId"]),
     fetchImpl: pickField<OgsInitConfig["fetchImpl"]>(rec, ["fetchImpl", "fetch_impl"]),
     sessionStore: pickField<OgsSessionStore>(rec, ["sessionStore", "session_store"]),
     otaPublicKeys: pickField<Readonly<Record<string, string>>>(rec, [
@@ -760,8 +1423,24 @@ export interface OgsGlobalBridge<T extends OgsCoreClient = OgsCoreClient> {
     request: PasskeyFinishRequest | Record<string, unknown> | string,
   ): Promise<AuthTokenPairResponse>;
   listPasskeys(): Promise<{ readonly passkeys: readonly PasskeySummary[] }>;
-  deletePasskey(credentialId: string): Promise<{ readonly deleted: boolean }>;
+  deletePasskey(credentialId: string, stepUpToken?: string): Promise<{ readonly deleted: boolean }>;
   refreshToken(refreshTokenOverride?: string): Promise<AuthTokenPairResponse>;
+  logout(refreshTokenOverride?: string): Promise<LogoutResponse>;
+  logoutAll(stepUpToken?: string): Promise<LogoutAllResponse>;
+  deleteAccount(options?: { readonly reason?: string; readonly stepUpToken?: string }): Promise<AccountDeleteResponse>;
+  listSessions(): Promise<{ readonly sessions: readonly SessionSummary[] }>;
+  enrollTotp(issuer?: string, stepUpToken?: string): Promise<TotpEnrollResponse>;
+  activateTotp(code: string): Promise<TotpActivateResponse>;
+  disableTotp(stepUpToken: string): Promise<TotpDisableResponse>;
+  regenerateRecoveryCodes(stepUpToken: string): Promise<RecoveryCodesResponse>;
+  verifyStepUp(request: StepUpVerifyRequest | Record<string, unknown> | string): Promise<StepUpVerifyResponse>;
+  trustDevice(request?: TrustDeviceRequest | Record<string, unknown> | string, stepUpToken?: string): Promise<TrustedDeviceSummary>;
+  listDevices(): Promise<{ readonly devices: readonly TrustedDeviceSummary[] }>;
+  revokeDevice(deviceId: string, stepUpToken?: string): Promise<RevokeDeviceResponse>;
+  signDeviceProof(nonce: string, tenantId?: string, deviceId?: string): Promise<string>;
+  fetchCaptchaChallenge(action?: string, tenantId?: string): Promise<AltchaChallenge>;
+  solveAltchaChallenge(challenge: AltchaChallenge): Promise<{ readonly token: string; readonly payload: AltchaPayload }>;
+  track(event: string, props?: Readonly<Record<string, unknown>>): OgsTelemetryEvent | null;
   upsertPlayerRole(
     report: PlayerRoleReport | Record<string, unknown> | string,
   ): Promise<PlayerRoleReportResponse>;
@@ -921,6 +1600,8 @@ export function createCoreGlobalOgsBridge<T extends OgsCoreClient>(
         device_id_hash:
           pickField<string>(rec, ["device_id_hash", "deviceIdHash"]) ?? "",
         locale: pickField<string>(rec, ["locale"]) ?? locale,
+        captcha_provider: pickField<string>(rec, ["captcha_provider", "captchaProvider"]),
+        captcha_token: pickField<string>(rec, ["captcha_token", "captchaToken"]),
       });
     },
     loginOidc(provider, requestOrIdToken, nonce) {
@@ -968,11 +1649,79 @@ export function createCoreGlobalOgsBridge<T extends OgsCoreClient>(
     listPasskeys() {
       return requireClient().listPasskeys();
     },
-    deletePasskey(credentialId) {
-      return requireClient().deletePasskey(credentialId);
+    deletePasskey(credentialId, stepUpToken) {
+      return requireClient().deletePasskey(credentialId, stepUpToken);
     },
     refreshToken(refreshTokenOverride) {
       return requireClient().refreshToken(refreshTokenOverride);
+    },
+    logout(refreshTokenOverride) {
+      return requireClient().logout(refreshTokenOverride);
+    },
+    logoutAll(stepUpToken) {
+      return requireClient().logoutAll(stepUpToken);
+    },
+    deleteAccount(options) {
+      return requireClient().deleteAccount(options);
+    },
+    listSessions() {
+      return requireClient().listSessions();
+    },
+    enrollTotp(issuer, stepUpToken) {
+      return requireClient().enrollTotp(issuer, stepUpToken);
+    },
+    activateTotp(code) {
+      return requireClient().activateTotp(code);
+    },
+    disableTotp(stepUpToken) {
+      return requireClient().disableTotp(stepUpToken);
+    },
+    regenerateRecoveryCodes(stepUpToken) {
+      return requireClient().regenerateRecoveryCodes(stepUpToken);
+    },
+    verifyStepUp(request) {
+      const rec = parseRecordInput(request, "verifyStepUp");
+      return requireClient().verifyStepUp({
+        challenge_id: pickField<string>(rec, ["challenge_id", "challengeId"]) ?? "",
+        method: (pickField<string>(rec, ["method"]) ?? "totp") as StepUpVerifyRequest["method"],
+        code: pickField<string>(rec, ["code"]),
+        recovery_code: pickField<string>(rec, ["recovery_code", "recoveryCode"]),
+        passkey_challenge_id: pickField<string>(rec, ["passkey_challenge_id", "passkeyChallengeId"]),
+        passkey_credential: rec.passkey_credential as Readonly<Record<string, unknown>> | undefined,
+      });
+    },
+    trustDevice(request, stepUpToken) {
+      if (!request) {
+        return requireClient().trustDevice(undefined, stepUpToken);
+      }
+      const rec = parseRecordInput(request, "trustDevice");
+      return requireClient().trustDevice(
+        {
+          device_id: pickField<string>(rec, ["device_id", "deviceId"]),
+          device_name: pickField<string>(rec, ["device_name", "deviceName"]),
+          platform: pickField<string>(rec, ["platform"]),
+          trust_days: typeof rec.trust_days === "number" ? rec.trust_days : undefined,
+        },
+        stepUpToken ?? pickField<string>(rec, ["step_up_token", "stepUpToken"]),
+      );
+    },
+    listDevices() {
+      return requireClient().listDevices();
+    },
+    revokeDevice(deviceId, stepUpToken) {
+      return requireClient().revokeDevice(deviceId, stepUpToken);
+    },
+    signDeviceProof(nonce, tenantId, deviceId) {
+      return requireClient().signDeviceProof(nonce, tenantId, deviceId);
+    },
+    fetchCaptchaChallenge(action, tenantId) {
+      return requireClient().fetchCaptchaChallenge(action, tenantId);
+    },
+    solveAltchaChallenge(challenge) {
+      return requireClient().solveAltchaChallenge(challenge);
+    },
+    track(event, props) {
+      return requireClient().track(event, props);
     },
     upsertPlayerRole(report) {
       const rec = parseRecordInput(report, "upsertPlayerRole");

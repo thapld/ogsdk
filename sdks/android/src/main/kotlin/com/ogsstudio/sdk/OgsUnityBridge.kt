@@ -124,7 +124,18 @@ object OgsUnityBridge {
             ?: req.optNullableString("deviceIdHash")
             ?: throw OgsValidationException("device_id_hash is required.")
         val locale = req.optNullableString("locale") ?: sdk.config.locale
-        val session = sdk.auth.loginGuest(deviceIdHash, locale)
+        val captchaProvider = req.optNullableString("captcha_provider") ?: req.optNullableString("captchaProvider")
+        val captchaToken = req.optNullableString("captcha_token") ?: req.optNullableString("captchaToken")
+        val deviceProof = req.optNullableString("device_proof") ?: req.optNullableString("deviceProof")
+        val deviceId = req.optNullableString("device_id") ?: req.optNullableString("deviceId")
+        val session = sdk.auth.loginGuest(
+            deviceIdHash = deviceIdHash,
+            locale = locale,
+            captchaProvider = captchaProvider,
+            captchaToken = captchaToken,
+            deviceProof = deviceProof,
+            deviceId = deviceId
+        )
         OgsContractValidator.sessionToJson(session)
     }
 
@@ -146,7 +157,9 @@ object OgsUnityBridge {
             ?: throw OgsValidationException("id_token is required.")
         val nonce = req.optNullableString("nonce")
         val displayName = req.optNullableString("display_name") ?: req.optNullableString("displayName")
-        val session = sdk.auth.loginOidc(provider, idToken, nonce, displayName)
+        val deviceId = req.optNullableString("device_id") ?: req.optNullableString("deviceId")
+        val deviceProof = req.optNullableString("device_proof") ?: req.optNullableString("deviceProof")
+        val session = sdk.auth.loginOidc(provider, idToken, nonce, displayName, deviceId, deviceProof)
         OgsContractValidator.sessionToJson(session)
     }
 
@@ -255,7 +268,13 @@ object OgsUnityBridge {
             ?: throw OgsValidationException("game_slug is required.")
         val locale = req.optNullableString("locale") ?: sdk.config.locale
         val platform = req.optNullableString("platform") ?: "ANDROID"
-        val res = sdk.manifest.fetchManifest(gameSlug = gameSlug, locale = locale, platform = platform)
+        val cachedETag = req.optNullableString("cached_etag") ?: req.optNullableString("cachedETag")
+        val res = sdk.manifest.fetchManifest(
+            gameSlug = gameSlug,
+            locale = locale,
+            platform = platform,
+            cachedETag = cachedETag
+        )
         res.data.toJson()
     }
 
@@ -591,6 +610,8 @@ object OgsUnityBridge {
             )
         }
 
+        val deviceId = req.optNullableString("device_id") ?: req.optNullableString("deviceId")
+
         val config = OgsConfig(
             appId = appId,
             tenantHint = tenantHint,
@@ -605,7 +626,8 @@ object OgsUnityBridge {
             otaWatchdogTimeoutMs = otaWatchdogTimeoutMs,
             allowInsecureLocalhost = allowInsecureLocalhost,
             initialBundleVersion = initialBundleVersion,
-            otaStateStore = otaStateStoreOverride
+            otaStateStore = otaStateStoreOverride,
+            deviceId = deviceId
         )
 
         val sdk = OgsSdk.initialize(
@@ -678,6 +700,170 @@ object OgsUnityBridge {
         }
     }
 
+    // ------------------------------------------------------------------------
+    // Wave 6B Security, Account Lifecycle, ALTCHA & Telemetry JNI Methods
+    // ------------------------------------------------------------------------
+
+    @JvmStatic
+    fun logoutJson(requestJson: String): String = runEnvelope {
+        val sdk = OgsSdk.shared()
+        val req = if (requestJson.isBlank()) JSONObject() else parseObject(requestJson)
+        val rt = req.optNullableString("refresh_token") ?: req.optNullableString("refreshToken")
+        JSONObject().put("revoked", sdk.auth.logout(rt))
+    }
+
+    @JvmStatic
+    fun logoutAllJson(requestJson: String): String = runEnvelope {
+        val sdk = OgsSdk.shared()
+        val req = if (requestJson.isBlank()) JSONObject() else parseObject(requestJson)
+        val stepUp = req.optNullableString("step_up_token") ?: req.optNullableString("stepUpToken")
+        sdk.auth.logoutAll(stepUp).toJson()
+    }
+
+    @JvmStatic
+    fun deleteAccountJson(requestJson: String): String = runEnvelope {
+        val sdk = OgsSdk.shared()
+        val req = if (requestJson.isBlank()) JSONObject() else parseObject(requestJson)
+        val reason = req.optNullableString("reason")
+        val stepUp = req.optNullableString("step_up_token") ?: req.optNullableString("stepUpToken")
+        sdk.auth.deleteAccount(reason, stepUp).toJson()
+    }
+
+    @JvmStatic
+    fun listSessionsJson(requestJson: String): String = runEnvelope {
+        val sdk = OgsSdk.shared()
+        val arr = JSONArray()
+        for (s in sdk.auth.listSessions()) arr.put(s.toJson())
+        JSONObject().put("sessions", arr)
+    }
+
+    @JvmStatic
+    fun enrollTotpJson(requestJson: String): String = runEnvelope {
+        val sdk = OgsSdk.shared()
+        val req = if (requestJson.isBlank()) JSONObject() else parseObject(requestJson)
+        sdk.auth.enrollTotp(
+            issuer = req.optNullableString("issuer"),
+            stepUpToken = req.optNullableString("step_up_token") ?: req.optNullableString("stepUpToken")
+        ).toJson()
+    }
+
+    @JvmStatic
+    fun activateTotpJson(requestJson: String): String = runEnvelope {
+        val sdk = OgsSdk.shared()
+        val req = parseObject(requestJson)
+        sdk.auth.activateTotp(req.getString("code")).toJson()
+    }
+
+    @JvmStatic
+    fun disableTotpJson(requestJson: String): String = runEnvelope {
+        val sdk = OgsSdk.shared()
+        val req = parseObject(requestJson)
+        val stepUp = req.optNullableString("step_up_token") ?: req.optNullableString("stepUpToken") ?: ""
+        JSONObject().put("disabled", sdk.auth.disableTotp(stepUp))
+    }
+
+    @JvmStatic
+    fun regenerateRecoveryCodesJson(requestJson: String): String = runEnvelope {
+        val sdk = OgsSdk.shared()
+        val req = parseObject(requestJson)
+        val stepUp = req.optNullableString("step_up_token") ?: req.optNullableString("stepUpToken") ?: ""
+        JSONObject().put("recovery_codes", JSONArray(sdk.auth.regenerateRecoveryCodes(stepUp)))
+    }
+
+    @JvmStatic
+    fun verifyStepUpJson(requestJson: String): String = runEnvelope {
+        val sdk = OgsSdk.shared()
+        val req = parseObject(requestJson)
+        sdk.auth.verifyStepUp(
+            OgsStepUpVerifyRequest(
+                challengeId = req.optSafeString("challenge_id", req.optSafeString("challengeId", "")),
+                method = req.optSafeString("method", "totp"),
+                code = req.optNullableString("code"),
+                recoveryCode = req.optNullableString("recovery_code") ?: req.optNullableString("recoveryCode"),
+                passkeyChallengeId = req.optNullableString("passkey_challenge_id"),
+                passkeyCredentialJson = req.optJSONObject("passkey_credential")?.toString()
+            )
+        ).toJson()
+    }
+
+    @JvmStatic
+    fun trustDeviceJson(requestJson: String): String = runEnvelope {
+        val sdk = OgsSdk.shared()
+        val req = if (requestJson.isBlank()) JSONObject() else parseObject(requestJson)
+        sdk.auth.trustDevice(
+            deviceId = req.optNullableString("device_id") ?: req.optNullableString("deviceId"),
+            deviceName = req.optNullableString("device_name") ?: req.optNullableString("deviceName"),
+            platform = req.optNullableString("platform") ?: "ANDROID",
+            trustDays = if (req.has("trust_days") && !req.isNull("trust_days")) req.getInt("trust_days") else null,
+            stepUpToken = req.optNullableString("step_up_token") ?: req.optNullableString("stepUpToken")
+        ).toJson()
+    }
+
+    @JvmStatic
+    fun listDevicesJson(requestJson: String): String = runEnvelope {
+        val sdk = OgsSdk.shared()
+        val arr = JSONArray()
+        for (d in sdk.auth.listDevices()) arr.put(d.toJson())
+        JSONObject().put("devices", arr)
+    }
+
+    @JvmStatic
+    fun revokeDeviceJson(requestJson: String): String = runEnvelope {
+        val sdk = OgsSdk.shared()
+        val req = parseObject(requestJson)
+        val devId = req.optNullableString("device_id") ?: req.optNullableString("deviceId") ?: ""
+        val stepUp = req.optNullableString("step_up_token") ?: req.optNullableString("stepUpToken")
+        sdk.auth.revokeDevice(devId, stepUp).toJson()
+    }
+
+    @JvmStatic
+    fun signDeviceProofJson(requestJson: String): String = runEnvelope {
+        val sdk = OgsSdk.shared()
+        val req = parseObject(requestJson)
+        val nonce = req.getString("nonce")
+        val proof = sdk.auth.signDeviceProof(
+            nonce = nonce,
+            tenantId = req.optNullableString("tenant_id") ?: req.optNullableString("tenantId"),
+            deviceId = req.optNullableString("device_id") ?: req.optNullableString("deviceId")
+        )
+        JSONObject().put("device_proof", proof)
+    }
+
+    @JvmStatic
+    fun fetchCaptchaChallengeJson(requestJson: String): String = runEnvelope {
+        val sdk = OgsSdk.shared()
+        val req = if (requestJson.isBlank()) JSONObject() else parseObject(requestJson)
+        sdk.auth.fetchCaptchaChallenge(
+            action = req.optSafeString("action", "login"),
+            tenantId = req.optNullableString("tenant_id") ?: req.optNullableString("tenantId")
+        ).toJson()
+    }
+
+    @JvmStatic
+    fun solveAltchaJson(requestJson: String): String = runEnvelope {
+        val req = parseObject(requestJson)
+        val sol = OgsAltchaSolver.solve(OgsAltchaChallenge.fromJson(req))
+        JSONObject().put("token", sol.token).put("number", sol.number)
+    }
+
+    @JvmStatic
+    fun trackEventJson(requestJson: String): String = runEnvelope {
+        val sdk = OgsSdk.shared()
+        val req = parseObject(requestJson)
+        val event = req.getString("event")
+        val propsObj = req.optJSONObject("props")
+        val props = LinkedHashMap<String, Any?>()
+        if (propsObj != null) {
+            val keys = propsObj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                props[k] = propsObj.opt(k)
+            }
+        }
+        val tracked = sdk.telemetry.track(event, props) != null
+        JSONObject().put("tracked", tracked)
+    }
+
     private fun parsePasskeyFinishRequest(req: JSONObject): OgsPasskeyFinishRequest {
         val challengeId = req.getString("challenge_id")
         val credObj = req.optJSONObject("credential")
@@ -734,6 +920,17 @@ object OgsUnityBridge {
                     put("message", e.message)
                     put("http_status", e.httpStatus)
                     e.requestId?.let { put("request_id", it) }
+                    if (e is OgsStepUpRequiredException) {
+                        put("challenge_id", e.challengeId)
+                        put("scope", e.scope)
+                        put("allowed_methods", JSONArray(e.allowedMethods))
+                        put("expires_in", e.expiresIn)
+                    } else if (e is OgsCaptchaRequiredException) {
+                        put("provider", e.provider)
+                        put("captcha_provider", e.provider)
+                        put("risk_tier", e.riskTier)
+                        e.challenge?.let { put("challenge", it.toJson()) }
+                    }
                 })
             }.toString()
         } catch (t: Throwable) {

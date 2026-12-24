@@ -45,6 +45,30 @@ namespace OgsStudio.Sdk
     }
 
     /// <summary>
+    /// Wave 6B Security, Session Lifecycle, 2FA/Step-Up, Trusted Device, ALTCHA & Telemetry bridge extension.
+    /// Implemented natively on iOS (@_cdecl), Android (OgsUnityBridge), WebGL (IOgsAsyncNativeBridge),
+    /// and Unity Editor Play Mode (OgsEditorMockBridge).
+    /// </summary>
+    public interface IOgsSecurityNativeBridge
+    {
+        string LogoutJson(string requestJson);
+        string LogoutAllJson(string requestJson);
+        string DeleteAccountJson(string requestJson);
+        string ListSessionsJson(string requestJson);
+        string EnrollTotpJson(string requestJson);
+        string ActivateTotpJson(string requestJson);
+        string DisableTotpJson(string requestJson);
+        string RegenerateRecoveryCodesJson(string requestJson);
+        string VerifyStepUpJson(string requestJson);
+        string TrustDeviceJson(string requestJson);
+        string ListDevicesJson(string requestJson);
+        string RevokeDeviceJson(string requestJson);
+        string SignDeviceProofJson(string requestJson);
+        string FetchCaptchaChallengeJson(string requestJson);
+        string TrackEventJson(string requestJson);
+    }
+
+    /// <summary>
     /// Asynchronous bridge extension implemented by WebGL (and optional async host bridges)
     /// so browser Promises resolve via request-id SendMessage callbacks without blocking.
     /// </summary>
@@ -80,7 +104,22 @@ namespace OgsStudio.Sdk
             "otaApplyUpdate",
             "otaMarkReady",
             "otaSetApplyBlocked",
-            "otaReportTelemetry"
+            "otaReportTelemetry",
+            "logout",
+            "logoutAll",
+            "deleteAccount",
+            "listSessions",
+            "enrollTotp",
+            "activateTotp",
+            "disableTotp",
+            "regenerateRecoveryCodes",
+            "verifyStepUp",
+            "trustDevice",
+            "listDevices",
+            "revokeDevice",
+            "signDeviceProof",
+            "fetchCaptchaChallenge",
+            "trackEvent"
         };
 
         private static readonly HashSet<string> ForbiddenReservedMethodNames = new HashSet<string>(StringComparer.Ordinal)
@@ -120,7 +159,7 @@ namespace OgsStudio.Sdk
     }
 
 #if UNITY_IOS && !UNITY_EDITOR
-    internal sealed class OgsIosNativeBridge : IOgsNativeBridge
+    internal sealed class OgsIosNativeBridge : IOgsNativeBridge, IOgsSecurityNativeBridge
     {
         [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_initialize(string requestJson);
         [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_login_guest(string requestJson);
@@ -144,6 +183,21 @@ namespace OgsStudio.Sdk
         [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_ota_set_apply_blocked(string requestJson);
         [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_ota_report_telemetry(string requestJson);
         [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_invoke_profile_method(string requestJson);
+        [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_logout(string requestJson);
+        [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_logout_all(string requestJson);
+        [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_delete_account(string requestJson);
+        [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_list_sessions(string requestJson);
+        [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_enroll_totp(string requestJson);
+        [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_activate_totp(string requestJson);
+        [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_disable_totp(string requestJson);
+        [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_regenerate_recovery_codes(string requestJson);
+        [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_verify_step_up(string requestJson);
+        [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_trust_device(string requestJson);
+        [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_list_devices(string requestJson);
+        [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_revoke_device(string requestJson);
+        [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_sign_device_proof(string requestJson);
+        [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_fetch_captcha_challenge(string requestJson);
+        [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_track_event(string requestJson);
         [DllImport("__Internal")] private static extern void ogsdk_ios_free_string(IntPtr ptr);
 
         private static string ConsumeOwnedUtf8String(IntPtr ptr)
@@ -195,11 +249,26 @@ namespace OgsStudio.Sdk
         public string OtaSetApplyBlockedJson(string requestJson) => ConsumeOwnedUtf8String(ogsdk_ios_ota_set_apply_blocked(requestJson ?? "{}"));
         public string OtaReportTelemetryJson(string requestJson) => ConsumeOwnedUtf8String(ogsdk_ios_ota_report_telemetry(requestJson ?? "{}"));
         public string InvokeProfileMethodJson(string requestJson) => ConsumeOwnedUtf8String(ogsdk_ios_invoke_profile_method(requestJson ?? "{}"));
+        public string LogoutJson(string requestJson) => ConsumeOwnedUtf8String(ogsdk_ios_logout(requestJson ?? "{}"));
+        public string LogoutAllJson(string requestJson) => ConsumeOwnedUtf8String(ogsdk_ios_logout_all(requestJson ?? "{}"));
+        public string DeleteAccountJson(string requestJson) => ConsumeOwnedUtf8String(ogsdk_ios_delete_account(requestJson ?? "{}"));
+        public string ListSessionsJson(string requestJson) => ConsumeOwnedUtf8String(ogsdk_ios_list_sessions(requestJson ?? "{}"));
+        public string EnrollTotpJson(string requestJson) => ConsumeOwnedUtf8String(ogsdk_ios_enroll_totp(requestJson ?? "{}"));
+        public string ActivateTotpJson(string requestJson) => ConsumeOwnedUtf8String(ogsdk_ios_activate_totp(requestJson ?? "{}"));
+        public string DisableTotpJson(string requestJson) => ConsumeOwnedUtf8String(ogsdk_ios_disable_totp(requestJson ?? "{}"));
+        public string RegenerateRecoveryCodesJson(string requestJson) => ConsumeOwnedUtf8String(ogsdk_ios_regenerate_recovery_codes(requestJson ?? "{}"));
+        public string VerifyStepUpJson(string requestJson) => ConsumeOwnedUtf8String(ogsdk_ios_verify_step_up(requestJson ?? "{}"));
+        public string TrustDeviceJson(string requestJson) => ConsumeOwnedUtf8String(ogsdk_ios_trust_device(requestJson ?? "{}"));
+        public string ListDevicesJson(string requestJson) => ConsumeOwnedUtf8String(ogsdk_ios_list_devices(requestJson ?? "{}"));
+        public string RevokeDeviceJson(string requestJson) => ConsumeOwnedUtf8String(ogsdk_ios_revoke_device(requestJson ?? "{}"));
+        public string SignDeviceProofJson(string requestJson) => ConsumeOwnedUtf8String(ogsdk_ios_sign_device_proof(requestJson ?? "{}"));
+        public string FetchCaptchaChallengeJson(string requestJson) => ConsumeOwnedUtf8String(ogsdk_ios_fetch_captcha_challenge(requestJson ?? "{}"));
+        public string TrackEventJson(string requestJson) => ConsumeOwnedUtf8String(ogsdk_ios_track_event(requestJson ?? "{}"));
     }
 #endif
 
 #if UNITY_ANDROID && !UNITY_EDITOR
-    internal sealed class OgsAndroidNativeBridge : IOgsNativeBridge
+    internal sealed class OgsAndroidNativeBridge : IOgsNativeBridge, IOgsSecurityNativeBridge
     {
         private const string BridgeClassName = "com.ogsstudio.sdk.OgsUnityBridge";
 
@@ -351,6 +420,28 @@ namespace OgsStudio.Sdk
             using var cls = new AndroidJavaClass(BridgeClassName);
             return cls.CallStatic<string>("invokeProfileMethodJson", requestJson ?? "{}");
         }
+
+        private static string CallStatic(string method, string requestJson)
+        {
+            using var cls = new AndroidJavaClass(BridgeClassName);
+            return cls.CallStatic<string>(method, requestJson ?? "{}");
+        }
+
+        public string LogoutJson(string requestJson) => CallStatic("logoutJson", requestJson);
+        public string LogoutAllJson(string requestJson) => CallStatic("logoutAllJson", requestJson);
+        public string DeleteAccountJson(string requestJson) => CallStatic("deleteAccountJson", requestJson);
+        public string ListSessionsJson(string requestJson) => CallStatic("listSessionsJson", requestJson);
+        public string EnrollTotpJson(string requestJson) => CallStatic("enrollTotpJson", requestJson);
+        public string ActivateTotpJson(string requestJson) => CallStatic("activateTotpJson", requestJson);
+        public string DisableTotpJson(string requestJson) => CallStatic("disableTotpJson", requestJson);
+        public string RegenerateRecoveryCodesJson(string requestJson) => CallStatic("regenerateRecoveryCodesJson", requestJson);
+        public string VerifyStepUpJson(string requestJson) => CallStatic("verifyStepUpJson", requestJson);
+        public string TrustDeviceJson(string requestJson) => CallStatic("trustDeviceJson", requestJson);
+        public string ListDevicesJson(string requestJson) => CallStatic("listDevicesJson", requestJson);
+        public string RevokeDeviceJson(string requestJson) => CallStatic("revokeDeviceJson", requestJson);
+        public string SignDeviceProofJson(string requestJson) => CallStatic("signDeviceProofJson", requestJson);
+        public string FetchCaptchaChallengeJson(string requestJson) => CallStatic("fetchCaptchaChallengeJson", requestJson);
+        public string TrackEventJson(string requestJson) => CallStatic("trackEventJson", requestJson);
     }
 #endif
 
@@ -548,6 +639,220 @@ namespace OgsStudio.Sdk
     }
 #endif
 
+    /// <summary>
+    /// Deterministic Play Mode Editor mock bridge so Unity Editor sessions work smoothly
+    /// without throwing PlatformNotSupportedException. Keeps all tokens strictly in memory.
+    /// </summary>
+    public sealed class OgsEditorMockBridge : IOgsNativeBridge, IOgsSecurityNativeBridge
+    {
+        private string _buildProfile = "STORE_SAFE";
+        private string _appId = "editor_demo_app";
+        private string _tenantId = "editor_demo_tenant";
+        private int _tokenCounter = 0;
+        private bool _applyBlocked = false;
+
+        private static string Ok(Dictionary<string, object> data)
+        {
+            return OgsMiniJson.Serialize(new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["ok"] = true,
+                ["data"] = data
+            });
+        }
+
+        private Dictionary<string, object> NextSession()
+        {
+            int seq = Interlocked.Increment(ref _tokenCounter);
+            return new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["access_token"] = $"editor_at_{seq}",
+                ["refresh_token"] = $"editor_rt_{seq}_1234567890123456",
+                ["token_type"] = "Bearer",
+                ["expires_in"] = 900,
+                ["openid"] = "ogs_editor_player_001"
+            };
+        }
+
+        public string InitializeJson(string requestJson)
+        {
+            var req = OgsMiniJson.DeserializeObject(requestJson ?? "{}");
+            _buildProfile = OgsJsonHelpers.GetString(req, "build_profile", "STORE_SAFE");
+            _appId = OgsJsonHelpers.GetString(req, "app_id", _appId);
+            _tenantId = OgsJsonHelpers.GetString(req, "tenant_id", _tenantId);
+            return Ok(new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["initialized"] = true,
+                ["build_profile"] = _buildProfile
+            });
+        }
+
+        public string LoginGuestJson(string requestJson) => Ok(NextSession());
+        public string LoginOidcJson(string requestJson) => Ok(NextSession());
+        public string RefreshTokenJson(string requestJson) => Ok(NextSession());
+
+        public string FetchManifestJson(string requestJson)
+        {
+            var req = OgsMiniJson.DeserializeObject(requestJson ?? "{}");
+            return Ok(new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["game_slug"] = OgsJsonHelpers.GetString(req, "game_slug", "demo-game"),
+                ["tenant_id"] = _tenantId,
+                ["locale"] = OgsJsonHelpers.GetString(req, "locale", "en"),
+                ["config_hash"] = "0123456789abcdef0123456789abcdef",
+                ["fonts"] = new List<object>(),
+                ["i18n"] = "https://cdn.ogs.example.com/i18n/en.json",
+                ["art"] = new Dictionary<string, object>(StringComparer.Ordinal),
+                ["audio"] = new Dictionary<string, object>(StringComparer.Ordinal),
+                ["skus"] = new List<object>()
+            });
+        }
+
+        public string FetchRuntimeConfigJson(string requestJson)
+        {
+            return Ok(new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["tenantId"] = _tenantId,
+                ["appId"] = _appId,
+                ["configHash"] = "0123456789abcdef0123456789abcdef",
+                ["buildProfile"] = _buildProfile,
+                ["authMethods"] = new List<object> { "GUEST", "PASSKEY" },
+                ["paymentPolicy"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["allowedMethods"] = new List<object> { "APPLE_IAP", "GOOGLE_IAP" },
+                    ["walletOwnershipMode"] = "APP_OWNED_LEDGER"
+                },
+                ["adPlacements"] = new List<object>(),
+                ["manifestUrls"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["i18n"] = "https://cdn.ogs.example.com/i18n.json",
+                    ["fonts"] = "https://cdn.ogs.example.com/fonts.json",
+                    ["art"] = "https://cdn.ogs.example.com/art.json",
+                    ["audio"] = "https://cdn.ogs.example.com/audio.json"
+                },
+                ["maintenance"] = false,
+                ["minVersion"] = "1.0.0",
+                ["forceUpdate"] = false,
+                ["featureFlags"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["editor_mock"] = true
+                }
+            });
+        }
+
+        public string UpsertRoleJson(string requestJson) => Ok(new Dictionary<string, object>(StringComparer.Ordinal) { ["recorded"] = true });
+
+        public string GetCheckoutSheetJson(string requestJson)
+        {
+            var req = OgsMiniJson.DeserializeObject(requestJson ?? "{}");
+            return Ok(new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["sku_id"] = OgsJsonHelpers.GetString(req, "sku_id", "sku_demo"),
+                ["currency"] = "USD",
+                ["price_dec"] = "0.99",
+                ["build_profile"] = _buildProfile,
+                ["methods"] = new List<object>
+                {
+                    new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["provider"] = "APPLE_IAP",
+                        ["display_name"] = "Store IAP",
+                        ["flow_type"] = "STORE_IAP"
+                    }
+                }
+            });
+        }
+
+        public string CreateOrderJson(string requestJson)
+        {
+            var req = OgsMiniJson.DeserializeObject(requestJson ?? "{}");
+            return Ok(new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["external_order_id"] = "ord_editor_001",
+                ["status"] = "PENDING",
+                ["sku_id"] = OgsJsonHelpers.GetString(req, "sku_id", "sku_demo"),
+                ["currency"] = "USD",
+                ["gross_fiat_dec"] = "0.99",
+                ["wallet_ownership_mode"] = "APP_OWNED_LEDGER"
+            });
+        }
+
+        public string VerifyIapJson(string requestJson)
+        {
+            var req = OgsMiniJson.DeserializeObject(requestJson ?? "{}");
+            return Ok(new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["external_order_id"] = "ord_iap_editor_001",
+                ["status"] = "VERIFIED",
+                ["sku_id"] = OgsJsonHelpers.GetString(req, "sku_id", "sku_demo"),
+                ["currency"] = "USD",
+                ["gross_fiat_dec"] = "0.99",
+                ["wallet_ownership_mode"] = "APP_OWNED_LEDGER"
+            });
+        }
+
+        public string CreateAdIntentJson(string requestJson)
+        {
+            var req = OgsMiniJson.DeserializeObject(requestJson ?? "{}");
+            return Ok(new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["intent_id"] = "ad_intent_editor_001",
+                ["placement_id"] = OgsJsonHelpers.GetString(req, "placement_id", "rewarded_main"),
+                ["expires_at"] = "2027-01-01T00:00:00Z"
+            });
+        }
+
+        public string PasskeyRegisterBeginJson(string requestJson) => Ok(new Dictionary<string, object>(StringComparer.Ordinal) { ["challenge_id"] = "pk_reg_editor", ["options"] = new Dictionary<string, object>(StringComparer.Ordinal) });
+        public string PasskeyRegisterFinishJson(string requestJson) => Ok(new Dictionary<string, object>(StringComparer.Ordinal) { ["credential_id"] = "cred_editor_001", ["label"] = "Editor Passkey", ["transports"] = new List<object> { "internal" }, ["backup_eligible"] = true, ["backup_state"] = false, ["created_at"] = "2026-12-25T00:00:00Z" });
+        public string PasskeyLoginBeginJson(string requestJson) => Ok(new Dictionary<string, object>(StringComparer.Ordinal) { ["challenge_id"] = "pk_login_editor", ["options"] = new Dictionary<string, object>(StringComparer.Ordinal) });
+        public string PasskeyLoginFinishJson(string requestJson) => Ok(NextSession());
+        public string OtaCheckForUpdateJson(string requestJson) => Ok(new Dictionary<string, object>(StringComparer.Ordinal) { ["status"] = "UP_TO_DATE" });
+        public string OtaDownloadUpdateJson(string requestJson) => Ok(new Dictionary<string, object>(StringComparer.Ordinal) { ["status"] = "DOWNLOADED" });
+        public string OtaApplyUpdateJson(string requestJson) => Ok(new Dictionary<string, object>(StringComparer.Ordinal) { ["status"] = "APPLIED", ["version"] = "1.0.0" });
+        public string OtaMarkReadyJson(string requestJson) => Ok(new Dictionary<string, object>(StringComparer.Ordinal) { ["confirmed"] = true });
+        public string OtaSetApplyBlockedJson(string requestJson)
+        {
+            var req = OgsMiniJson.DeserializeObject(requestJson ?? "{}");
+            _applyBlocked = OgsJsonHelpers.GetBool(req, "blocked", false);
+            return Ok(new Dictionary<string, object>(StringComparer.Ordinal) { ["blocked"] = _applyBlocked });
+        }
+        public string OtaReportTelemetryJson(string requestJson) => Ok(new Dictionary<string, object>(StringComparer.Ordinal) { ["accepted"] = true });
+        public string InvokeProfileMethodJson(string requestJson) => Ok(new Dictionary<string, object>(StringComparer.Ordinal) { ["build_profile"] = _buildProfile });
+
+        public string LogoutJson(string requestJson) => Ok(new Dictionary<string, object>(StringComparer.Ordinal) { ["revoked"] = true });
+        public string LogoutAllJson(string requestJson) => Ok(new Dictionary<string, object>(StringComparer.Ordinal) { ["revoked"] = true, ["revoked_sessions"] = 1, ["session_version"] = 2 });
+        public string DeleteAccountJson(string requestJson) => Ok(new Dictionary<string, object>(StringComparer.Ordinal) { ["deleted"] = true, ["session_version"] = 2 });
+        public string ListSessionsJson(string requestJson) => Ok(new Dictionary<string, object>(StringComparer.Ordinal) { ["sessions"] = new List<object>() });
+        public string EnrollTotpJson(string requestJson) => Ok(new Dictionary<string, object>(StringComparer.Ordinal) { ["otpauth_uri"] = "otpauth://totp/OGS:editor?secret=JBSWY3DPEHPK3PXP", ["secret"] = "JBSWY3DPEHPK3PXP", ["issuer"] = "OGS", ["account_name"] = "editor", ["digits"] = 6, ["period"] = 30 });
+        public string ActivateTotpJson(string requestJson) => Ok(new Dictionary<string, object>(StringComparer.Ordinal) { ["activated"] = true, ["recovery_codes"] = new List<object> { "EDIT-0001" } });
+        public string DisableTotpJson(string requestJson) => Ok(new Dictionary<string, object>(StringComparer.Ordinal) { ["disabled"] = true });
+        public string RegenerateRecoveryCodesJson(string requestJson) => Ok(new Dictionary<string, object>(StringComparer.Ordinal) { ["recovery_codes"] = new List<object> { "EDIT-0002" } });
+        public string VerifyStepUpJson(string requestJson) => Ok(new Dictionary<string, object>(StringComparer.Ordinal) { ["step_up_token"] = "su_editor_token", ["scope"] = "ogs:logout-all", ["expires_in"] = 300 });
+        public string TrustDeviceJson(string requestJson) => Ok(new Dictionary<string, object>(StringComparer.Ordinal) { ["device_id"] = "editor_dev_0001", ["device_name"] = "Unity Editor", ["platform"] = "UNITY", ["trusted_until"] = "2027-02-01T00:00:00Z", ["created_at"] = "2026-12-25T00:00:00Z" });
+        public string ListDevicesJson(string requestJson) => Ok(new Dictionary<string, object>(StringComparer.Ordinal) { ["devices"] = new List<object>() });
+        public string RevokeDeviceJson(string requestJson) => Ok(new Dictionary<string, object>(StringComparer.Ordinal) { ["revoked"] = true, ["revoked_sessions"] = 1 });
+        public string SignDeviceProofJson(string requestJson)
+        {
+            var req = OgsMiniJson.DeserializeObject(requestJson ?? "{}");
+            string nonce = OgsJsonHelpers.GetString(req, "nonce", "editor_nonce");
+            long ts = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            return Ok(new Dictionary<string, object>(StringComparer.Ordinal) { ["device_proof"] = $"editor_dev_0001.{ts}.{nonce}.mock_sig" });
+        }
+        public string FetchCaptchaChallengeJson(string requestJson)
+        {
+            // Precomputed SHA-256("editor_salt|7") so SolveAltchaChallengeAsync succeeds with number = 7 in Editor Play Mode.
+            return Ok(new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["algorithm"] = "SHA-256",
+                ["challenge"] = "49b4c4e5ee0bb5700dade386941365d851380d10bf1e8c3861925a3befdd4e1a",
+                ["salt"] = "editor_salt|",
+                ["maxnumber"] = 10,
+                ["signature"] = "editor_sig",
+                ["risk_tier"] = "low"
+            });
+        }
+        public string TrackEventJson(string requestJson) => Ok(new Dictionary<string, object>(StringComparer.Ordinal) { ["tracked"] = true });
+    }
+
     public static class OgsNativeBridgeFactory
     {
         public static IOgsNativeBridge CreateDefault()
@@ -559,8 +864,7 @@ namespace OgsStudio.Sdk
 #elif UNITY_WEBGL && !UNITY_EDITOR
             return new OgsWebGlNativeBridge();
 #else
-            throw new OgsValidationException(
-                "No native runtime bridge active in Editor/Desktop mode. Inject a custom IOgsNativeBridge for Editor testing.");
+            return new OgsEditorMockBridge();
 #endif
         }
     }

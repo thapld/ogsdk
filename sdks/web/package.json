@@ -1,16 +1,21 @@
 {
   "name": "@ogs-studio/ogsdk-web",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
-  "description": "OGSDK Universal TypeScript SDK with strict compile-time 2-profile entrypoints (ESM + UMD compatible).",
+  "description": "OGSDK Universal TypeScript SDK v1.1 with strict compile-time 2-profile entrypoints (ESM + UMD compatible), session security, 2FA/Step-Up, Passkey, Trusted Device ES256, ALTCHA PoW, LiveOps, and Telemetry.",
   "sideEffects": false,
   "main": "./dist/umd/ogsdk-web.min.js",
   "module": "./dist/esm/index.js",
   "types": "./dist/esm/index.d.ts",
   "scripts": {
+    "typecheck": "tsc --noEmit",
     "build": "node scripts/build.mjs",
     "test": "node --test test/*.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3"
   },
   "exports": {
     ".": {

@@ -17,8 +17,20 @@ namespace OgsStudio.Sdk
         public IOgsBillingProfile Profile { get; }
         public OgsOtaClient Ota { get; }
         public OgsRewardedAdMediationRegistry RewardedAds { get; }
+        public IOgsSecureStorage SecureStorage { get; }
+        public OgsMonotonicSessionClock SessionClock { get; }
+        public OgsSingleFlightRefreshCoordinator RefreshCoordinator { get; }
+        public OgsTelemetryClient Telemetry { get; }
         protected IOgsNativeBridge Bridge { get; }
         protected IOgsAsyncNativeBridge AsyncBridge { get; }
+        protected IOgsSecurityNativeBridge SecurityBridge { get; }
+
+        private readonly IOgsConfigCacheStore _configCacheStore;
+        private readonly string _configCacheKey;
+        private OgsRuntimeConfigResponse _cachedRuntimeConfig;
+        private readonly List<Action<OgsMaintenanceInfo>> _maintenanceListeners = new List<Action<OgsMaintenanceInfo>>();
+        private readonly List<Action<string, string>> _forceUpdateListeners = new List<Action<string, string>>();
+        private readonly List<Action<string, string>> _killSwitchListeners = new List<Action<string, string>>();
 
         public OgsClient(
             OgsInitOptions options,
@@ -40,6 +52,15 @@ namespace OgsStudio.Sdk
 
             Bridge = bridge ?? OgsNativeBridgeFactory.CreateDefault();
             AsyncBridge = Bridge as IOgsAsyncNativeBridge;
+            SecurityBridge = Bridge as IOgsSecurityNativeBridge;
+            SecureStorage = options.SecureStorage ?? new OgsInMemorySecureStorage();
+            SessionClock = new OgsMonotonicSessionClock();
+            RefreshCoordinator = new OgsSingleFlightRefreshCoordinator();
+            Telemetry = new OgsTelemetryClient(options.AppId, profile.BuildProfile);
+            _configCacheStore = options.ConfigCacheStore;
+            _configCacheKey = $"ogs_runtime_cfg:{options.AppId}:{profile.BuildProfile}";
+
+            LoadCachedRuntimeConfig();
 
             string initPayload = OgsMiniJson.Serialize(options.ToBridgeDictionary(profile.BuildProfile));
             string initResp = Bridge.InitializeJson(initPayload);
@@ -50,6 +71,120 @@ namespace OgsStudio.Sdk
 
             Ota = new OgsOtaClient(options, profile, Bridge, otaStateStore);
             RewardedAds = new OgsRewardedAdMediationRegistry();
+        }
+
+        private void LoadCachedRuntimeConfig()
+        {
+            if (_configCacheStore == null) return;
+            try
+            {
+                string raw = _configCacheStore.Load(_configCacheKey);
+                if (!string.IsNullOrEmpty(raw))
+                {
+                    var dict = OgsMiniJson.DeserializeObject(raw);
+                    _cachedRuntimeConfig = OgsRuntimeConfigResponse.FromDictionary(dict, Profile.AllowedStoreProviders);
+                }
+            }
+            catch (Exception)
+            {
+                // Ignore corrupt non-sensitive config cache cleanly.
+            }
+        }
+
+        private void PersistAndNotifyLiveOps(OgsRuntimeConfigResponse cfg)
+        {
+            _cachedRuntimeConfig = cfg;
+            if (_configCacheStore != null)
+            {
+                try { _configCacheStore.Save(_configCacheKey, OgsMiniJson.Serialize(cfg.ToDictionary())); }
+                catch (Exception) { /* best-effort non-sensitive disk cache */ }
+            }
+            if (cfg.maintenance)
+            {
+                var info = new OgsMaintenanceInfo
+                {
+                    maintenance = true,
+                    config_hash = cfg.configHash ?? "",
+                    message = GetFlagString("maintenance_message", "")
+                };
+                foreach (var l in _maintenanceListeners) l(info);
+            }
+            if (cfg.forceUpdate)
+            {
+                string storeUrl = GetFlagString("store_url", "");
+                foreach (var l in _forceUpdateListeners) l(cfg.minVersion ?? "", storeUrl);
+            }
+            if (cfg.featureFlags != null)
+            {
+                foreach (var kv in cfg.featureFlags)
+                {
+                    if (kv.Key.StartsWith("kill_switch.", StringComparison.Ordinal) && GetFlagBool(kv.Key, false))
+                    {
+                        string mod = kv.Key.Substring("kill_switch.".Length);
+                        string reason = GetFlagString("kill_switch_reason." + mod, "remote_kill_switch");
+                        foreach (var l in _killSwitchListeners) l(mod, reason);
+                    }
+                }
+            }
+        }
+
+        public void OnMaintenance(Action<OgsMaintenanceInfo> listener) { if (listener != null) _maintenanceListeners.Add(listener); }
+        public void OnForceUpdate(Action<string, string> listener) { if (listener != null) _forceUpdateListeners.Add(listener); }
+        public void OnKillSwitch(Action<string, string> listener) { if (listener != null) _killSwitchListeners.Add(listener); }
+
+        public bool GetFlagBool(string key, bool defaultValue = false)
+        {
+            if (_cachedRuntimeConfig?.featureFlags == null || !_cachedRuntimeConfig.featureFlags.TryGetValue(key, out var val) || val == null)
+                return defaultValue;
+            if (val is bool b) return b;
+            if (val is long l) return l != 0;
+            if (val is double d) return Math.Abs(d) > double.Epsilon;
+            if (val is string s)
+            {
+                if (string.Equals(s, "true", StringComparison.OrdinalIgnoreCase) || s == "1") return true;
+                if (string.Equals(s, "false", StringComparison.OrdinalIgnoreCase) || s == "0") return false;
+            }
+            return defaultValue;
+        }
+
+        public string GetFlagString(string key, string defaultValue = "")
+        {
+            if (_cachedRuntimeConfig?.featureFlags == null || !_cachedRuntimeConfig.featureFlags.TryGetValue(key, out var val) || val == null)
+                return defaultValue;
+            return val.ToString();
+        }
+
+        public int GetFlagInt(string key, int defaultValue = 0)
+        {
+            if (_cachedRuntimeConfig?.featureFlags == null || !_cachedRuntimeConfig.featureFlags.TryGetValue(key, out var val) || val == null)
+                return defaultValue;
+            if (val is int i) return i;
+            if (val is long l) return (int)l;
+            if (val is double d) return (int)d;
+            if (val is string s && int.TryParse(s, out int parsed)) return parsed;
+            return defaultValue;
+        }
+
+        public OgsTelemetryEvent Track(string eventName, Dictionary<string, object> props = null) => Telemetry.Track(eventName, props);
+        public void OnError(Action<OgsErrorReport> listener) => Telemetry.OnError(listener);
+        public OgsErrorReport ReportError(Exception error, Dictionary<string, object> context = null) => Telemetry.ReportError(error, context);
+
+        private void RecordSessionInSecureStorage(OgsAuthTokenPair pair)
+        {
+            if (pair == null) return;
+            SessionClock.RecordSessionIssued(pair.expires_in);
+            SecureStorage.SetSecret("ogs_access_token", pair.access_token);
+            if (!string.IsNullOrEmpty(pair.refresh_token))
+            {
+                SecureStorage.SetSecret("ogs_refresh_token", pair.refresh_token);
+            }
+        }
+
+        private void ClearSecureSession()
+        {
+            SessionClock.ClearSession();
+            SecureStorage.DeleteSecret("ogs_access_token");
+            SecureStorage.DeleteSecret("ogs_refresh_token");
         }
 
         protected void AssertProviderAllowed(string provider)
@@ -147,21 +282,28 @@ namespace OgsStudio.Sdk
                 throw new OgsPolicyException(
                     $"Runtime config buildProfile '{cfg.buildProfile}' does not match '{Profile.BuildProfile}'.");
             }
+            PersistAndNotifyLiveOps(cfg);
             return cfg;
         }
 
-        public OgsGameManifestResponse FetchManifest(string gameSlug, string locale = null)
+        public OgsGameManifestResponse FetchGameManifest(string gameSlug, string cachedETag = null, string locale = null) =>
+            FetchManifest(gameSlug, locale, cachedETag);
+
+        public Task<OgsGameManifestResponse> FetchGameManifestAsync(string gameSlug, string cachedETag = null, string locale = null) =>
+            FetchManifestAsync(gameSlug, locale, cachedETag);
+
+        public OgsGameManifestResponse FetchManifest(string gameSlug, string locale = null, string cachedETag = null)
         {
             OgsContractValidator.ValidateGameSlug(gameSlug);
-            string payload = BuildFetchManifestPayload(gameSlug, locale);
+            string payload = BuildFetchManifestPayload(gameSlug, locale, cachedETag);
             string raw = Bridge.FetchManifestJson(payload);
             return ParseGameManifest(raw);
         }
 
-        public async Task<OgsGameManifestResponse> FetchManifestAsync(string gameSlug, string locale = null)
+        public async Task<OgsGameManifestResponse> FetchManifestAsync(string gameSlug, string locale = null, string cachedETag = null)
         {
             OgsContractValidator.ValidateGameSlug(gameSlug);
-            string payload = BuildFetchManifestPayload(gameSlug, locale);
+            string payload = BuildFetchManifestPayload(gameSlug, locale, cachedETag);
             string raw = await OgsNativeAsyncExecutor.RunAsync(
                 AsyncBridge,
                 "fetchManifest",
@@ -170,14 +312,19 @@ namespace OgsStudio.Sdk
             return ParseGameManifest(raw);
         }
 
-        private string BuildFetchManifestPayload(string gameSlug, string locale)
+        private string BuildFetchManifestPayload(string gameSlug, string locale, string cachedETag = null)
         {
-            return OgsMiniJson.Serialize(new Dictionary<string, object>(StringComparer.Ordinal)
+            var dict = new Dictionary<string, object>(StringComparer.Ordinal)
             {
                 ["game_slug"] = gameSlug,
                 ["locale"] = locale ?? Options.Locale,
                 ["tenant"] = !string.IsNullOrEmpty(Options.TenantHint) ? Options.TenantHint : (Options.TenantId ?? "")
-            });
+            };
+            if (!string.IsNullOrEmpty(cachedETag))
+            {
+                dict["cached_etag"] = cachedETag;
+            }
+            return OgsMiniJson.Serialize(dict);
         }
 
         private static OgsGameManifestResponse ParseGameManifest(string raw)
@@ -188,58 +335,105 @@ namespace OgsStudio.Sdk
 
         // --- Touchpoint 2: Identity / Auth / Passkey + Multi-Server Roles ---
 
-        public OgsAuthTokenPair LoginGuest(string deviceIdHash, string locale = null)
+        public OgsAuthTokenPair LoginGuest(
+            string deviceIdHash,
+            string locale = null,
+            string captchaProvider = null,
+            string captchaToken = null,
+            string deviceProof = null,
+            string deviceId = null)
         {
-            string payload = BuildLoginGuestPayload(deviceIdHash, locale);
+            string payload = BuildLoginGuestPayload(deviceIdHash, locale, captchaProvider, captchaToken, deviceProof, deviceId);
             string raw = Bridge.LoginGuestJson(payload);
-            return OgsAuthTokenPair.FromDictionary(OgsJsonHelpers.UnwrapNativeEnvelopeObject(raw, "loginGuest"));
+            var pair = OgsAuthTokenPair.FromDictionary(OgsJsonHelpers.UnwrapNativeEnvelopeObject(raw, "loginGuest"));
+            RecordSessionInSecureStorage(pair);
+            return pair;
         }
 
-        public async Task<OgsAuthTokenPair> LoginGuestAsync(string deviceIdHash, string locale = null)
+        public async Task<OgsAuthTokenPair> LoginGuestAsync(
+            string deviceIdHash,
+            string locale = null,
+            string captchaProvider = null,
+            string captchaToken = null,
+            string deviceProof = null,
+            string deviceId = null)
         {
-            string payload = BuildLoginGuestPayload(deviceIdHash, locale);
+            string payload = BuildLoginGuestPayload(deviceIdHash, locale, captchaProvider, captchaToken, deviceProof, deviceId);
             string raw = await OgsNativeAsyncExecutor.RunAsync(
                 AsyncBridge,
                 "loginGuest",
                 payload,
                 () => Bridge.LoginGuestJson(payload));
-            return OgsAuthTokenPair.FromDictionary(OgsJsonHelpers.UnwrapNativeEnvelopeObject(raw, "loginGuest"));
+            var pair = OgsAuthTokenPair.FromDictionary(OgsJsonHelpers.UnwrapNativeEnvelopeObject(raw, "loginGuest"));
+            RecordSessionInSecureStorage(pair);
+            return pair;
         }
 
-        private string BuildLoginGuestPayload(string deviceIdHash, string locale)
+        private string BuildLoginGuestPayload(
+            string deviceIdHash,
+            string locale,
+            string captchaProvider = null,
+            string captchaToken = null,
+            string deviceProof = null,
+            string deviceId = null)
         {
             if (string.IsNullOrEmpty(deviceIdHash) || deviceIdHash.Length < 16 || deviceIdHash.Length > 128)
             {
                 throw new OgsValidationException("device_id_hash must be between 16 and 128 characters.");
             }
-            return OgsMiniJson.Serialize(new Dictionary<string, object>(StringComparer.Ordinal)
+            var dict = new Dictionary<string, object>(StringComparer.Ordinal)
             {
                 ["tenant_id"] = Options.TenantId ?? "",
                 ["app_id"] = Options.AppId,
                 ["device_id_hash"] = deviceIdHash,
                 ["locale"] = locale ?? Options.Locale
-            });
+            };
+            if (!string.IsNullOrEmpty(captchaProvider)) dict["captcha_provider"] = captchaProvider;
+            if (!string.IsNullOrEmpty(captchaToken)) dict["captcha_token"] = captchaToken;
+            if (!string.IsNullOrEmpty(deviceProof)) dict["device_proof"] = deviceProof;
+            string resolvedDeviceId = !string.IsNullOrEmpty(deviceId) ? deviceId : Options.DeviceId;
+            if (!string.IsNullOrEmpty(resolvedDeviceId)) dict["device_id"] = resolvedDeviceId;
+            return OgsMiniJson.Serialize(dict);
         }
 
-        public OgsAuthTokenPair LoginOidc(string provider, string idToken, string nonce = "")
+        public OgsAuthTokenPair LoginOidc(
+            string provider,
+            string idToken,
+            string nonce = "",
+            string deviceProof = null,
+            string deviceId = null)
         {
-            string payload = BuildLoginOidcPayload(provider, idToken, nonce);
+            string payload = BuildLoginOidcPayload(provider, idToken, nonce, deviceProof, deviceId);
             string raw = Bridge.LoginOidcJson(payload);
-            return OgsAuthTokenPair.FromDictionary(OgsJsonHelpers.UnwrapNativeEnvelopeObject(raw, "loginOidc"));
+            var pair = OgsAuthTokenPair.FromDictionary(OgsJsonHelpers.UnwrapNativeEnvelopeObject(raw, "loginOidc"));
+            RecordSessionInSecureStorage(pair);
+            return pair;
         }
 
-        public async Task<OgsAuthTokenPair> LoginOidcAsync(string provider, string idToken, string nonce = "")
+        public async Task<OgsAuthTokenPair> LoginOidcAsync(
+            string provider,
+            string idToken,
+            string nonce = "",
+            string deviceProof = null,
+            string deviceId = null)
         {
-            string payload = BuildLoginOidcPayload(provider, idToken, nonce);
+            string payload = BuildLoginOidcPayload(provider, idToken, nonce, deviceProof, deviceId);
             string raw = await OgsNativeAsyncExecutor.RunAsync(
                 AsyncBridge,
                 "loginOidc",
                 payload,
                 () => Bridge.LoginOidcJson(payload));
-            return OgsAuthTokenPair.FromDictionary(OgsJsonHelpers.UnwrapNativeEnvelopeObject(raw, "loginOidc"));
+            var pair = OgsAuthTokenPair.FromDictionary(OgsJsonHelpers.UnwrapNativeEnvelopeObject(raw, "loginOidc"));
+            RecordSessionInSecureStorage(pair);
+            return pair;
         }
 
-        private string BuildLoginOidcPayload(string provider, string idToken, string nonce)
+        private string BuildLoginOidcPayload(
+            string provider,
+            string idToken,
+            string nonce,
+            string deviceProof = null,
+            string deviceId = null)
         {
             if (provider != "apple" && provider != "google")
             {
@@ -257,30 +451,261 @@ namespace OgsStudio.Sdk
                 ["id_token"] = idToken
             };
             if (!string.IsNullOrEmpty(nonce)) dict["nonce"] = nonce;
+            if (!string.IsNullOrEmpty(deviceProof)) dict["device_proof"] = deviceProof;
+            string resolvedDeviceId = !string.IsNullOrEmpty(deviceId) ? deviceId : Options.DeviceId;
+            if (!string.IsNullOrEmpty(resolvedDeviceId)) dict["device_id"] = resolvedDeviceId;
             return OgsMiniJson.Serialize(dict);
         }
 
-        public OgsAuthTokenPair RefreshToken(string refreshToken)
+        public OgsAuthTokenPair RefreshToken(string refreshToken = null)
         {
+            // Never pass a stale C# mirror token as an override when caller did not pass one;
+            // let the native bridge use its own authoritative rotated token store (single owner).
             string payload = BuildRefreshTokenPayload(refreshToken);
             string raw = Bridge.RefreshTokenJson(payload);
-            return OgsAuthTokenPair.FromDictionary(OgsJsonHelpers.UnwrapNativeEnvelopeObject(raw, "refreshToken"));
+            var pair = OgsAuthTokenPair.FromDictionary(OgsJsonHelpers.UnwrapNativeEnvelopeObject(raw, "refreshToken"));
+            RecordSessionInSecureStorage(pair);
+            return pair;
         }
 
-        public async Task<OgsAuthTokenPair> RefreshTokenAsync(string refreshToken)
+        public Task<OgsAuthTokenPair> RefreshTokenAsync(string refreshToken = null)
         {
-            string payload = BuildRefreshTokenPayload(refreshToken);
+            return RefreshCoordinator.RunSingleFlightAsync(async () =>
+            {
+                string payload = BuildRefreshTokenPayload(refreshToken);
+                string raw = await OgsNativeAsyncExecutor.RunAsync(
+                    AsyncBridge,
+                    "refreshToken",
+                    payload,
+                    () => Bridge.RefreshTokenJson(payload));
+                var pair = OgsAuthTokenPair.FromDictionary(OgsJsonHelpers.UnwrapNativeEnvelopeObject(raw, "refreshToken"));
+                RecordSessionInSecureStorage(pair);
+                return pair;
+            });
+        }
+
+        // --- Wave 6B Session Lifecycle, 2FA/TOTP, Step-Up, Trusted Device & ALTCHA PoW ---
+
+        private IOgsSecurityNativeBridge RequireSecurityBridge(string methodName)
+        {
+            if (SecurityBridge == null)
+            {
+                throw new OgsValidationException($"Native bridge does not implement IOgsSecurityNativeBridge for '{methodName}'.");
+            }
+            return SecurityBridge;
+        }
+
+        public async Task<bool> LogoutAsync(string refreshTokenOverride = null)
+        {
+            var dict = new Dictionary<string, object>(StringComparer.Ordinal);
+            if (!string.IsNullOrEmpty(refreshTokenOverride)) dict["refresh_token"] = refreshTokenOverride;
+            string payload = OgsMiniJson.Serialize(dict);
             string raw = await OgsNativeAsyncExecutor.RunAsync(
                 AsyncBridge,
-                "refreshToken",
+                "logout",
                 payload,
-                () => Bridge.RefreshTokenJson(payload));
-            return OgsAuthTokenPair.FromDictionary(OgsJsonHelpers.UnwrapNativeEnvelopeObject(raw, "refreshToken"));
+                () => RequireSecurityBridge("logout").LogoutJson(payload));
+            var data = OgsJsonHelpers.UnwrapNativeEnvelopeObject(raw, "logout");
+            ClearSecureSession();
+            return OgsJsonHelpers.GetBool(data, "revoked", true);
         }
+
+        public async Task<Dictionary<string, object>> LogoutAllAsync(string stepUpToken = null)
+        {
+            var dict = new Dictionary<string, object>(StringComparer.Ordinal);
+            if (!string.IsNullOrEmpty(stepUpToken)) dict["step_up_token"] = stepUpToken;
+            string payload = OgsMiniJson.Serialize(dict);
+            string raw = await OgsNativeAsyncExecutor.RunAsync(
+                AsyncBridge,
+                "logoutAll",
+                payload,
+                () => RequireSecurityBridge("logoutAll").LogoutAllJson(payload));
+            var data = OgsJsonHelpers.UnwrapNativeEnvelopeObject(raw, "logoutAll");
+            ClearSecureSession();
+            return data;
+        }
+
+        public async Task<Dictionary<string, object>> DeleteAccountAsync(string reason = null, string stepUpToken = null)
+        {
+            var dict = new Dictionary<string, object>(StringComparer.Ordinal);
+            if (!string.IsNullOrEmpty(reason)) dict["reason"] = reason;
+            if (!string.IsNullOrEmpty(stepUpToken)) dict["step_up_token"] = stepUpToken;
+            string payload = OgsMiniJson.Serialize(dict);
+            string raw = await OgsNativeAsyncExecutor.RunAsync(
+                AsyncBridge,
+                "deleteAccount",
+                payload,
+                () => RequireSecurityBridge("deleteAccount").DeleteAccountJson(payload));
+            var data = OgsJsonHelpers.UnwrapNativeEnvelopeObject(raw, "deleteAccount");
+            ClearSecureSession();
+            return data;
+        }
+
+        public async Task<Dictionary<string, object>> ListSessionsAsync()
+        {
+            string raw = await OgsNativeAsyncExecutor.RunAsync(
+                AsyncBridge,
+                "listSessions",
+                "{}",
+                () => RequireSecurityBridge("listSessions").ListSessionsJson("{}"));
+            return OgsJsonHelpers.UnwrapNativeEnvelopeObject(raw, "listSessions");
+        }
+
+        public async Task<Dictionary<string, object>> EnrollTotpAsync(string issuer = null, string stepUpToken = null)
+        {
+            var dict = new Dictionary<string, object>(StringComparer.Ordinal);
+            if (!string.IsNullOrEmpty(issuer)) dict["issuer"] = issuer;
+            if (!string.IsNullOrEmpty(stepUpToken)) dict["step_up_token"] = stepUpToken;
+            string payload = OgsMiniJson.Serialize(dict);
+            string raw = await OgsNativeAsyncExecutor.RunAsync(
+                AsyncBridge,
+                "enrollTotp",
+                payload,
+                () => RequireSecurityBridge("enrollTotp").EnrollTotpJson(payload));
+            return OgsJsonHelpers.UnwrapNativeEnvelopeObject(raw, "enrollTotp");
+        }
+
+        public async Task<Dictionary<string, object>> ActivateTotpAsync(string code)
+        {
+            if (string.IsNullOrWhiteSpace(code) || code.Trim().Length < 6)
+                throw new OgsValidationException("6-digit TOTP code is required.");
+            string payload = OgsMiniJson.Serialize(new Dictionary<string, object>(StringComparer.Ordinal) { ["code"] = code.Trim() });
+            string raw = await OgsNativeAsyncExecutor.RunAsync(
+                AsyncBridge,
+                "activateTotp",
+                payload,
+                () => RequireSecurityBridge("activateTotp").ActivateTotpJson(payload));
+            return OgsJsonHelpers.UnwrapNativeEnvelopeObject(raw, "activateTotp");
+        }
+
+        public async Task<bool> DisableTotpAsync(string stepUpToken)
+        {
+            if (string.IsNullOrEmpty(stepUpToken)) throw new OgsValidationException("stepUpToken is required.");
+            string payload = OgsMiniJson.Serialize(new Dictionary<string, object>(StringComparer.Ordinal) { ["step_up_token"] = stepUpToken });
+            string raw = await OgsNativeAsyncExecutor.RunAsync(
+                AsyncBridge,
+                "disableTotp",
+                payload,
+                () => RequireSecurityBridge("disableTotp").DisableTotpJson(payload));
+            return OgsJsonHelpers.GetBool(OgsJsonHelpers.UnwrapNativeEnvelopeObject(raw, "disableTotp"), "disabled", false);
+        }
+
+        public async Task<Dictionary<string, object>> RegenerateRecoveryCodesAsync(string stepUpToken)
+        {
+            if (string.IsNullOrEmpty(stepUpToken)) throw new OgsValidationException("stepUpToken is required.");
+            string payload = OgsMiniJson.Serialize(new Dictionary<string, object>(StringComparer.Ordinal) { ["step_up_token"] = stepUpToken });
+            string raw = await OgsNativeAsyncExecutor.RunAsync(
+                AsyncBridge,
+                "regenerateRecoveryCodes",
+                payload,
+                () => RequireSecurityBridge("regenerateRecoveryCodes").RegenerateRecoveryCodesJson(payload));
+            return OgsJsonHelpers.UnwrapNativeEnvelopeObject(raw, "regenerateRecoveryCodes");
+        }
+
+        public async Task<Dictionary<string, object>> VerifyStepUpAsync(string challengeId, string method, string proofCode)
+        {
+            if (string.IsNullOrEmpty(challengeId)) throw new OgsValidationException("challengeId is required.");
+            var dict = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["challenge_id"] = challengeId,
+                ["method"] = method ?? "totp"
+            };
+            if (string.Equals(method, "recovery_code", StringComparison.Ordinal)) dict["recovery_code"] = proofCode ?? "";
+            else dict["code"] = proofCode ?? "";
+            string payload = OgsMiniJson.Serialize(dict);
+            string raw = await OgsNativeAsyncExecutor.RunAsync(
+                AsyncBridge,
+                "verifyStepUp",
+                payload,
+                () => RequireSecurityBridge("verifyStepUp").VerifyStepUpJson(payload));
+            return OgsJsonHelpers.UnwrapNativeEnvelopeObject(raw, "verifyStepUp");
+        }
+
+        public async Task<Dictionary<string, object>> TrustDeviceAsync(string deviceName = null, string stepUpToken = null, int trustDays = 30)
+        {
+            var dict = new Dictionary<string, object>(StringComparer.Ordinal) { ["trust_days"] = trustDays };
+            if (!string.IsNullOrEmpty(Options.DeviceId)) dict["device_id"] = Options.DeviceId;
+            if (!string.IsNullOrEmpty(deviceName)) dict["device_name"] = deviceName;
+            if (!string.IsNullOrEmpty(stepUpToken)) dict["step_up_token"] = stepUpToken;
+            string payload = OgsMiniJson.Serialize(dict);
+            string raw = await OgsNativeAsyncExecutor.RunAsync(
+                AsyncBridge,
+                "trustDevice",
+                payload,
+                () => RequireSecurityBridge("trustDevice").TrustDeviceJson(payload));
+            return OgsJsonHelpers.UnwrapNativeEnvelopeObject(raw, "trustDevice");
+        }
+
+        public async Task<Dictionary<string, object>> ListDevicesAsync()
+        {
+            string raw = await OgsNativeAsyncExecutor.RunAsync(
+                AsyncBridge,
+                "listDevices",
+                "{}",
+                () => RequireSecurityBridge("listDevices").ListDevicesJson("{}"));
+            return OgsJsonHelpers.UnwrapNativeEnvelopeObject(raw, "listDevices");
+        }
+
+        public async Task<Dictionary<string, object>> RevokeDeviceAsync(string deviceId, string stepUpToken = null)
+        {
+            if (string.IsNullOrEmpty(deviceId) || deviceId.Length < 8)
+                throw new OgsValidationException("device_id must be at least 8 characters.");
+            var dict = new Dictionary<string, object>(StringComparer.Ordinal) { ["device_id"] = deviceId };
+            if (!string.IsNullOrEmpty(stepUpToken)) dict["step_up_token"] = stepUpToken;
+            string payload = OgsMiniJson.Serialize(dict);
+            string raw = await OgsNativeAsyncExecutor.RunAsync(
+                AsyncBridge,
+                "revokeDevice",
+                payload,
+                () => RequireSecurityBridge("revokeDevice").RevokeDeviceJson(payload));
+            return OgsJsonHelpers.UnwrapNativeEnvelopeObject(raw, "revokeDevice");
+        }
+
+        public async Task<string> SignDeviceProofAsync(string nonce, string tenantId = null, string deviceId = null)
+        {
+            var dict = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["nonce"] = nonce ?? "",
+                ["tenant_id"] = string.IsNullOrEmpty(tenantId) ? (Options.TenantId ?? "") : tenantId,
+                ["device_id"] = string.IsNullOrEmpty(deviceId) ? (Options.DeviceId ?? "") : deviceId
+            };
+            string payload = OgsMiniJson.Serialize(dict);
+            string raw = await OgsNativeAsyncExecutor.RunAsync(
+                AsyncBridge,
+                "signDeviceProof",
+                payload,
+                () => RequireSecurityBridge("signDeviceProof").SignDeviceProofJson(payload));
+            return OgsJsonHelpers.GetRequiredString(
+                OgsJsonHelpers.UnwrapNativeEnvelopeObject(raw, "signDeviceProof"),
+                "device_proof",
+                "signDeviceProof");
+        }
+
+        public async Task<OgsAltchaChallenge> FetchCaptchaChallengeAsync(string action = "login")
+        {
+            string payload = OgsMiniJson.Serialize(new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["tenant_id"] = Options.TenantId ?? "",
+                ["action"] = string.IsNullOrEmpty(action) ? "login" : action
+            });
+            string raw = await OgsNativeAsyncExecutor.RunAsync(
+                AsyncBridge,
+                "fetchCaptchaChallenge",
+                payload,
+                () => RequireSecurityBridge("fetchCaptchaChallenge").FetchCaptchaChallengeJson(payload));
+            return OgsAltchaChallenge.FromDictionary(OgsJsonHelpers.UnwrapNativeEnvelopeObject(raw, "fetchCaptchaChallenge"));
+        }
+
+        public Task<OgsAltchaSolution> SolveAltchaChallengeAsync(OgsAltchaChallenge challenge) =>
+            OgsAltchaSolver.SolveAsync(challenge);
 
         private static string BuildRefreshTokenPayload(string refreshToken)
         {
-            if (string.IsNullOrEmpty(refreshToken) || refreshToken.Length < 16)
+            if (string.IsNullOrEmpty(refreshToken))
+            {
+                return "{}";
+            }
+            if (refreshToken.Length < 16)
             {
                 throw new OgsValidationException("refresh_token must be at least 16 characters.");
             }
@@ -366,7 +791,9 @@ namespace OgsStudio.Sdk
         {
             string payload = BuildPasskeyFinishPayload(request);
             string raw = Bridge.PasskeyLoginFinishJson(payload);
-            return OgsAuthTokenPair.FromDictionary(OgsJsonHelpers.UnwrapNativeEnvelopeObject(raw, "passkeyLoginFinish"));
+            var pair = OgsAuthTokenPair.FromDictionary(OgsJsonHelpers.UnwrapNativeEnvelopeObject(raw, "passkeyLoginFinish"));
+            RecordSessionInSecureStorage(pair);
+            return pair;
         }
 
         public async Task<OgsAuthTokenPair> PasskeyLoginFinishAsync(OgsPasskeyFinishRequest request)
@@ -377,7 +804,9 @@ namespace OgsStudio.Sdk
                 "passkeyLoginFinish",
                 payload,
                 () => Bridge.PasskeyLoginFinishJson(payload));
-            return OgsAuthTokenPair.FromDictionary(OgsJsonHelpers.UnwrapNativeEnvelopeObject(raw, "passkeyLoginFinish"));
+            var pair = OgsAuthTokenPair.FromDictionary(OgsJsonHelpers.UnwrapNativeEnvelopeObject(raw, "passkeyLoginFinish"));
+            RecordSessionInSecureStorage(pair);
+            return pair;
         }
 
         private string BuildPasskeyFinishPayload(OgsPasskeyFinishRequest request)

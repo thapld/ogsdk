@@ -28,7 +28,22 @@ mergeInto(LibraryManager.library, {
     otaApplyUpdate: true,
     otaMarkReady: true,
     otaSetApplyBlocked: true,
-    otaReportTelemetry: true
+    otaReportTelemetry: true,
+    logout: true,
+    logoutAll: true,
+    deleteAccount: true,
+    listSessions: true,
+    enrollTotp: true,
+    activateTotp: true,
+    disableTotp: true,
+    regenerateRecoveryCodes: true,
+    verifyStepUp: true,
+    trustDevice: true,
+    listDevices: true,
+    revokeDevice: true,
+    signDeviceProof: true,
+    fetchCaptchaChallenge: true,
+    trackEvent: true
   },
 
   $OgsWebGL_ReservedNames: {
@@ -165,6 +180,39 @@ mergeInto(LibraryManager.library, {
     if (typeof err.detail === "string" && err.detail) {
       out.detail = err.detail;
     }
+    if (typeof err.challengeId === "string" && err.challengeId) {
+      out.challenge_id = err.challengeId;
+    } else if (typeof err.challenge_id === "string" && err.challenge_id) {
+      out.challenge_id = err.challenge_id;
+    }
+    if (typeof err.scope === "string" && err.scope) {
+      out.scope = err.scope;
+    }
+    if (Array.isArray(err.allowedMethods)) {
+      out.allowed_methods = err.allowedMethods;
+    } else if (Array.isArray(err.allowed_methods)) {
+      out.allowed_methods = err.allowed_methods;
+    }
+    if (typeof err.expiresIn === "number") {
+      out.expires_in = err.expiresIn;
+    } else if (typeof err.expires_in === "number") {
+      out.expires_in = err.expires_in;
+    }
+    if (typeof err.provider === "string" && err.provider) {
+      out.provider = err.provider;
+      out.captcha_provider = err.provider;
+    } else if (typeof err.captcha_provider === "string" && err.captcha_provider) {
+      out.provider = err.captcha_provider;
+      out.captcha_provider = err.captcha_provider;
+    }
+    if (typeof err.riskTier === "string" && err.riskTier) {
+      out.risk_tier = err.riskTier;
+    } else if (typeof err.risk_tier === "string" && err.risk_tier) {
+      out.risk_tier = err.risk_tier;
+    }
+    if (err.challenge && typeof err.challenge === "object") {
+      out.challenge = err.challenge;
+    }
     return out;
   },
 
@@ -220,6 +268,10 @@ mergeInto(LibraryManager.library, {
     var initBundleVer = p.otaInitialBundleVersion || p.ota_initial_bundle_version || p.OtaInitialBundleVersion || p.initial_bundle_version || p.initialBundleVersion;
     if (typeof initBundleVer === "string" && initBundleVer.length > 0) {
       cfg.otaInitialBundleVersion = initBundleVer;
+    }
+    var deviceId = p.deviceId || p.device_id || p.DeviceId;
+    if (typeof deviceId === "string" && deviceId.length > 0) {
+      cfg.deviceId = deviceId;
     }
     return cfg;
   },
@@ -317,7 +369,8 @@ mergeInto(LibraryManager.library, {
           sdk.fetchManifest(p.game_slug, {
             locale: p.locale,
             tenant: p.tenant || undefined,
-            platform: p.platform || "WEB"
+            platform: p.platform || "WEB",
+            cachedETag: p.cached_etag || p.cachedETag || undefined
           })
         ).then(function (res) {
           return res && res.data !== undefined ? res.data : res;
@@ -329,7 +382,11 @@ mergeInto(LibraryManager.library, {
             tenant_id: p.tenant_id || undefined,
             app_id: p.app_id || undefined,
             device_id_hash: p.device_id_hash,
-            locale: p.locale
+            device_id: p.device_id || p.deviceId || undefined,
+            locale: p.locale,
+            captcha_provider: p.captcha_provider || p.captchaProvider || undefined,
+            captcha_token: p.captcha_token || p.captchaToken || undefined,
+            device_proof: p.device_proof || p.deviceProof || undefined
           })
         );
 
@@ -340,12 +397,61 @@ mergeInto(LibraryManager.library, {
             app_id: p.app_id || undefined,
             id_token: p.id_token,
             nonce: p.nonce || undefined,
-            display_name: p.display_name || undefined
+            display_name: p.display_name || undefined,
+            device_id: p.device_id || p.deviceId || undefined,
+            device_proof: p.device_proof || p.deviceProof || undefined
           })
         );
 
       case "refreshToken":
-        return Promise.resolve(sdk.refreshToken(p.refresh_token));
+        return Promise.resolve(sdk.refreshToken(p.refresh_token || undefined, p.device_id || p.deviceId || undefined));
+
+      case "logout":
+        return Promise.resolve(sdk.logout(p.refresh_token || undefined));
+
+      case "logoutAll":
+        return Promise.resolve(sdk.logoutAll(p.step_up_token || undefined));
+
+      case "deleteAccount":
+        return Promise.resolve(sdk.deleteAccount({ reason: p.reason || undefined, stepUpToken: p.step_up_token || undefined }));
+
+      case "listSessions":
+        return Promise.resolve(sdk.listSessions());
+
+      case "enrollTotp":
+        return Promise.resolve(sdk.enrollTotp(p.issuer || undefined, p.step_up_token || undefined));
+
+      case "activateTotp":
+        return Promise.resolve(sdk.activateTotp(p.code || ""));
+
+      case "disableTotp":
+        return Promise.resolve(sdk.disableTotp(p.step_up_token || ""));
+
+      case "regenerateRecoveryCodes":
+        return Promise.resolve(sdk.regenerateRecoveryCodes(p.step_up_token || ""));
+
+      case "verifyStepUp":
+        return Promise.resolve(sdk.verifyStepUp(p));
+
+      case "trustDevice":
+        return Promise.resolve(sdk.trustDevice(p, p.step_up_token || undefined));
+
+      case "listDevices":
+        return Promise.resolve(sdk.listDevices());
+
+      case "revokeDevice":
+        return Promise.resolve(sdk.revokeDevice(p.device_id || "", p.step_up_token || undefined));
+
+      case "signDeviceProof":
+        return Promise.resolve(sdk.signDeviceProof(p.nonce || "", p.tenant_id || undefined, p.device_id || undefined)).then(function (proof) {
+          return { device_proof: proof };
+        });
+
+      case "fetchCaptchaChallenge":
+        return Promise.resolve(sdk.fetchCaptchaChallenge(p.action || "login", p.tenant_id || undefined));
+
+      case "trackEvent":
+        return Promise.resolve({ tracked: sdk.track(p.event || "", p.props || {}) !== null });
 
       case "upsertRole":
         return Promise.resolve(sdk.upsertPlayerRole(p));

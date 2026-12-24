@@ -131,9 +131,23 @@ public final class OGSUnityBridgeRuntime: @unchecked Sendable {
         let version = stringField(request, "version", "native_version", "nativeVersion") ?? "1.0.0"
         let initialBundleVersion = stringField(request, "initial_bundle_version", "initialBundleVersion")
         let allowInsecureLocalhost = boolField(request, "allow_insecure_localhost", "allowInsecureLocalhost") ?? false
-        let timeoutSeconds = doubleField(request, "timeout_seconds", "timeoutSeconds") ?? 10.0
-        let watchdogTimeout = doubleField(request, "ota_watchdog_timeout_seconds", "otaWatchdogTimeoutSeconds")
-            ?? OGSOTAWatchdog.defaultTimeoutSeconds
+        let timeoutSeconds: TimeInterval
+        if let timeoutMs = doubleField(request, "timeout_ms", "timeoutMs"), timeoutMs > 0 {
+            timeoutSeconds = timeoutMs / 1000.0
+        } else if let timeoutSec = doubleField(request, "timeout_seconds", "timeoutSeconds"), timeoutSec > 0 {
+            timeoutSeconds = timeoutSec
+        } else {
+            timeoutSeconds = 10.0
+        }
+        let watchdogTimeout: TimeInterval
+        if let watchdogMs = doubleField(request, "ota_watchdog_timeout_ms", "otaWatchdogTimeoutMs"), watchdogMs > 0 {
+            watchdogTimeout = watchdogMs / 1000.0
+        } else if let watchdogSec = doubleField(request, "ota_watchdog_timeout_seconds", "otaWatchdogTimeoutSeconds"), watchdogSec > 0 {
+            watchdogTimeout = watchdogSec
+        } else {
+            watchdogTimeout = OGSOTAWatchdog.defaultTimeoutSeconds
+        }
+        let deviceId = stringField(request, "device_id", "deviceId")
         let otaDefaultKey = stringField(request, "ota_default_public_key_b64", "otaDefaultPublicKeyB64")
         var otaPublicKeys: [String: String] = [:]
         if let keysObj = (request["ota_public_keys"] ?? request["otaPublicKeys"])?.objectValue {
@@ -175,7 +189,8 @@ public final class OGSUnityBridgeRuntime: @unchecked Sendable {
             otaPublicKeys: otaPublicKeys,
             otaDefaultPublicKeyB64: otaDefaultKey,
             otaWatchdogTimeoutSeconds: watchdogTimeout,
-            otaStateStore: otaStore
+            otaStateStore: otaStore,
+            deviceId: deviceId
         )
 
         do {
@@ -183,7 +198,7 @@ public final class OGSUnityBridgeRuntime: @unchecked Sendable {
                 config: config,
                 adapter: resolvedAdapter,
                 transport: transport,
-                sessionStore: sessionStore ?? OGSInMemorySessionStore(),
+                sessionStore: sessionStore,
                 otaStateStore: otaStore
             )
             lock.withLock {
@@ -323,6 +338,29 @@ private func encodeErrorEnvelope(_ error: Error) -> UnsafeMutablePointer<CChar>?
         let message: String
         let httpStatus: Int?
         let requestId: String?
+        let challengeId: String?
+        let scope: String?
+        let allowedMethods: [String]?
+        let expiresIn: Int?
+        let provider: String?
+        let captchaProvider: String?
+        let riskTier: String?
+        let challenge: OGSAltchaChallenge?
+
+        enum CodingKeys: String, CodingKey {
+            case code
+            case message
+            case httpStatus = "http_status"
+            case requestId = "request_id"
+            case challengeId = "challenge_id"
+            case scope
+            case allowedMethods = "allowed_methods"
+            case expiresIn = "expires_in"
+            case provider
+            case captchaProvider = "captcha_provider"
+            case riskTier = "risk_tier"
+            case challenge
+        }
     }
     struct ErrorEnvelope: Encodable {
         let ok: Bool
@@ -330,19 +368,66 @@ private func encodeErrorEnvelope(_ error: Error) -> UnsafeMutablePointer<CChar>?
     }
     let detail: ErrorDetail
     if let sdkErr = error as? OGSSdkError {
-        if case .api(let payload) = sdkErr {
+        switch sdkErr {
+        case .api(let payload):
             detail = ErrorDetail(
                 code: payload.code,
                 message: payload.message,
                 httpStatus: payload.httpStatus,
-                requestId: payload.requestId
+                requestId: payload.requestId,
+                challengeId: nil,
+                scope: nil,
+                allowedMethods: nil,
+                expiresIn: nil,
+                provider: nil,
+                captchaProvider: nil,
+                riskTier: nil,
+                challenge: nil
             )
-        } else {
+        case .stepUpRequired(let stepUp):
+            detail = ErrorDetail(
+                code: "STEP_UP_REQUIRED",
+                message: sdkErr.errorDescription ?? "Step-up verification required.",
+                httpStatus: 428,
+                requestId: nil,
+                challengeId: stepUp.challengeId,
+                scope: stepUp.scope,
+                allowedMethods: stepUp.allowedMethods,
+                expiresIn: stepUp.expiresIn,
+                provider: nil,
+                captchaProvider: nil,
+                riskTier: nil,
+                challenge: nil
+            )
+        case .captchaRequired(let captcha):
+            detail = ErrorDetail(
+                code: "CAPTCHA_REQUIRED",
+                message: sdkErr.errorDescription ?? "CAPTCHA verification required.",
+                httpStatus: 403,
+                requestId: nil,
+                challengeId: nil,
+                scope: nil,
+                allowedMethods: nil,
+                expiresIn: nil,
+                provider: captcha.provider,
+                captchaProvider: captcha.provider,
+                riskTier: captcha.riskTier,
+                challenge: captcha.challenge
+            )
+        default:
             detail = ErrorDetail(
                 code: sdkErr.errorCode,
                 message: sdkErr.errorDescription ?? sdkErr.errorCode,
                 httpStatus: nil,
-                requestId: nil
+                requestId: nil,
+                challengeId: nil,
+                scope: nil,
+                allowedMethods: nil,
+                expiresIn: nil,
+                provider: nil,
+                captchaProvider: nil,
+                riskTier: nil,
+                challenge: nil
             )
         }
     } else {
@@ -350,7 +435,15 @@ private func encodeErrorEnvelope(_ error: Error) -> UnsafeMutablePointer<CChar>?
             code: "OGS_INTERNAL_ERROR",
             message: error.localizedDescription,
             httpStatus: nil,
-            requestId: nil
+            requestId: nil,
+            challengeId: nil,
+            scope: nil,
+            allowedMethods: nil,
+            expiresIn: nil,
+            provider: nil,
+            captchaProvider: nil,
+            riskTier: nil,
+            challenge: nil
         )
     }
     if let encoded = try? JSONEncoder().encode(ErrorEnvelope(ok: false, error: detail)),
@@ -471,7 +564,18 @@ public func ogsdk_ios_login_guest(_ requestJson: UnsafePointer<CChar>?) -> Unsaf
             throw OGSSdkError.validation("device_id_hash is required.")
         }
         let locale = stringField(req, "locale")
-        return try await sdk.auth.loginGuest(deviceIdHash: deviceIdHash, locale: locale)
+        let captchaProvider = stringField(req, "captcha_provider", "captchaProvider")
+        let captchaToken = stringField(req, "captcha_token", "captchaToken")
+        let deviceProof = stringField(req, "device_proof", "deviceProof")
+        let deviceId = stringField(req, "device_id", "deviceId")
+        return try await sdk.auth.loginGuest(
+            deviceIdHash: deviceIdHash,
+            locale: locale,
+            captchaProvider: captchaProvider,
+            captchaToken: captchaToken,
+            deviceProof: deviceProof,
+            deviceId: deviceId
+        )
     }
 }
 
@@ -487,11 +591,25 @@ public func ogsdk_ios_login_oidc(_ requestJson: UnsafePointer<CChar>?) -> Unsafe
         }
         let nonce = stringField(req, "nonce")
         let displayName = stringField(req, "display_name", "displayName")
+        let deviceId = stringField(req, "device_id", "deviceId")
+        let deviceProof = stringField(req, "device_proof", "deviceProof")
         switch provider {
         case "apple":
-            return try await sdk.auth.loginWithApple(idToken: idToken, nonce: nonce, displayName: displayName)
+            return try await sdk.auth.loginWithApple(
+                idToken: idToken,
+                nonce: nonce,
+                displayName: displayName,
+                deviceId: deviceId,
+                deviceProof: deviceProof
+            )
         case "google":
-            return try await sdk.auth.loginWithGoogle(idToken: idToken, nonce: nonce, displayName: displayName)
+            return try await sdk.auth.loginWithGoogle(
+                idToken: idToken,
+                nonce: nonce,
+                displayName: displayName,
+                deviceId: deviceId,
+                deviceProof: deviceProof
+            )
         default:
             throw OGSSdkError.validation("Unsupported OIDC provider '\(provider)'.")
         }
@@ -503,7 +621,8 @@ public func ogsdk_ios_refresh_token(_ requestJson: UnsafePointer<CChar>?) -> Uns
     bridgeCall(requestJson) { req in
         let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
         let token = stringField(req, "refresh_token", "refreshToken")
-        return try await sdk.auth.refreshToken(refreshTokenOverride: token)
+        let deviceId = stringField(req, "device_id", "deviceId")
+        return try await sdk.auth.refreshToken(refreshTokenOverride: token, deviceIdOverride: deviceId)
     }
 }
 
@@ -516,7 +635,13 @@ public func ogsdk_ios_fetch_manifest(_ requestJson: UnsafePointer<CChar>?) -> Un
         }
         let locale = stringField(req, "locale")
         let platform = stringField(req, "platform") ?? "UNITY"
-        let res = try await sdk.manifest.fetchManifest(gameSlug: gameSlug, locale: locale, platform: platform)
+        let cachedETag = stringField(req, "cached_etag", "cachedETag")
+        let res = try await sdk.manifest.fetchManifest(
+            gameSlug: gameSlug,
+            locale: locale,
+            platform: platform,
+            cachedETag: cachedETag
+        )
         return res.data
     }
 }
@@ -883,5 +1008,193 @@ public func ogsdk_ios_invoke_profile_method(_ requestJson: UnsafePointer<CChar>?
             )
         }
         return try await handler(sdk, methodName, payload, idemKey)
+    }
+}
+
+// MARK: - Wave 6B Security, Account Lifecycle, ALTCHA & Telemetry @_cdecl Exports
+
+@_cdecl("ogsdk_ios_logout")
+public func ogsdk_ios_logout(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeCall(requestJson) { req in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        let rt = stringField(req, "refresh_token", "refreshToken")
+        return try await sdk.auth.logout(refreshTokenOverride: rt)
+    }
+}
+
+@_cdecl("ogsdk_ios_logout_all")
+public func ogsdk_ios_logout_all(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeCall(requestJson) { req in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        let stepUp = stringField(req, "step_up_token", "stepUpToken")
+        return try await sdk.auth.logoutAll(stepUpToken: stepUp)
+    }
+}
+
+@_cdecl("ogsdk_ios_delete_account")
+public func ogsdk_ios_delete_account(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeCall(requestJson) { req in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        let reason = stringField(req, "reason")
+        let stepUp = stringField(req, "step_up_token", "stepUpToken")
+        return try await sdk.auth.deleteAccount(reason: reason, stepUpToken: stepUp)
+    }
+}
+
+@_cdecl("ogsdk_ios_list_sessions")
+public func ogsdk_ios_list_sessions(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeCall(requestJson) { _ in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        let sessions = try await sdk.auth.listSessions()
+        return OGSJSONValue.object(["sessions": try toJSONValue(sessions)])
+    }
+}
+
+@_cdecl("ogsdk_ios_enroll_totp")
+public func ogsdk_ios_enroll_totp(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeCall(requestJson) { req in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        return try await sdk.auth.enrollTotp(
+            issuer: stringField(req, "issuer"),
+            stepUpToken: stringField(req, "step_up_token", "stepUpToken")
+        )
+    }
+}
+
+@_cdecl("ogsdk_ios_activate_totp")
+public func ogsdk_ios_activate_totp(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeCall(requestJson) { req in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        guard let code = stringField(req, "code"), !code.isEmpty else {
+            throw OGSSdkError.validation("code is required.")
+        }
+        return try await sdk.auth.activateTotp(code: code)
+    }
+}
+
+@_cdecl("ogsdk_ios_disable_totp")
+public func ogsdk_ios_disable_totp(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeCall(requestJson) { req in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        guard let stepUp = stringField(req, "step_up_token", "stepUpToken"), !stepUp.isEmpty else {
+            throw OGSSdkError.validation("step_up_token is required.")
+        }
+        return try await sdk.auth.disableTotp(stepUpToken: stepUp)
+    }
+}
+
+@_cdecl("ogsdk_ios_regenerate_recovery_codes")
+public func ogsdk_ios_regenerate_recovery_codes(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeCall(requestJson) { req in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        guard let stepUp = stringField(req, "step_up_token", "stepUpToken"), !stepUp.isEmpty else {
+            throw OGSSdkError.validation("step_up_token is required.")
+        }
+        return try await sdk.auth.regenerateRecoveryCodes(stepUpToken: stepUp)
+    }
+}
+
+@_cdecl("ogsdk_ios_verify_step_up")
+public func ogsdk_ios_verify_step_up(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeCall(requestJson) { req in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        let verifyReq = OGSStepUpVerifyRequest(
+            challengeId: stringField(req, "challenge_id", "challengeId") ?? "",
+            method: stringField(req, "method") ?? "totp",
+            code: stringField(req, "code"),
+            recoveryCode: stringField(req, "recovery_code", "recoveryCode"),
+            passkeyChallengeId: stringField(req, "passkey_challenge_id", "passkeyChallengeId"),
+            passkeyCredential: (req["passkey_credential"] ?? req["passkeyCredential"])?.objectValue
+        )
+        return try await sdk.auth.verifyStepUp(verifyReq)
+    }
+}
+
+@_cdecl("ogsdk_ios_trust_device")
+public func ogsdk_ios_trust_device(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeCall(requestJson) { req in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        return try await sdk.auth.trustDevice(
+            deviceId: stringField(req, "device_id", "deviceId"),
+            deviceName: stringField(req, "device_name", "deviceName"),
+            platform: stringField(req, "platform") ?? "IOS",
+            trustDays: intField(req, "trust_days", "trustDays"),
+            stepUpToken: stringField(req, "step_up_token", "stepUpToken")
+        )
+    }
+}
+
+@_cdecl("ogsdk_ios_list_devices")
+public func ogsdk_ios_list_devices(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeCall(requestJson) { _ in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        let devs = try await sdk.auth.listDevices()
+        return OGSJSONValue.object(["devices": try toJSONValue(devs)])
+    }
+}
+
+@_cdecl("ogsdk_ios_revoke_device")
+public func ogsdk_ios_revoke_device(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeCall(requestJson) { req in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        guard let devId = stringField(req, "device_id", "deviceId"), !devId.isEmpty else {
+            throw OGSSdkError.validation("device_id is required.")
+        }
+        return try await sdk.auth.revokeDevice(
+            deviceId: devId,
+            stepUpToken: stringField(req, "step_up_token", "stepUpToken")
+        )
+    }
+}
+
+@_cdecl("ogsdk_ios_sign_device_proof")
+public func ogsdk_ios_sign_device_proof(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeSyncCall(requestJson) { req in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        guard let nonce = stringField(req, "nonce"), !nonce.isEmpty else {
+            throw OGSSdkError.validation("nonce is required.")
+        }
+        let proof = try sdk.auth.signDeviceProof(
+            nonce: nonce,
+            tenantId: stringField(req, "tenant_id", "tenantId"),
+            deviceId: stringField(req, "device_id", "deviceId")
+        )
+        return OGSJSONValue.object(["device_proof": .string(proof)])
+    }
+}
+
+@_cdecl("ogsdk_ios_fetch_captcha_challenge")
+public func ogsdk_ios_fetch_captcha_challenge(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeCall(requestJson) { req in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        return try await sdk.auth.fetchCaptchaChallenge(
+            action: stringField(req, "action") ?? "login",
+            tenantId: stringField(req, "tenant_id", "tenantId")
+        )
+    }
+}
+
+@_cdecl("ogsdk_ios_solve_altcha")
+public func ogsdk_ios_solve_altcha(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeSyncCall(requestJson) { req in
+        let challenge = try decodeModel(OGSAltchaChallenge.self, from: .object(req))
+        let solved = try OGSAltchaSolver.solve(challenge)
+        return OGSJSONValue.object([
+            "token": .string(solved.token),
+            "number": .int(Int(solved.payload.number))
+        ])
+    }
+}
+
+@_cdecl("ogsdk_ios_track_event")
+public func ogsdk_ios_track_event(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeSyncCall(requestJson) { req in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        guard let event = stringField(req, "event"), !event.isEmpty else {
+            throw OGSSdkError.validation("event is required.")
+        }
+        let props = req["props"]?.objectValue ?? [:]
+        let tracked = sdk.telemetry.track(event, props: props)
+        return OGSJSONValue.object(["tracked": .bool(tracked != nil)])
     }
 }

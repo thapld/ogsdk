@@ -471,7 +471,8 @@ object OgsContractValidator {
         tokenType = json.optSafeString("token_type", "Bearer"),
         expiresIn = json.getInt("expires_in"),
         openid = json.getString("openid"),
-        legacyUid = json.optNullableString("legacy_uid")
+        legacyUid = json.optNullableString("legacy_uid"),
+        deviceId = json.optNullableString("device_id")
     )
 
     internal fun sessionToJson(session: OgsSession): JSONObject = JSONObject().apply {
@@ -481,6 +482,7 @@ object OgsContractValidator {
         put("expires_in", session.expiresIn)
         put("openid", session.openid)
         session.legacyUid?.let { put("legacy_uid", it) }
+        session.deviceId?.let { put("device_id", it) }
     }
 
     internal fun parsePasskeyBegin(json: JSONObject): OgsPasskeyBeginResponse = OgsPasskeyBeginResponse(

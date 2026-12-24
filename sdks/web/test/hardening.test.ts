@@ -818,7 +818,7 @@ test("Findings #7, #8, #14, #22: Canonical OTA v2 vectors, tamper rejection, mon
 test("Findings #7 & #8: downloadBundle/downloadUpdate, applyUpdate, and DirectApkUpdater re-verify signature & scope when checkForUpdate is bypassed", async () => {
   const zipBytes = buildSyntheticZip([{ name: "index.html", content: "ok" }]);
   const zipSha = sha256Hex(zipBytes);
-  const { fetchImpl } = createMockFetch(() => new Response(zipBytes, { status: 200 }));
+  const { fetchImpl } = createMockFetch(() => new Response(Buffer.from(zipBytes), { status: 200 }));
 
   const storeClient = createStoreSafeClient({
     baseUrl: "https://api.ogs.example.com",
@@ -1360,7 +1360,7 @@ test("Finding #13: applyUpdate does not await slow telemetry endpoint", async ()
 // ---------------------------------------------------------------------------
 test("Finding #17: cleartext HTTP bundle URL rejected across all bundle types including WEB_BUNDLE_ZIP & UNITY_ADDRESSABLES", async () => {
   const zipBytes = buildSyntheticZip([{ name: "index.html", content: "x" }]);
-  const { fetchImpl } = createMockFetch(() => new Response(zipBytes, { status: 200 }));
+  const { fetchImpl } = createMockFetch(() => new Response(Buffer.from(zipBytes), { status: 200 }));
   const client = createStoreSafeClient({
     baseUrl: "https://api.ogs.example.com",
     tenantId: "tnt_demo",
@@ -1416,7 +1416,7 @@ test("Finding #23: sha256HexAsync matches pure-TS, download->apply hashes once, 
     if (call.url.includes("/v1/ota/telemetry")) {
       return jsonResponse({ accepted: true }, 202);
     }
-    return new Response(zipBytes, { status: 200 });
+    return new Response(Buffer.from(zipBytes), { status: 200 });
   });
 
   const client = createStoreSafeClient({

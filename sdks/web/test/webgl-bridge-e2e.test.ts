@@ -172,7 +172,7 @@ test("Round 2 Finding #4: Unity OgsWebGLBridge.jslib + built dist/umd/ogsdk-web.
       });
     }
     if (url === "https://cdn.ogs.example.com/ota/webgl-1.3.0.zip") {
-      return new Response(zipBytes, {
+      return new Response(Buffer.from(zipBytes), {
         status: 200,
         headers: { "Content-Type": "application/zip", "Accept-Ranges": "bytes" },
       });

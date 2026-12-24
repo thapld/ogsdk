@@ -1,0 +1,507 @@
+package ogsserver
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func signTestJWT(t *testing.T, priv ed25519.PrivateKey, kid, typ string, claims map[string]any) string {
+	t.Helper()
+	hdrBytes, _ := json.Marshal(map[string]string{
+		"alg": "EdDSA",
+		"typ": typ,
+		"kid": kid,
+	})
+	payBytes, _ := json.Marshal(claims)
+	h := base64.RawURLEncoding.EncodeToString(hdrBytes)
+	p := base64.RawURLEncoding.EncodeToString(payBytes)
+	sig := ed25519.Sign(priv, []byte(h+"."+p))
+	return h + "." + p + "." + base64.RawURLEncoding.EncodeToString(sig)
+}
+
+func TestJWKSVerifierAutoRefetchAndSessionVersionRevocation(t *testing.T) {
+	pub1, priv1, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub2, priv2, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var rotated atomic.Bool
+	var jwksHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		jwksHits.Add(1)
+		keys := []map[string]string{
+			{
+				"kty": "OKP",
+				"crv": "Ed25519",
+				"alg": "EdDSA",
+				"use": "sig",
+				"kid": "k1",
+				"x":   base64.RawURLEncoding.EncodeToString(pub1),
+			},
+		}
+		if rotated.Load() {
+			keys = append(keys, map[string]string{
+				"kty": "OKP",
+				"crv": "Ed25519",
+				"alg": "EdDSA",
+				"use": "sig",
+				"kid": "k2",
+				"x":   base64.RawURLEncoding.EncodeToString(pub2),
+			})
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"keys": keys})
+	}))
+	defer srv.Close()
+
+	now := time.Unix(1766500000, 0).UTC()
+	verifier, err := NewJWKSVerifier(JWKSVerifierConfig{
+		JWKSURL:         srv.URL + "/.well-known/jwks.json",
+		ExpectedAud:     "ogs-games",
+		ExpectedTenant:  "tnt_demo",
+		RefetchCooldown: time.Millisecond,
+		Now:             func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tok1 := signTestJWT(t, priv1, "k1", "at+jwt", map[string]any{
+		"iss":       DefaultIssuer,
+		"aud":       []string{"ogs-games"},
+		"sub":       "ogs_player_1",
+		"tenant_id": "tnt_demo",
+		"app_id":    "demo_app",
+		"role":      "PLAYER",
+		"sv":        1,
+		"iat":       now.Unix(),
+		"exp":       now.Add(15 * time.Minute).Unix(),
+	})
+
+	claims, err := verifier.VerifyAccessToken(context.Background(), "Bearer "+tok1)
+	if err != nil {
+		t.Fatalf("expected valid token, got error: %v", err)
+	}
+	if claims.Subject != "ogs_player_1" || claims.SessionVersion != 1 {
+		t.Fatalf("unexpected claims: %+v", claims)
+	}
+
+	// Wrong typ must fail closed
+	wrongTyp := signTestJWT(t, priv1, "k1", "JWT", map[string]any{
+		"iss":       DefaultIssuer,
+		"aud":       []string{"ogs-games"},
+		"sub":       "ogs_player_1",
+		"tenant_id": "tnt_demo",
+		"app_id":    "demo_app",
+		"role":      "PLAYER",
+		"sv":        1,
+		"iat":       now.Unix(),
+		"exp":       now.Add(15 * time.Minute).Unix(),
+	})
+	if _, err := verifier.VerifyAccessToken(context.Background(), wrongTyp); !errors.Is(err, ErrInvalidToken) {
+		t.Fatalf("expected ErrInvalidToken for wrong typ, got %v", err)
+	}
+
+	// Simulate key rotation -> unknown kid k2 triggers auto-refetch
+	rotated.Store(true)
+	now = now.Add(time.Second)
+	tok2 := signTestJWT(t, priv2, "k2", "at+jwt", map[string]any{
+		"iss":       DefaultIssuer,
+		"aud":       []string{"ogs-games"},
+		"sub":       "ogs_player_1",
+		"tenant_id": "tnt_demo",
+		"app_id":    "demo_app",
+		"role":      "PLAYER",
+		"sv":        2,
+		"iat":       now.Unix(),
+		"exp":       now.Add(15 * time.Minute).Unix(),
+	})
+	claims2, err := verifier.VerifyAccessToken(context.Background(), tok2)
+	if err != nil || claims2.SessionVersion != 2 {
+		t.Fatalf("expected auto-refetch verify success, got claims=%+v err=%v", claims2, err)
+	}
+	if jwksHits.Load() < 2 {
+		t.Fatalf("expected >= 2 JWKS fetches, got %d", jwksHits.Load())
+	}
+
+	// Apply session-revoked event with sv=2 -> tok1 (sv=1) rejected, tok2 (sv=2) still valid
+	verifier.ApplySessionRevokedEvent(SessionRevokedEvent{
+		TenantID:       "tnt_demo",
+		OpenID:         "ogs_player_1",
+		SessionVersion: 2,
+	})
+	if _, err := verifier.VerifyAccessToken(context.Background(), tok1); !errors.Is(err, ErrTokenRevoked) {
+		t.Fatalf("expected ErrTokenRevoked for sv=1, got %v", err)
+	}
+	if _, err := verifier.VerifyAccessToken(context.Background(), tok2); err != nil {
+		t.Fatalf("expected sv=2 token still valid, got %v", err)
+	}
+}
+
+func TestWebhookVerifierGoldenCanonicalAndSessionRevoked(t *testing.T) {
+	// Verify byte-for-byte parity with contracts/test-vectors/s2s-signing-canonical.json
+	rawBody := []byte(`{"event_type":"FULFILLMENT_GRANTED","gross_fiat_dec":"100000.0000"}`)
+	canonical := CanonicalWebhookMessage("1766470000", "evt_01J9Z8X7W6V5U4T3S2R1Q0P9N8", rawBody)
+	wantCanonical := "1766470000.evt_01J9Z8X7W6V5U4T3S2R1Q0P9N8.52ea697258f91693b9bd6a87315ecc0aaa4cd5c3544d8cb5c8955d5a4c4847dd"
+	if canonical != wantCanonical {
+		t.Fatalf("canonical mismatch:\ngot:  %s\nwant: %s", canonical, wantCanonical)
+	}
+	hmacHdr := ComputeWebhookHMAC([]byte("ogs-golden-vector-hmac-secret-32b"), canonical)
+	wantHMAC := "sha256=779e747c65ba3874dd46c5c18bbc16be095c83380bf45f6e0c5d10eb8db74998"
+	if hmacHdr != wantHMAC {
+		t.Fatalf("hmac mismatch:\ngot:  %s\nwant: %s", hmacHdr, wantHMAC)
+	}
+
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1766470100, 0).UTC()
+	verifier, err := NewWebhookVerifier(WebhookVerifierConfig{
+		PublicKeys:  map[string]ed25519.PublicKey{"ogs-key-1": pub},
+		HMACSecret:  []byte("ogs-golden-vector-hmac-secret-32b"),
+		RequireHMAC: true,
+		Now:         func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	evtBody := []byte(`{"event_id":"evt_sr_001","event_type":"SESSION_REVOKED","tenant_id":"tnt_demo","app_id":"demo_app","openid":"ogs_p1","session_version":5,"reason":"logout_all","revoked_at":"2026-12-25T00:00:00Z"}`)
+	msg := CanonicalWebhookMessage("1766470050", "evt_sr_001", evtBody)
+	sig := ed25519.Sign(priv, []byte(msg))
+
+	hdrs := http.Header{}
+	hdrs.Set(HeaderTimestamp, "1766470050")
+	hdrs.Set(HeaderEventID, "evt_sr_001")
+	hdrs.Set(HeaderKeyID, "ogs-key-1")
+	hdrs.Set(HeaderSignatureEd25519, base64.RawURLEncoding.EncodeToString(sig))
+	hdrs.Set(HeaderSignatureHMAC, ComputeWebhookHMAC([]byte("ogs-golden-vector-hmac-secret-32b"), msg))
+
+	evt, err := verifier.VerifySessionRevoked(context.Background(), hdrs, evtBody)
+	if err != nil {
+		t.Fatalf("expected valid webhook, got %v", err)
+	}
+	if evt.SessionVersion != 5 || evt.OpenID != "ogs_p1" {
+		t.Fatalf("unexpected event: %+v", evt)
+	}
+
+	// Expired timestamp (> 300s skew) must fail closed
+	hdrs.Set(HeaderTimestamp, "1766460000")
+	if _, err := verifier.VerifySessionRevoked(context.Background(), hdrs, evtBody); !errors.Is(err, ErrWebhookTimestampSkew) {
+		t.Fatalf("expected ErrWebhookTimestampSkew, got %v", err)
+	}
+}
+
+func TestManagedWalletClientRetryAndDecimalGuard(t *testing.T) {
+	var debitAttempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get(HeaderServiceKey) != "svc_key_test" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		switch r.URL.Path {
+		case "/internal/ogs/v1/wallet/balance":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"tenant_id":"tnt_demo","app_id":"demo","openid":"ogs_1","account_id":"USER_MAIN:ogs_1","currency":"COIN","balance_dec":"250.50"}`))
+		case "/internal/ogs/v1/wallet/debit":
+			if debitAttempts.Add(1) == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"code":"INTERNAL","detail":"transient"}`))
+				return
+			}
+			if r.Header.Get(HeaderIdempotencyKey) != "idem_debit_001" {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ledger_tx_id":"tx_01","idempotent_replay":false,"tenant_id":"tnt_demo","app_id":"demo","openid":"ogs_1","currency":"COIN","amount_dec":"50.00","balance_dec":"200.50","committed_at":"2026-12-25T00:00:00Z"}`))
+		case "/internal/ogs/v1/wallet/credit":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ledger_tx_id":"tx_02","idempotent_replay":false,"tenant_id":"tnt_demo","app_id":"demo","openid":"ogs_1","currency":"COIN","amount_dec":"25.00","balance_dec":"225.50","committed_at":"2026-12-25T00:00:00Z"}`))
+		case "/internal/ogs/v1/wallet/refund":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ledger_tx_id":"tx_03","idempotent_replay":false,"tenant_id":"tnt_demo","app_id":"demo","openid":"ogs_1","currency":"COIN","amount_dec":"50.00","balance_dec":"275.50","committed_at":"2026-12-25T00:00:00Z"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	client, err := NewManagedWalletClient(ManagedWalletConfig{
+		BaseURL:        srv.URL,
+		ServiceKey:     "svc_key_test",
+		MaxRetries:     2,
+		RetryBaseDelay: time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	bal, err := client.GetBalance(context.Background(), "tnt_demo", "demo", "ogs_1", "COIN")
+	if err != nil || bal.BalanceDec != "250.50" {
+		t.Fatalf("unexpected balance: %+v err=%v", bal, err)
+	}
+
+	// Reject non-canonical / non-positive decimal string
+	if _, err := client.Debit(context.Background(), WalletDebitRequest{
+		TenantID: "tnt_demo", AppID: "demo", OpenID: "ogs_1", Currency: "COIN",
+		AmountDec: "0", ReasonCode: "SPEND", ReferenceID: "ref_bad",
+	}, "idem_bad_001"); err == nil {
+		t.Fatal("expected error for zero amount_dec")
+	}
+
+	deb, err := client.Debit(context.Background(), WalletDebitRequest{
+		TenantID: "tnt_demo", AppID: "demo", OpenID: "ogs_1", Currency: "COIN",
+		AmountDec: "50.00", ReasonCode: "TABLE_BUYIN", ReferenceID: "ref_1",
+	}, "idem_debit_001")
+	if err != nil || deb.BalanceDec != "200.50" || debitAttempts.Load() != 2 {
+		t.Fatalf("unexpected debit result=%+v attempts=%d err=%v", deb, debitAttempts.Load(), err)
+	}
+
+	cred, err := client.Credit(context.Background(), WalletCreditRequest{
+		TenantID: "tnt_demo", AppID: "demo", OpenID: "ogs_1", Currency: "COIN",
+		AmountDec: "25.00", ReasonCode: "TABLE_CASHOUT", ReferenceID: "ref_2",
+	}, "idem_credit_001")
+	if err != nil || cred.BalanceDec != "225.50" {
+		t.Fatalf("unexpected credit result=%+v err=%v", cred, err)
+	}
+
+	ref, err := client.Refund(context.Background(), WalletRefundRequest{
+		TenantID: "tnt_demo", AppID: "demo", OpenID: "ogs_1", Currency: "COIN",
+		OriginalReferenceID: "ref_1", AmountDec: "50.00", ReasonCode: "TABLE_CRASH_REFUND",
+	}, "idem_refund_001")
+	if err != nil || ref.BalanceDec != "275.50" {
+		t.Fatalf("unexpected refund result=%+v err=%v", ref, err)
+	}
+}
+
+func TestJWKSVerifierSingleFlightAndOutageCooldown(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		time.Sleep(25 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"keys": []map[string]string{{
+				"kty": "OKP", "crv": "Ed25519", "alg": "EdDSA", "use": "sig",
+				"kid": "k_sf", "x": base64.RawURLEncoding.EncodeToString(pub),
+			}},
+		})
+	}))
+	defer srv.Close()
+
+	now := time.Unix(1766500000, 0).UTC()
+	verifier, err := NewJWKSVerifier(JWKSVerifierConfig{
+		JWKSURL:         srv.URL + "/.well-known/jwks.json",
+		ExpectedAud:     "ogs-games",
+		ExpectedTenant:  "tnt_demo",
+		RefetchCooldown: 10 * time.Second,
+		Now:             func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tok := signTestJWT(t, priv, "k_sf", "at+jwt", map[string]any{
+		"iss": DefaultIssuer, "aud": []string{"ogs-games"}, "sub": "ogs_sf_1",
+		"tenant_id": "tnt_demo", "app_id": "demo", "role": "PLAYER", "sv": 1,
+		"iat": now.Unix(), "exp": now.Add(15 * time.Minute).Unix(),
+	})
+
+	// 20 concurrent cold verifies must coalesce into exactly 1 HTTP fetch.
+	var wg sync.WaitGroup
+	errs := make(chan error, 20)
+	for range 20 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, verr := verifier.VerifyAccessToken(context.Background(), tok)
+			errs <- verr
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for verr := range errs {
+		if verr != nil {
+			t.Fatalf("unexpected concurrent verify error: %v", verr)
+		}
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("expected exactly 1 JWKS fetch for 20 concurrent cold verifies, got %d", hits.Load())
+	}
+
+	// Outage cooldown: 20 retries against a 500 JWKS endpoint within RefetchCooldown fire only 1 fetch.
+	var outageHits atomic.Int32
+	outageSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		outageHits.Add(1)
+		time.Sleep(15 * time.Millisecond)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer outageSrv.Close()
+
+	outageVerifier, err := NewJWKSVerifier(JWKSVerifierConfig{
+		JWKSURL:         outageSrv.URL + "/.well-known/jwks.json",
+		ExpectedAud:     "ogs-games",
+		ExpectedTenant:  "tnt_demo",
+		RefetchCooldown: 30 * time.Second,
+		Now:             func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var wg2 sync.WaitGroup
+	for range 20 {
+		wg2.Add(1)
+		go func() {
+			defer wg2.Done()
+			_, _ = outageVerifier.VerifyAccessToken(context.Background(), tok)
+		}()
+	}
+	wg2.Wait()
+	// Subsequent sequential call inside cooldown must also not refetch.
+	_, _ = outageVerifier.VerifyAccessToken(context.Background(), tok)
+	if outageHits.Load() != 1 {
+		t.Fatalf("expected at most 1 JWKS fetch during outage cooldown, got %d", outageHits.Load())
+	}
+
+	// Verify Sev-2 #3 full s2s-fulfillment.yaml fields deserialize on FulfillmentEvent and RefundNoticeEvent
+	var fulfill FulfillmentEvent
+	fulfillJSON := `{
+		"event_id":"e1","event_type":"SUBSCRIPTION_STARTED","tenant_id":"t","app_id":"a","openid":"ogs_1","legacy_uid":"uid_99",
+		"wallet_ownership_mode":"APP_OWNED_LEDGER",
+		"target_scope":{"tenant_id":"t","openid":"ogs_1","user_id":"u_1","server_id":"s1","role_id":"r1","content_ref":"vip:monthly"},
+		"idempotency_key":"idem_12345678","source":"SUBSCRIPTION","provider":"apple",
+		"provider_ref":"pref_1","provider_payment_ref":"ppay_1","provider_account_id":"pacc_1",
+		"environment":"production","sku_id":"vip","store_product_id":"com.demo.vip","product_type":"SUBSCRIPTION",
+		"grant_payload":{"currency_code":"VIP_DAYS","amount":"30"},
+		"subscription":{"lifecycle_state":"activate","provider_subscription_id":"sub_1","original_transaction_id":"orig_tx_1","linked_purchase_token":"lpt_1","expires_at":"2027-01-25T00:00:00Z","has_authoritative_expiry":true,"auto_renew":true},
+		"currency":"USD","currency_exponent":2,"gross_fiat_dec":"9.99","amount_minor_str":"999",
+		"external_order_id":"ord_1","ad_event_id":"","order_no":"ORD-1","out_order_no":"OUT-1","extras_params":"k=v",
+		"issued_at":"2026-12-25T00:00:00Z"
+	}`
+	if err := json.Unmarshal([]byte(fulfillJSON), &fulfill); err != nil {
+		t.Fatal(err)
+	}
+	if fulfill.LegacyUID != "uid_99" || fulfill.ProviderRef != "pref_1" || fulfill.ProviderPaymentRef != "ppay_1" ||
+		fulfill.ProviderAccountID != "pacc_1" || fulfill.StoreProductID != "com.demo.vip" ||
+		fulfill.CurrencyExponent != 2 || fulfill.AmountMinorStr != "999" ||
+		fulfill.OrderNo != "ORD-1" || fulfill.OutOrderNo != "OUT-1" || fulfill.ExtrasParams != "k=v" ||
+		fulfill.TargetScope == nil || fulfill.TargetScope.ServerID != "s1" || fulfill.TargetScope.UserID != "u_1" ||
+		fulfill.Subscription == nil || fulfill.Subscription.LifecycleState != "activate" ||
+		fulfill.Subscription.OriginalTransactionID != "orig_tx_1" || fulfill.Subscription.LinkedPurchaseToken != "lpt_1" ||
+		fulfill.Subscription.ExpiresAt != "2027-01-25T00:00:00Z" || !fulfill.Subscription.HasAuthoritativeExpiry || !fulfill.Subscription.AutoRenew {
+		t.Fatalf("missing FulfillmentEvent fields: %+v", fulfill)
+	}
+	var refund RefundNoticeEvent
+	refundJSON := `{
+		"event_id":"e2","event_type":"DISPUTE","notice_kind":"dispute","dispute_state":"created",
+		"tenant_id":"t","app_id":"a","openid":"ogs_1","idempotency_key":"idem_12345679",
+		"original_external_order_id":"ord_1","order_no":"ORD-1","provider":"stripe","provider_ref":"dp_1",
+		"currency":"USD","currency_exponent":2,"refund_amount_dec":"9.99","refund_amount_minor_str":"999",
+		"is_partial":false,"reason":"chargeback","issued_at":"2026-12-25T00:00:00Z"
+	}`
+	if err := json.Unmarshal([]byte(refundJSON), &refund); err != nil {
+		t.Fatal(err)
+	}
+	if refund.DisputeState != "created" || refund.OrderNo != "ORD-1" || refund.ProviderRef != "dp_1" ||
+		refund.CurrencyExponent != 2 || refund.RefundAmountMinorStr != "999" {
+		t.Fatalf("missing RefundNoticeEvent fields: %+v", refund)
+	}
+}
+
+func TestJWKSVerifierDetachesSingleFlightFromCanceledFirstCaller(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		time.Sleep(100 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"keys": []map[string]string{{
+				"kty": "OKP", "crv": "Ed25519", "alg": "EdDSA", "use": "sig",
+				"kid": "k_detach", "x": base64.RawURLEncoding.EncodeToString(pub),
+			}},
+		})
+	}))
+	defer srv.Close()
+
+	now := time.Unix(1766500000, 0).UTC()
+	verifier, err := NewJWKSVerifier(JWKSVerifierConfig{
+		JWKSURL:         srv.URL + "/.well-known/jwks.json",
+		ExpectedAud:     "ogs-games",
+		ExpectedTenant:  "tnt_demo",
+		RefetchCooldown: 10 * time.Second,
+		Now:             func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tok := signTestJWT(t, priv, "k_detach", "at+jwt", map[string]any{
+		"iss": DefaultIssuer, "aud": []string{"ogs-games"}, "sub": "ogs_detach_1",
+		"tenant_id": "tnt_demo", "app_id": "demo", "role": "PLAYER", "sv": 1,
+		"iat": now.Unix(), "exp": now.Add(15 * time.Minute).Unix(),
+	})
+
+	// First caller enters with a short-lived 20ms ctx and cancels before the 100ms JWKS server responds.
+	firstCtx, firstCancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer firstCancel()
+	firstDone := make(chan error, 1)
+	go func() {
+		_, verr := verifier.VerifyAccessToken(firstCtx, tok)
+		firstDone <- verr
+	}()
+
+	// Give the first caller a moment to start the single-flight fetch, then launch 20 healthy callers.
+	time.Sleep(5 * time.Millisecond)
+	var wg sync.WaitGroup
+	healthyErrs := make(chan error, 20)
+	for range 20 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, verr := verifier.VerifyAccessToken(context.Background(), tok)
+			healthyErrs <- verr
+		}()
+	}
+
+	firstErr := <-firstDone
+	if !errors.Is(firstErr, context.DeadlineExceeded) && !errors.Is(firstErr, context.Canceled) {
+		t.Fatalf("expected first caller to return context error, got %v", firstErr)
+	}
+	wg.Wait()
+	close(healthyErrs)
+	for verr := range healthyErrs {
+		if verr != nil {
+			t.Fatalf("expected all 20 healthy callers to succeed despite first caller canceling, got %v", verr)
+		}
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("expected exactly 1 JWKS fetch, got %d", hits.Load())
+	}
+}

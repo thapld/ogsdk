@@ -684,6 +684,50 @@ namespace OgsStudio.Sdk
                 {
                     throw new OgsValidationException(message);
                 }
+                if (httpStatus == 428 || string.Equals(code, "STEP_UP_REQUIRED", StringComparison.Ordinal))
+                {
+                    string challengeId = GetString(errDict, "challenge_id", GetString(errDict, "challengeId", ""));
+                    string scope = GetString(errDict, "scope", "");
+                    int expiresIn = GetInt(errDict, "expires_in", GetInt(errDict, "expiresIn", 300));
+                    var methods = new List<string>();
+                    if (errDict.TryGetValue("allowed_methods", out var rawMethods) && rawMethods is List<object> methodList)
+                    {
+                        foreach (var item in methodList)
+                        {
+                            if (item is string s && !string.IsNullOrEmpty(s)) methods.Add(s);
+                        }
+                    }
+                    else if (errDict.TryGetValue("allowedMethods", out var rawMethodsCamel) && rawMethodsCamel is List<object> methodListCamel)
+                    {
+                        foreach (var item in methodListCamel)
+                        {
+                            if (item is string s && !string.IsNullOrEmpty(s)) methods.Add(s);
+                        }
+                    }
+                    throw new OgsStepUpRequiredException(
+                        challengeId: challengeId,
+                        scope: scope,
+                        allowedMethods: methods.ToArray(),
+                        expiresIn: expiresIn,
+                        message: message,
+                        requestId: requestId);
+                }
+                if (string.Equals(code, "CAPTCHA_REQUIRED", StringComparison.Ordinal))
+                {
+                    string provider = GetString(errDict, "captcha_provider", GetString(errDict, "provider", "altcha"));
+                    string riskTier = GetString(errDict, "risk_tier", GetString(errDict, "riskTier", "medium"));
+                    OgsAltchaChallenge challenge = null;
+                    if (errDict.TryGetValue("challenge", out var rawCh) && rawCh is Dictionary<string, object> chDict)
+                    {
+                        challenge = OgsAltchaChallenge.FromDictionary(chDict);
+                    }
+                    throw new OgsCaptchaRequiredException(
+                        provider: provider,
+                        riskTier: riskTier,
+                        challenge: challenge,
+                        message: message,
+                        requestId: requestId);
+                }
                 throw new OgsSdkException(code, message, httpStatus, requestId, problemType, title, detail, instance);
             }
 

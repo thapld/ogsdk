@@ -27,7 +27,12 @@ data class OgsInitConfig @JvmOverloads constructor(
     val initialBundleVersion: String = version,
     val otaStateStore: OgsOtaStateStore? = null,
     val otaCacheDir: File? = null,
-    val otaMaxZipInflatedBytes: Long = OgsAssetPackValidator.DEFAULT_MAX_INFLATED_BYTES
+    val otaMaxZipInflatedBytes: Long = OgsAssetPackValidator.DEFAULT_MAX_INFLATED_BYTES,
+    val deviceId: String? = null,
+    val proactiveRefreshThresholdSec: Long = 60L,
+    val maxSafeRetries: Int = 2,
+    val configCacheStore: OgsConfigCacheStore? = null,
+    val monotonicNowMs: (() -> Long)? = null
 )
 
 typealias OgsConfig = OgsInitConfig
@@ -275,7 +280,8 @@ data class OgsSession @JvmOverloads constructor(
     val tokenType: String = "Bearer",
     val expiresIn: Int = 900,
     val openid: String,
-    val legacyUid: String? = null
+    val legacyUid: String? = null,
+    val deviceId: String? = null
 ) {
     override fun toString(): String =
         "OgsSession(openid=$openid, tokenType=$tokenType, expiresIn=$expiresIn)"

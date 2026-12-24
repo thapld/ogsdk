@@ -87,10 +87,28 @@ class OgsHttpClient @JvmOverloads constructor(
     private val transport: OgsHttpTransport,
     private val sessionStore: OgsSessionStore,
     private val allowInsecureLocalhost: Boolean = false,
-    private val asyncExecutor: ExecutorService = createDefaultExecutor()
+    private val asyncExecutor: ExecutorService = createDefaultExecutor(),
+    private val maxSafeRetries: Int = 2
 ) {
     private val normalizedBaseUrl: String = baseUrl.trim().trimEnd('/')
     private val etagCache = ConcurrentHashMap<String, CacheEntry>()
+    private val safeRetries = maxSafeRetries.coerceIn(0, 5)
+    @Volatile
+    private var serverTimeObserver: ((String) -> Unit)? = null
+    @Volatile
+    private var ensureFreshSessionHandler: (() -> Unit)? = null
+    @Volatile
+    private var refreshOnUnauthorizedHandler: (() -> Boolean)? = null
+
+    fun configureSessionHooks(
+        onServerTime: ((String) -> Unit)?,
+        ensureFreshSession: (() -> Unit)?,
+        refreshOnUnauthorized: (() -> Boolean)?
+    ) {
+        serverTimeObserver = onServerTime
+        ensureFreshSessionHandler = ensureFreshSession
+        refreshOnUnauthorizedHandler = refreshOnUnauthorized
+    }
 
     private data class CacheEntry(
         val etag: String,
@@ -112,6 +130,7 @@ class OgsHttpClient @JvmOverloads constructor(
         return if (encoded.isEmpty()) "$normalizedBaseUrl$path" else "$normalizedBaseUrl$path?$encoded"
     }
 
+    @JvmOverloads
     fun requestJson(
         method: String,
         path: String,
@@ -119,20 +138,64 @@ class OgsHttpClient @JvmOverloads constructor(
         body: JSONObject? = null,
         authenticated: Boolean = false,
         includeAppKey: Boolean = false,
-        idempotencyKey: String? = null
+        idempotencyKey: String? = null,
+        extraHeaders: Map<String, String> = emptyMap(),
+        skipAutoRefresh: Boolean = false,
+        retrySafe: Boolean? = null
     ): JSONObject {
-        val url = buildUrl(path, query)
-        val headers = buildHeaders(
-            hasBody = body != null,
-            authenticated = authenticated,
-            includeAppKey = includeAppKey,
-            idempotencyKey = idempotencyKey
-        )
-        val response = transport.send(OgsHttpRequest(method, url, headers, body?.toString()))
-        if (response.statusCode !in 200..299) {
-            throw parseApiError(response)
+        if (authenticated && !skipAutoRefresh) {
+            ensureFreshSessionHandler?.invoke()
         }
-        return if (response.body.isBlank()) JSONObject() else JSONObject(response.body)
+        val canReplay401 = authenticated &&
+            !skipAutoRefresh &&
+            refreshOnUnauthorizedHandler != null &&
+            !isNonReplayAuthPath(path)
+        val canRetryTransient = retrySafe ?: method.equals("GET", ignoreCase = true)
+        val maxAttempts = if (canRetryTransient) safeRetries + 1 else 1
+
+        fun executeOnce(): JSONObject {
+            val url = buildUrl(path, query)
+            val headers = buildHeaders(
+                hasBody = body != null,
+                authenticated = authenticated,
+                includeAppKey = includeAppKey,
+                idempotencyKey = idempotencyKey
+            ).toMutableMap()
+            headers.putAll(extraHeaders)
+            val response = transport.send(OgsHttpRequest(method, url, headers, body?.toString()))
+            captureServerTime(response)
+            if (response.statusCode !in 200..299) {
+                throw parseApiError(response)
+            }
+            return if (response.body.isBlank()) JSONObject() else JSONObject(response.body)
+        }
+
+        var did401Replay = false
+        for (attempt in 0 until maxAttempts) {
+            try {
+                return executeOnce()
+            } catch (e: OgsException) {
+                if (canReplay401 && !did401Replay && isAccessTokenUnauthorized(path, e)) {
+                    val refreshed = refreshOnUnauthorizedHandler?.invoke() == true
+                    if (refreshed) {
+                        did401Replay = true
+                        return executeOnce()
+                    }
+                }
+                val isRetryable = e is OgsNetworkException || e.isRetryable
+                if (canRetryTransient && isRetryable && attempt + 1 < maxAttempts) {
+                    try {
+                        Thread.sleep(10L shl attempt)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        throw e
+                    }
+                    continue
+                }
+                throw e
+            }
+        }
+        throw OgsNetworkException("Request failed after retries.")
     }
 
     @JvmOverloads
@@ -182,10 +245,12 @@ class OgsHttpClient @JvmOverloads constructor(
         return response
     }
 
+    @JvmOverloads
     fun <T> getCachedJson(
         path: String,
         query: Map<String, String?> = emptyMap(),
         includeAppKey: Boolean = false,
+        extraHeaders: Map<String, String> = emptyMap(),
         parser: (JSONObject) -> T
     ): OgsCachedResult<T> {
         val url = buildUrl(path, query)
@@ -196,39 +261,59 @@ class OgsHttpClient @JvmOverloads constructor(
             includeAppKey = includeAppKey,
             idempotencyKey = null
         ).toMutableMap()
-        if (cached != null) {
+        headers.putAll(extraHeaders)
+        if (cached != null && !headers.containsKey("If-None-Match")) {
             headers["If-None-Match"] = cached.etag
         }
 
-        val response = transport.send(OgsHttpRequest("GET", url, headers, null))
-        if (response.statusCode == 304) {
-            if (cached == null) {
-                throw OgsException("OGS_CACHE_MISS_304", "Received HTTP 304 without cached snapshot.", 304)
+        val maxAttempts = safeRetries + 1
+        for (attempt in 0 until maxAttempts) {
+            try {
+                val response = transport.send(OgsHttpRequest("GET", url, headers, null))
+                captureServerTime(response)
+                if (response.statusCode == 304) {
+                    if (cached == null) {
+                        throw OgsException("OGS_CACHE_MISS_304", "Received HTTP 304 without cached snapshot.", 304)
+                    }
+                    return OgsCachedResult(
+                        data = parser(JSONObject(cached.body)),
+                        etag = cached.etag,
+                        configHash = cached.configHash,
+                        notModified = true
+                    )
+                }
+
+                if (response.statusCode !in 200..299) {
+                    throw parseApiError(response)
+                }
+
+                val parsed = parser(JSONObject(response.body))
+                val etag = response.header("ETag")
+                val configHash = response.header("X-OGS-Config-Hash")
+                if (etag != null) {
+                    etagCache[url] = CacheEntry(etag, configHash, response.body)
+                }
+                return OgsCachedResult(
+                    data = parsed,
+                    etag = etag,
+                    configHash = configHash,
+                    notModified = false
+                )
+            } catch (e: OgsException) {
+                val isRetryable = e is OgsNetworkException || e.isRetryable
+                if (isRetryable && attempt + 1 < maxAttempts) {
+                    try {
+                        Thread.sleep(10L shl attempt)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        throw e
+                    }
+                    continue
+                }
+                throw e
             }
-            return OgsCachedResult(
-                data = parser(JSONObject(cached.body)),
-                etag = cached.etag,
-                configHash = cached.configHash,
-                notModified = true
-            )
         }
-
-        if (response.statusCode !in 200..299) {
-            throw parseApiError(response)
-        }
-
-        val parsed = parser(JSONObject(response.body))
-        val etag = response.header("ETag")
-        val configHash = response.header("X-OGS-Config-Hash")
-        if (etag != null) {
-            etagCache[url] = CacheEntry(etag, configHash, response.body)
-        }
-        return OgsCachedResult(
-            data = parsed,
-            etag = etag,
-            configHash = configHash,
-            notModified = false
-        )
+        throw OgsNetworkException("GET request failed after retries.")
     }
 
     @JvmOverloads
@@ -239,7 +324,24 @@ class OgsHttpClient @JvmOverloads constructor(
         parser: (JSONObject) -> T,
         callback: ((OgsResult<OgsCachedResult<T>>) -> Unit)? = null
     ): Future<OgsResult<OgsCachedResult<T>>> = executeAsync(callback) {
-        getCachedJson(path, query, includeAppKey, parser)
+        getCachedJson(
+            path = path,
+            query = query,
+            includeAppKey = includeAppKey,
+            parser = parser
+        )
+    }
+
+    private fun isNonReplayAuthPath(path: String): Boolean =
+        path == "/v1/auth/refresh" ||
+            path == "/v1/auth/guest" ||
+            path.startsWith("/v1/auth/oauth/") ||
+            path.startsWith("/v1/auth/passkey/login/") ||
+            path.startsWith("/v1/auth/telegram/")
+
+    private fun isAccessTokenUnauthorized(path: String, error: OgsException): Boolean {
+        if (error.httpStatus != 401 || isNonReplayAuthPath(path)) return false
+        return error.code.uppercase(java.util.Locale.ROOT) in ACCESS_TOKEN_401_CODES
     }
 
     fun <T> executeAsync(
@@ -251,6 +353,11 @@ class OgsHttpClient @JvmOverloads constructor(
         res
     })
 
+    private fun captureServerTime(response: OgsHttpResponse) {
+        val header = response.header("X-OGS-Server-Time") ?: return
+        serverTimeObserver?.invoke(header)
+    }
+
     private fun buildHeaders(
         hasBody: Boolean,
         authenticated: Boolean,
@@ -259,6 +366,7 @@ class OgsHttpClient @JvmOverloads constructor(
     ): Map<String, String> {
         val headers = LinkedHashMap<String, String>()
         headers["Accept"] = "application/json"
+        headers["X-OGS-Client"] = "ogsdk"
         if (hasBody) {
             headers["Content-Type"] = "application/json"
         }
@@ -294,6 +402,33 @@ class OgsHttpClient @JvmOverloads constructor(
             val code = obj.optNullableString("code") ?: derivedCode ?: "HTTP_${response.statusCode}"
             val message = obj.optNullableString("message") ?: detail ?: title ?: "HTTP ${response.statusCode}"
             val reqId = obj.optNullableString("request_id") ?: fallbackReqId
+            if (response.statusCode == 428 || code == "STEP_UP_REQUIRED") {
+                val methods = mutableListOf<String>()
+                val arr = obj.optJSONArray("allowed_methods")
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        methods += arr.getString(i)
+                    }
+                }
+                return OgsStepUpRequiredException(
+                    challengeId = obj.optSafeString("challenge_id", ""),
+                    scope = obj.optSafeString("scope", ""),
+                    allowedMethods = methods,
+                    expiresIn = obj.optInt("expires_in", 300),
+                    message = message,
+                    requestId = reqId
+                )
+            }
+            if (response.statusCode == 403 && code == "CAPTCHA_REQUIRED") {
+                val chObj = obj.optJSONObject("challenge")
+                return OgsCaptchaRequiredException(
+                    provider = obj.optSafeString("provider", "altcha"),
+                    riskTier = obj.optSafeString("risk_tier", "medium"),
+                    challenge = chObj?.let { OgsAltchaChallenge.fromJson(it) },
+                    message = message,
+                    requestId = reqId
+                )
+            }
             OgsException(
                 code = code,
                 message = message,
@@ -315,6 +450,16 @@ class OgsHttpClient @JvmOverloads constructor(
     }
 
     companion object {
+        private val ACCESS_TOKEN_401_CODES = setOf(
+            "UNAUTHORIZED",
+            "TOKEN_EXPIRED",
+            "INVALID_TOKEN",
+            "INVALID_ACCESS_TOKEN",
+            "ACCESS_TOKEN_EXPIRED",
+            "MISSING_TOKEN",
+            "OGS_HTTP_401"
+        )
+
         private fun createDefaultExecutor(): ExecutorService =
             Executors.newCachedThreadPool { runnable ->
                 Thread(runnable, "ogs-http-worker").apply { isDaemon = true }

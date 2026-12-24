@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android Auto Backup rules (API <= 30): exclude OGSDK Keystore-backed secure session & device prefs -->
+<full-backup-content>
+    <exclude domain="sharedpref" path="ogs_secure_session.xml" />
+    <exclude domain="sharedpref" path="ogs_secure_device.xml" />
+</full-backup-content>

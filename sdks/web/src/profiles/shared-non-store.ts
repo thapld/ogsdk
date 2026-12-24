@@ -38,8 +38,15 @@ export type TelegramOtpPurpose = "LOGIN_OTP" | "STEP_UP_MFA" | "SECURITY_NOTICE"
 export interface TelegramMiniAppLoginRequest {
   readonly tenant_id?: string;
   readonly app_id?: string;
+  readonly channel?: string;
   readonly init_data: string;
   readonly start_param?: string;
+  readonly device_id?: string;
+  readonly platform?: string;
+  readonly use_cookie?: boolean;
+  readonly captcha_provider?: string;
+  readonly captcha_token?: string;
+  readonly device_proof?: string;
 }
 
 export interface LegacyUidLinkRequest {
@@ -112,23 +119,36 @@ export class OgsClient extends OgsCoreClient {
   }
 
   async loginTelegramMiniApp(
-    request: TelegramMiniAppLoginRequest,
+    requestOrInitData: TelegramMiniAppLoginRequest | string,
   ): Promise<AuthTokenPairResponse> {
+    const request: TelegramMiniAppLoginRequest =
+      typeof requestOrInitData === "string"
+        ? { init_data: requestOrInitData }
+        : requestOrInitData;
     if (!request.init_data) {
       throw new OgsValidationError("init_data is required for Telegram Mini App login.");
     }
+    const useCookie = request.use_cookie ?? this.config.useCookieRefresh ?? false;
+    const boundDeviceId = this.resolveBoundDeviceId(request.device_id, request.device_proof);
     const session = await this.transport.requestJson<AuthTokenPairResponse>({
       method: "POST",
       path: "/v1/auth/telegram/miniapp",
+      includeCredentials: useCookie,
+      extraHeaders: this.buildSecurityHeaders({ captcha: request }),
       body: {
         tenant_id: this.resolveTenantId(request.tenant_id),
         app_id: request.app_id ?? this.config.appId,
         init_data: request.init_data,
+        ...(request.channel ? { channel: request.channel } : {}),
         ...(request.start_param ? { start_param: request.start_param } : {}),
+        ...(boundDeviceId ? { device_id: boundDeviceId } : {}),
+        ...(request.platform ?? this.config.platform
+          ? { platform: request.platform ?? this.config.platform }
+          : {}),
+        ...(useCookie ? { use_cookie: true } : {}),
       },
     });
-    this.sessionStore.set(session);
-    return session;
+    return this.persistSession(session, boundDeviceId);
   }
 
   async linkLegacyUid(request: LegacyUidLinkRequest): Promise<LegacyUidLinkResponse> {

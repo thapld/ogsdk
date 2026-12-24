@@ -1,8 +1,8 @@
 {
   "name": "com.ogsstudio.ogsdk",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "displayName": "OGSDK Universal for Unity",
-  "description": "Non-invasive OGSDK v1 Unity C# package with compile-time 4-profile isolation.",
+  "description": "Non-invasive OGSDK v1.1 Unity C# package with compile-time 2-profile isolation, Editor Play Mode mock bridge, secure token storage, ALTCHA PoW, LiveOps, and Telemetry.",
   "unity": "2022.3",
   "author": {
     "name": "OGS Studio"

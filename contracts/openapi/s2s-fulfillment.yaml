@@ -69,6 +69,58 @@ paths:
         '401':
           $ref: '#/components/responses/SignatureError'
 
+  /internal/ogs/session-revoked:
+    post:
+      operationId: receiveOGSSessionRevoked
+      summary: Receive signed session revocation or account deletion notice from OGS Outbox
+      parameters:
+        - $ref: '#/components/parameters/SignatureEd25519'
+        - $ref: '#/components/parameters/KeyId'
+        - $ref: '#/components/parameters/SignatureHMAC'
+        - $ref: '#/components/parameters/Timestamp'
+        - $ref: '#/components/parameters/EventId'
+        - $ref: '#/components/parameters/DeliveryAttempt'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SessionRevokedEvent' }
+      responses:
+        '200':
+          description: Session revocation acknowledged idempotently
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SessionRevokedAck' }
+        '401':
+          $ref: '#/components/responses/SignatureError'
+
+  /internal/ogs/security-alert:
+    post:
+      operationId: receiveOGSSecurityAlert
+      summary: Receive signed high-severity security alert (new device login, MFA disabled, step-up brute-force) from OGS Outbox
+      parameters:
+        - $ref: '#/components/parameters/SignatureEd25519'
+        - $ref: '#/components/parameters/KeyId'
+        - $ref: '#/components/parameters/SignatureHMAC'
+        - $ref: '#/components/parameters/Timestamp'
+        - $ref: '#/components/parameters/EventId'
+        - $ref: '#/components/parameters/DeliveryAttempt'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SecurityAlertEvent' }
+      responses:
+        '200':
+          description: Security alert acknowledged idempotently
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SessionRevokedAck' }
+        '401':
+          $ref: '#/components/responses/SignatureError'
+
 components:
   parameters:
     SignatureEd25519:
@@ -292,6 +344,50 @@ components:
         status: { type: string, enum: [OK] }
         ledger_tx_id: { type: string }
         idempotent_replay: { type: boolean }
+
+    SessionRevokedEvent:
+      type: object
+      required: [event_id, event_type, tenant_id, app_id, openid, session_version, reason, revoked_at]
+      properties:
+        event_id: { type: string }
+        event_type:
+          type: string
+          enum: [SESSION_REVOKED, ACCOUNT_DELETED, REFRESH_REUSE_DETECTED, PASSKEY_CLONE_DETECTED]
+        tenant_id: { type: string }
+        app_id: { type: string }
+        openid: { type: string }
+        family_ids:
+          type: array
+          items: { type: string }
+        session_version: { type: integer, format: int64, minimum: 0 }
+        reason: { type: string }
+        revoked_at: { type: string, format: date-time }
+
+    SecurityAlertEvent:
+      type: object
+      required: [event_id, tenant_id, app_id, openid, event_type, occurred_at, metadata]
+      properties:
+        event_id: { type: string, pattern: '^evt_[0-9a-f]{32}$' }
+        tenant_id: { type: string }
+        app_id: { type: string }
+        openid: { type: string }
+        event_type:
+          type: string
+          enum: [LOGIN_NEW_DEVICE, MFA_DISABLED, STEP_UP_FAILED, AUTH_THROTTLED]
+        device_id: { type: string }
+        ip_hash: { type: string }
+        risk_score: { type: integer, minimum: 0, maximum: 100 }
+        occurred_at: { type: string, format: date-time }
+        metadata:
+          type: object
+          additionalProperties: { type: string }
+
+    SessionRevokedAck:
+      type: object
+      required: [status]
+      properties:
+        status: { type: string, enum: [OK] }
+        ledger_tx_id: { type: string }
 
     S2SError:
       type: object

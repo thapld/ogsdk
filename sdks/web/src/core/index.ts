@@ -6,5 +6,7 @@ export * from "./ed25519.ts";
 export * from "./zip.ts";
 export * from "./ota.ts";
 export * from "./session.ts";
+export * from "./security.ts";
+export * from "./telemetry.ts";
 export * from "./http.ts";
 export * from "./client.ts";

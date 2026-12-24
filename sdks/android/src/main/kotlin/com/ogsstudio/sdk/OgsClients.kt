@@ -5,11 +5,155 @@ import org.json.JSONObject
 import java.util.concurrent.Executor
 import java.util.concurrent.Future
 
-class OgsManifestClient(
+class OgsManifestClient @JvmOverloads constructor(
     private val config: OgsConfig,
     private val billingBridge: OgsBillingBridge,
-    private val http: OgsHttpClient
+    private val http: OgsHttpClient,
+    private val configCacheStore: OgsConfigCacheStore? = config.configCacheStore
 ) {
+    private val cacheKey = "runtime_cfg_${config.appId}_${billingBridge.buildProfile()}"
+    private val lock = Any()
+    @Volatile
+    private var cachedRuntimeConfig: OgsRuntimeConfig? = null
+    private val maintenanceListeners = mutableListOf<(OgsMaintenanceInfo) -> Unit>()
+    private val forceUpdateListeners = mutableListOf<(String, String) -> Unit>()
+    private val killSwitchListeners = mutableListOf<(String, String) -> Unit>()
+
+    init {
+        loadCachedRuntimeConfig()
+    }
+
+    fun onMaintenance(listener: (OgsMaintenanceInfo) -> Unit) {
+        synchronized(lock) { maintenanceListeners.add(listener) }
+    }
+
+    fun onForceUpdate(listener: (minVersion: String, storeUrl: String) -> Unit) {
+        synchronized(lock) { forceUpdateListeners.add(listener) }
+    }
+
+    fun onKillSwitch(listener: (module: String, reason: String) -> Unit) {
+        synchronized(lock) { killSwitchListeners.add(listener) }
+    }
+
+    fun getCachedRuntimeConfig(): OgsRuntimeConfig? = cachedRuntimeConfig
+
+    @JvmOverloads
+    fun getFlagBool(key: String, defaultValue: Boolean = false): Boolean {
+        val v = cachedRuntimeConfig?.featureFlags?.get(key) ?: return defaultValue
+        return when (v) {
+            is Boolean -> v
+            is Number -> v.toInt() != 0
+            is String -> when (v.lowercase()) {
+                "true", "1" -> true
+                "false", "0" -> false
+                else -> defaultValue
+            }
+            else -> defaultValue
+        }
+    }
+
+    @JvmOverloads
+    fun getFlagString(key: String, defaultValue: String = ""): String {
+        val v = cachedRuntimeConfig?.featureFlags?.get(key) ?: return defaultValue
+        return v.toString()
+    }
+
+    @JvmOverloads
+    fun getFlagInt(key: String, defaultValue: Int = 0): Int {
+        val v = cachedRuntimeConfig?.featureFlags?.get(key) ?: return defaultValue
+        return when (v) {
+            is Number -> v.toInt()
+            is String -> v.toIntOrNull() ?: defaultValue
+            else -> defaultValue
+        }
+    }
+
+    private fun parseRuntimeConfigJson(json: JSONObject): OgsRuntimeConfig {
+        val policyObj = json.getJSONObject("paymentPolicy")
+        val rawMethods = OgsContractValidator.jsonArrayToStringList(policyObj.getJSONArray("allowedMethods"))
+        val filtered = OgsContractValidator.filterAllowedProviders(rawMethods, billingBridge.allowedStoreProviders())
+        val urlsObj = json.getJSONObject("manifestUrls")
+        val placementsArr = json.getJSONArray("adPlacements")
+        val placements = mutableListOf<OgsAdPlacement>()
+        for (i in 0 until placementsArr.length()) {
+            val p = placementsArr.getJSONObject(i)
+            placements += OgsAdPlacement(
+                placementId = p.getString("placementId"),
+                network = p.getString("network"),
+                dailyCap = p.getInt("dailyCap")
+            )
+        }
+        val flagsObj = json.getJSONObject("featureFlags")
+        val flags = LinkedHashMap<String, Any>()
+        val keys = flagsObj.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            flags[k] = flagsObj.get(k)
+        }
+        return OgsRuntimeConfig(
+            tenantId = json.getString("tenantId"),
+            appId = json.getString("appId"),
+            configHash = json.getString("configHash"),
+            buildProfile = json.getString("buildProfile"),
+            authMethods = OgsContractValidator.jsonArrayToStringList(json.getJSONArray("authMethods")),
+            paymentPolicy = OgsPaymentPolicy(
+                allowedMethods = filtered,
+                walletOwnershipMode = policyObj.getString("walletOwnershipMode")
+            ),
+            adPlacements = placements,
+            manifestUrls = OgsManifestUrls(
+                i18n = urlsObj.getString("i18n"),
+                fonts = urlsObj.getString("fonts"),
+                art = urlsObj.getString("art"),
+                audio = urlsObj.getString("audio")
+            ),
+            maintenance = json.getBoolean("maintenance"),
+            minVersion = json.getString("minVersion"),
+            forceUpdate = json.getBoolean("forceUpdate"),
+            featureFlags = flags
+        )
+    }
+
+    private fun loadCachedRuntimeConfig() {
+        val raw = configCacheStore?.load(cacheKey) ?: return
+        try {
+            cachedRuntimeConfig = parseRuntimeConfigJson(JSONObject(raw))
+        } catch (_: Exception) {
+            // Ignore corrupt non-sensitive cache cleanly.
+        }
+    }
+
+    private fun persistAndNotifyLiveOps(cfg: OgsRuntimeConfig) {
+        cachedRuntimeConfig = cfg
+        try {
+            configCacheStore?.save(cacheKey, cfg.toJson().toString())
+        } catch (_: Exception) {
+            // Best-effort non-sensitive disk cache.
+        }
+        val (maintList, updateList, killList) = synchronized(lock) {
+            Triple(maintenanceListeners.toList(), forceUpdateListeners.toList(), killSwitchListeners.toList())
+        }
+        if (cfg.maintenance) {
+            val msg = cfg.featureFlags["maintenance_message"] as? String
+            val info = OgsMaintenanceInfo(true, cfg.configHash, msg)
+            for (l in maintList) l(info)
+        }
+        if (cfg.forceUpdate) {
+            val storeUrl = (cfg.featureFlags["store_url"] as? String) ?: ""
+            for (l in updateList) l(cfg.minVersion, storeUrl)
+        }
+        for ((k, v) in cfg.featureFlags) {
+            if (k.startsWith("kill_switch.")) {
+                val enabled = v == true || v == 1 || (v is String && v.equals("true", ignoreCase = true))
+                if (enabled) {
+                    val mod = k.removePrefix("kill_switch.")
+                    val reason = (cfg.featureFlags["kill_switch_reason.$mod"] as? String) ?: "remote_kill_switch"
+                    for (l in killList) l(mod, reason)
+                }
+            }
+        }
+    }
+
     @JvmOverloads
     fun fetchRuntimeConfig(
         platform: String = "ANDROID",
@@ -24,52 +168,10 @@ class OgsManifestClient(
                 "buildProfile" to billingBridge.buildProfile(),
                 "version" to config.version,
                 "locale" to locale
-            )
-        ) { json ->
-            val policyObj = json.getJSONObject("paymentPolicy")
-            val rawMethods = OgsContractValidator.jsonArrayToStringList(policyObj.getJSONArray("allowedMethods"))
-            val filtered = OgsContractValidator.filterAllowedProviders(rawMethods, billingBridge.allowedStoreProviders())
-            val urlsObj = json.getJSONObject("manifestUrls")
-            val placementsArr = json.getJSONArray("adPlacements")
-            val placements = mutableListOf<OgsAdPlacement>()
-            for (i in 0 until placementsArr.length()) {
-                val p = placementsArr.getJSONObject(i)
-                placements += OgsAdPlacement(
-                    placementId = p.getString("placementId"),
-                    network = p.getString("network"),
-                    dailyCap = p.getInt("dailyCap")
-                )
-            }
-            val flagsObj = json.getJSONObject("featureFlags")
-            val flags = LinkedHashMap<String, Any>()
-            val keys = flagsObj.keys()
-            while (keys.hasNext()) {
-                val k = keys.next()
-                flags[k] = flagsObj.get(k)
-            }
-            OgsRuntimeConfig(
-                tenantId = json.getString("tenantId"),
-                appId = json.getString("appId"),
-                configHash = json.getString("configHash"),
-                buildProfile = json.getString("buildProfile"),
-                authMethods = OgsContractValidator.jsonArrayToStringList(json.getJSONArray("authMethods")),
-                paymentPolicy = OgsPaymentPolicy(
-                    allowedMethods = filtered,
-                    walletOwnershipMode = policyObj.getString("walletOwnershipMode")
-                ),
-                adPlacements = placements,
-                manifestUrls = OgsManifestUrls(
-                    i18n = urlsObj.getString("i18n"),
-                    fonts = urlsObj.getString("fonts"),
-                    art = urlsObj.getString("art"),
-                    audio = urlsObj.getString("audio")
-                ),
-                maintenance = json.getBoolean("maintenance"),
-                minVersion = json.getString("minVersion"),
-                forceUpdate = json.getBoolean("forceUpdate"),
-                featureFlags = flags
-            )
-        }
+            ),
+            parser = ::parseRuntimeConfigJson
+        )
+        persistAndNotifyLiveOps(result.data)
         return result
     }
 
@@ -77,9 +179,11 @@ class OgsManifestClient(
     fun fetchManifest(
         gameSlug: String,
         locale: String = config.locale,
-        platform: String = "ANDROID"
+        platform: String = "ANDROID",
+        cachedETag: String? = null
     ): OgsCachedResult<OgsGameManifest> {
         OgsContractValidator.validateGameSlug(gameSlug)
+        val extra = if (!cachedETag.isNullOrEmpty()) mapOf("If-None-Match" to cachedETag) else emptyMap()
         return http.getCachedJson(
             path = "/v1/manifest/$gameSlug",
             query = mapOf(
@@ -88,16 +192,62 @@ class OgsManifestClient(
                 "platform" to platform
             ),
             includeAppKey = true,
+            extraHeaders = extra,
             parser = OgsContractValidator::parseGameManifest
         )
     }
+
+    @JvmOverloads
+    fun fetchGameManifest(
+        gameSlug: String,
+        cachedETag: String? = null,
+        locale: String = config.locale,
+        platform: String = "ANDROID"
+    ): OgsCachedResult<OgsGameManifest> = fetchManifest(gameSlug, locale, platform, cachedETag)
 }
 
-class OgsAuthClient(
+class OgsAuthClient @JvmOverloads constructor(
     private val config: OgsConfig,
     private val http: OgsHttpClient,
-    private val sessionStore: OgsSessionStore
+    private val sessionStore: OgsSessionStore,
+    val sessionClock: OgsMonotonicSessionClock = OgsMonotonicSessionClock(
+        config.monotonicNowMs ?: { OgsMonotonicSessionClock.defaultMonotonicMs() }
+    ),
+    val refreshLock: OgsSingleFlightRefreshLock = OgsSingleFlightRefreshLock(),
+    val trustedDeviceCrypto: OgsTrustedDeviceCrypto = OgsTrustedDeviceCrypto()
 ) {
+    private fun persistSession(session: OgsSession, boundDeviceId: String? = null): OgsSession {
+        val resolvedDeviceId = boundDeviceId?.takeIf { it.isNotBlank() } ?: session.deviceId
+        val stored = if (resolvedDeviceId != session.deviceId) {
+            session.copy(deviceId = resolvedDeviceId)
+        } else {
+            session
+        }
+        sessionStore.set(stored)
+        sessionClock.recordSessionIssued(stored.expiresIn)
+        return stored
+    }
+
+    private fun extractDeviceIdFromProof(deviceProof: String?): String? {
+        if (deviceProof.isNullOrBlank()) return null
+        val parts = deviceProof.split(".")
+        return if (parts.size == 4 && parts[0].isNotBlank()) parts[0] else null
+    }
+
+    private fun securityHeaders(
+        stepUpToken: String? = null,
+        captchaProvider: String? = null,
+        captchaToken: String? = null,
+        deviceProof: String? = null
+    ): Map<String, String> {
+        val h = LinkedHashMap<String, String>()
+        if (!stepUpToken.isNullOrEmpty()) h["X-OGS-Step-Up-Token"] = stepUpToken
+        if (!captchaProvider.isNullOrEmpty()) h["X-OGS-Captcha-Provider"] = captchaProvider
+        if (!captchaToken.isNullOrEmpty()) h["X-OGS-Captcha-Token"] = captchaToken
+        if (!deviceProof.isNullOrEmpty()) h["X-OGS-Device-Proof"] = deviceProof
+        return h
+    }
+
     fun fetchJwks(): OgsJwksDocument {
         val json = http.requestJson("GET", "/.well-known/jwks.json")
         val arr = json.getJSONArray("keys")
@@ -117,22 +267,45 @@ class OgsAuthClient(
     }
 
     @JvmOverloads
-    fun loginGuest(deviceIdHash: String, locale: String = config.locale): OgsSession {
+    fun loginGuest(
+        deviceIdHash: String,
+        locale: String = config.locale,
+        captchaProvider: String? = null,
+        captchaToken: String? = null,
+        deviceProof: String? = null,
+        deviceId: String? = null
+    ): OgsSession {
         if (deviceIdHash.length !in 16..128) {
             throw OgsValidationException("device_id_hash must be between 16 and 128 characters.")
         }
         if (config.tenantId.isEmpty()) {
             throw OgsValidationException("tenantId is required for guest login.")
         }
+        val boundDeviceId = deviceId?.takeIf { it.isNotBlank() }
+            ?: extractDeviceIdFromProof(deviceProof)
+            ?: config.deviceId
         val body = JSONObject().apply {
             put("tenant_id", config.tenantId)
             put("app_id", config.appId)
             put("device_id_hash", deviceIdHash)
+            boundDeviceId?.let { put("device_id", it) }
             put("locale", locale)
+            captchaProvider?.let { put("captcha_provider", it) }
+            captchaToken?.let { put("captcha_token", it) }
         }
-        val session = OgsContractValidator.parseSession(http.requestJson("POST", "/v1/auth/guest", body = body))
-        sessionStore.set(session)
-        return session
+        val session = OgsContractValidator.parseSession(
+            http.requestJson(
+                method = "POST",
+                path = "/v1/auth/guest",
+                body = body,
+                extraHeaders = securityHeaders(
+                    captchaProvider = captchaProvider,
+                    captchaToken = captchaToken,
+                    deviceProof = deviceProof
+                )
+            )
+        )
+        return persistSession(session, boundDeviceId)
     }
 
     @JvmOverloads
@@ -140,7 +313,9 @@ class OgsAuthClient(
         provider: String,
         idToken: String,
         nonce: String? = null,
-        displayName: String? = null
+        displayName: String? = null,
+        deviceId: String? = null,
+        deviceProof: String? = null
     ): OgsSession {
         if (provider != "google" && provider != "apple") {
             throw OgsValidationException("OIDC provider must be 'google' or 'apple'.")
@@ -148,34 +323,298 @@ class OgsAuthClient(
         if (idToken.isEmpty() || config.tenantId.isEmpty()) {
             throw OgsValidationException("tenantId and id_token are required.")
         }
+        val boundDeviceId = deviceId?.takeIf { it.isNotBlank() }
+            ?: extractDeviceIdFromProof(deviceProof)
+            ?: config.deviceId
         val body = JSONObject().apply {
             put("tenant_id", config.tenantId)
             put("app_id", config.appId)
             put("id_token", idToken)
+            boundDeviceId?.let { put("device_id", it) }
             nonce?.let { put("nonce", it) }
             displayName?.let { put("display_name", it) }
         }
         val session = OgsContractValidator.parseSession(
-            http.requestJson("POST", "/v1/auth/oauth/$provider", body = body)
+            http.requestJson(
+                method = "POST",
+                path = "/v1/auth/oauth/$provider",
+                body = body,
+                extraHeaders = securityHeaders(deviceProof = deviceProof)
+            )
         )
-        sessionStore.set(session)
-        return session
+        return persistSession(session, boundDeviceId)
     }
 
     @JvmOverloads
-    fun refreshToken(refreshTokenOverride: String? = null): OgsSession {
-        val token = refreshTokenOverride ?: sessionStore.get()?.refreshToken ?: ""
+    fun refreshToken(
+        refreshTokenOverride: String? = null,
+        deviceIdOverride: String? = null
+    ): OgsSession = refreshLock.runSingleFlight {
+        val current = sessionStore.get()
+        val token = refreshTokenOverride ?: current?.refreshToken ?: ""
         if (token.length < 16) {
             throw OgsValidationException("Valid refresh_token (>= 16 chars) is required.")
         }
-        val body = JSONObject().put("refresh_token", token)
-        val session = OgsContractValidator.parseSession(http.requestJson("POST", "/v1/auth/refresh", body = body))
-        sessionStore.set(session)
-        return session
+        val boundDeviceId = deviceIdOverride?.takeIf { it.isNotBlank() }
+            ?: current?.deviceId?.takeIf { it.isNotBlank() }
+            ?: config.deviceId
+        val body = JSONObject().apply {
+            put("refresh_token", token)
+            boundDeviceId?.let { put("device_id", it) }
+        }
+        val session = OgsContractValidator.parseSession(
+            http.requestJson(
+                method = "POST",
+                path = "/v1/auth/refresh",
+                body = body,
+                skipAutoRefresh = true,
+                retrySafe = false
+            )
+        )
+        persistSession(session, boundDeviceId)
+    }
+
+    // --- Wave 6B Session Lifecycle, 2FA/TOTP, Step-Up, Trusted Device & ALTCHA PoW ---
+
+    @JvmOverloads
+    fun logout(refreshTokenOverride: String? = null): Boolean {
+        val current = sessionStore.get()
+        val rt = refreshTokenOverride ?: current?.refreshToken
+        val body = JSONObject().apply { rt?.let { put("refresh_token", it) } }
+        val json = http.requestJson(
+            method = "POST",
+            path = "/v1/auth/logout",
+            body = body,
+            authenticated = current != null,
+            skipAutoRefresh = true
+        )
+        sessionStore.clear()
+        sessionClock.clearSession()
+        return json.optBoolean("revoked", true)
     }
 
     @JvmOverloads
-    fun beginPasskeyRegister(label: String? = null): OgsPasskeyBeginResponse {
+    fun logoutAll(stepUpToken: String? = null): OgsLogoutAllResult {
+        val json = http.requestJson(
+            method = "POST",
+            path = "/v1/auth/logout-all",
+            body = JSONObject(),
+            authenticated = true,
+            extraHeaders = securityHeaders(stepUpToken = stepUpToken)
+        )
+        sessionStore.clear()
+        sessionClock.clearSession()
+        return OgsLogoutAllResult(
+            revoked = json.optBoolean("revoked", true),
+            revokedSessions = json.optInt("revoked_sessions", 0),
+            sessionVersion = json.optLong("session_version", 0L)
+        )
+    }
+
+    @JvmOverloads
+    fun deleteAccount(reason: String? = null, stepUpToken: String? = null): OgsAccountDeleteResult {
+        val body = JSONObject().apply { reason?.let { put("reason", it) } }
+        val json = http.requestJson(
+            method = "POST",
+            path = "/v1/auth/account-delete",
+            body = body,
+            authenticated = true,
+            extraHeaders = securityHeaders(stepUpToken = stepUpToken)
+        )
+        sessionStore.clear()
+        sessionClock.clearSession()
+        return OgsAccountDeleteResult(
+            deleted = json.optBoolean("deleted", true),
+            sessionVersion = json.optLong("session_version", 0L)
+        )
+    }
+
+    fun listSessions(): List<OgsSessionSummary> {
+        val json = http.requestJson("GET", "/v1/auth/sessions", authenticated = true)
+        val arr = json.getJSONArray("sessions")
+        val out = ArrayList<OgsSessionSummary>(arr.length())
+        for (i in 0 until arr.length()) {
+            val s = arr.getJSONObject(i)
+            out += OgsSessionSummary(
+                familyId = s.getString("family_id"),
+                deviceId = s.optNullableString("device_id"),
+                platform = s.optNullableString("platform"),
+                createdAt = s.getString("created_at"),
+                lastUsedAt = s.getString("last_used_at"),
+                current = s.optBoolean("current", false)
+            )
+        }
+        return out
+    }
+
+    @JvmOverloads
+    fun enrollTotp(issuer: String? = null, stepUpToken: String? = null): OgsTotpEnrollResult {
+        val body = JSONObject().apply { issuer?.let { put("issuer", it) } }
+        val json = http.requestJson(
+            method = "POST",
+            path = "/v1/auth/mfa/totp/enroll",
+            body = body,
+            authenticated = true,
+            extraHeaders = securityHeaders(stepUpToken = stepUpToken)
+        )
+        return OgsTotpEnrollResult(
+            otpauthUri = json.getString("otpauth_uri"),
+            secret = json.getString("secret"),
+            issuer = json.getString("issuer"),
+            accountName = json.getString("account_name"),
+            digits = json.getInt("digits"),
+            period = json.getInt("period")
+        )
+    }
+
+    fun activateTotp(code: String): OgsTotpActivateResult {
+        val trimmed = code.trim()
+        if (trimmed.length < 6) throw OgsValidationException("6-digit TOTP code is required.")
+        val json = http.requestJson(
+            method = "POST",
+            path = "/v1/auth/mfa/totp/activate",
+            body = JSONObject().put("code", trimmed),
+            authenticated = true
+        )
+        return OgsTotpActivateResult(
+            activated = json.getBoolean("activated"),
+            recoveryCodes = OgsContractValidator.jsonArrayToStringList(json.getJSONArray("recovery_codes"))
+        )
+    }
+
+    fun disableTotp(stepUpToken: String): Boolean {
+        if (stepUpToken.isEmpty()) throw OgsValidationException("stepUpToken is required.")
+        val json = http.requestJson(
+            method = "POST",
+            path = "/v1/auth/mfa/totp/disable",
+            body = JSONObject(),
+            authenticated = true,
+            extraHeaders = securityHeaders(stepUpToken = stepUpToken)
+        )
+        return json.optBoolean("disabled", false)
+    }
+
+    fun regenerateRecoveryCodes(stepUpToken: String): List<String> {
+        if (stepUpToken.isEmpty()) throw OgsValidationException("stepUpToken is required.")
+        val json = http.requestJson(
+            method = "POST",
+            path = "/v1/auth/mfa/recovery-codes/regenerate",
+            body = JSONObject(),
+            authenticated = true,
+            extraHeaders = securityHeaders(stepUpToken = stepUpToken)
+        )
+        return OgsContractValidator.jsonArrayToStringList(json.getJSONArray("recovery_codes"))
+    }
+
+    fun verifyStepUp(request: OgsStepUpVerifyRequest): OgsStepUpVerifyResult {
+        if (request.challengeId.isBlank()) throw OgsValidationException("challenge_id is required.")
+        val json = http.requestJson(
+            method = "POST",
+            path = "/v1/auth/mfa/step-up/verify",
+            body = request.toJson(),
+            authenticated = true
+        )
+        return OgsStepUpVerifyResult(
+            stepUpToken = json.getString("step_up_token"),
+            scope = json.getString("scope"),
+            expiresIn = json.getInt("expires_in")
+        )
+    }
+
+    @JvmOverloads
+    fun trustDevice(
+        deviceId: String? = null,
+        deviceName: String? = null,
+        platform: String = "ANDROID",
+        trustDays: Int? = null,
+        stepUpToken: String? = null
+    ): OgsTrustedDeviceSummary {
+        val resolvedId = deviceId ?: config.deviceId ?: "and_${java.util.UUID.randomUUID().toString().replace("-", "").take(16)}"
+        val jwk = trustedDeviceCrypto.getOrCreatePublicKeyJwk(resolvedId)
+        val body = JSONObject().apply {
+            put("device_id", resolvedId)
+            put("public_key_jwk", jwk)
+            deviceName?.let { put("device_name", it) }
+            put("platform", platform)
+            trustDays?.let { put("trust_days", it) }
+        }
+        val json = http.requestJson(
+            method = "POST",
+            path = "/v1/auth/devices/trust",
+            body = body,
+            authenticated = true,
+            extraHeaders = securityHeaders(stepUpToken = stepUpToken)
+        )
+        return OgsTrustedDeviceSummary(
+            deviceId = json.getString("device_id"),
+            deviceName = json.optNullableString("device_name"),
+            platform = json.optNullableString("platform"),
+            trustedUntil = json.getString("trusted_until"),
+            lastUsedAt = json.optNullableString("last_used_at"),
+            createdAt = json.getString("created_at")
+        )
+    }
+
+    fun listDevices(): List<OgsTrustedDeviceSummary> {
+        val json = http.requestJson("GET", "/v1/auth/devices", authenticated = true)
+        val arr = json.getJSONArray("devices")
+        val out = ArrayList<OgsTrustedDeviceSummary>(arr.length())
+        for (i in 0 until arr.length()) {
+            val d = arr.getJSONObject(i)
+            out += OgsTrustedDeviceSummary(
+                deviceId = d.getString("device_id"),
+                deviceName = d.optNullableString("device_name"),
+                platform = d.optNullableString("platform"),
+                trustedUntil = d.getString("trusted_until"),
+                lastUsedAt = d.optNullableString("last_used_at"),
+                createdAt = d.getString("created_at")
+            )
+        }
+        return out
+    }
+
+    @JvmOverloads
+    fun revokeDevice(deviceId: String, stepUpToken: String? = null): OgsRevokeDeviceResult {
+        if (deviceId.length < 8) throw OgsValidationException("device_id must be at least 8 characters.")
+        val json = http.requestJson(
+            method = "DELETE",
+            path = "/v1/auth/devices/$deviceId",
+            authenticated = true,
+            extraHeaders = securityHeaders(stepUpToken = stepUpToken)
+        )
+        trustedDeviceCrypto.deleteKey(deviceId)
+        return OgsRevokeDeviceResult(
+            revoked = json.optBoolean("revoked", true),
+            revokedSessions = json.optInt("revoked_sessions", 0)
+        )
+    }
+
+    @JvmOverloads
+    fun signDeviceProof(nonce: String, tenantId: String? = null, deviceId: String? = null): String {
+        val tid = tenantId ?: config.tenantId
+        val did = deviceId ?: config.deviceId
+            ?: throw OgsValidationException("deviceId is required to sign X-OGS-Device-Proof.")
+        return trustedDeviceCrypto.signDeviceProof(nonce, tid, did, sessionClock.estimatedServerUnixSec())
+    }
+
+    @JvmOverloads
+    fun fetchCaptchaChallenge(action: String = "login", tenantId: String? = null): OgsAltchaChallenge {
+        val json = http.requestJson(
+            method = "GET",
+            path = "/v1/auth/captcha/challenge",
+            query = mapOf(
+                "tenant_id" to (tenantId ?: config.tenantId.ifEmpty { null }),
+                "action" to action
+            )
+        )
+        return OgsAltchaChallenge.fromJson(json)
+    }
+
+    fun solveAltchaChallenge(challenge: OgsAltchaChallenge): OgsAltchaSolution =
+        OgsAltchaSolver.solve(challenge)
+
+    @JvmOverloads
+    fun beginPasskeyRegister(label: String? = null, stepUpToken: String? = null): OgsPasskeyBeginResponse {
         if (label != null && label.length > 64) {
             throw OgsValidationException("Passkey label exceeds maximum length 64.")
         }
@@ -186,18 +625,21 @@ class OgsAuthClient(
             method = "POST",
             path = "/v1/auth/passkey/register/begin",
             body = body,
-            authenticated = true
+            authenticated = true,
+            extraHeaders = securityHeaders(stepUpToken = stepUpToken)
         )
         return OgsContractValidator.parsePasskeyBegin(json)
     }
 
-    fun finishPasskeyRegister(request: OgsPasskeyFinishRequest): OgsPasskeySummary {
+    @JvmOverloads
+    fun finishPasskeyRegister(request: OgsPasskeyFinishRequest, stepUpToken: String? = null): OgsPasskeySummary {
         val body = request.toJson(defaultTenantId = config.tenantId, defaultAppId = config.appId)
         val json = http.requestJson(
             method = "POST",
             path = "/v1/auth/passkey/register/finish",
             body = body,
-            authenticated = true
+            authenticated = true,
+            extraHeaders = securityHeaders(stepUpToken = stepUpToken)
         )
         return OgsContractValidator.parsePasskeySummary(json)
     }
@@ -220,13 +662,27 @@ class OgsAuthClient(
         return OgsContractValidator.parsePasskeyBegin(json)
     }
 
-    fun finishPasskeyLogin(request: OgsPasskeyFinishRequest): OgsSession {
-        val body = request.toJson(defaultTenantId = config.tenantId, defaultAppId = config.appId)
+    @JvmOverloads
+    fun finishPasskeyLogin(
+        request: OgsPasskeyFinishRequest,
+        deviceId: String? = null,
+        deviceProof: String? = null
+    ): OgsSession {
+        val boundDeviceId = deviceId?.takeIf { it.isNotBlank() }
+            ?: extractDeviceIdFromProof(deviceProof)
+            ?: config.deviceId
+        val body = request.toJson(defaultTenantId = config.tenantId, defaultAppId = config.appId).apply {
+            boundDeviceId?.let { put("device_id", it) }
+        }
         val session = OgsContractValidator.parseSession(
-            http.requestJson("POST", "/v1/auth/passkey/login/finish", body = body)
+            http.requestJson(
+                method = "POST",
+                path = "/v1/auth/passkey/login/finish",
+                body = body,
+                extraHeaders = securityHeaders(deviceProof = deviceProof)
+            )
         )
-        sessionStore.set(session)
-        return session
+        return persistSession(session, boundDeviceId)
     }
 
     fun listPasskeys(): List<OgsPasskeySummary> {
@@ -239,11 +695,17 @@ class OgsAuthClient(
         return out
     }
 
-    fun deletePasskey(credentialId: String): Boolean {
+    @JvmOverloads
+    fun deletePasskey(credentialId: String, stepUpToken: String? = null): Boolean {
         if (credentialId.length < 8) {
             throw OgsValidationException("credential_id must be at least 8 characters.")
         }
-        val json = http.requestJson("DELETE", "/v1/auth/passkeys/$credentialId", authenticated = true)
+        val json = http.requestJson(
+            method = "DELETE",
+            path = "/v1/auth/passkeys/$credentialId",
+            authenticated = true,
+            extraHeaders = securityHeaders(stepUpToken = stepUpToken)
+        )
         return json.optBoolean("deleted", false)
     }
 
@@ -403,24 +865,57 @@ class OgsSdk @JvmOverloads constructor(
     val config: OgsConfig,
     val billingBridge: OgsBillingBridge,
     transport: OgsHttpTransport = OgsUrlConnectionTransport(config.timeoutMs),
-    val sessionStore: OgsSessionStore = OgsInMemorySessionStore(),
+    sessionStore: OgsSessionStore? = null,
     binaryTransport: OgsBinaryHttpTransport = OgsUrlConnectionBinaryTransport(config.timeoutMs),
     otaStateStore: OgsOtaStateStore? = null,
     context: Context? = null,
     telemetryExecutor: Executor? = null,
     onBootRollback: ((OgsOtaRollbackEvent) -> Unit)? = null
 ) {
+    val sessionStore: OgsSessionStore = sessionStore
+        ?: context?.let { OgsKeystoreSessionStore(it, config.appId) }
+        ?: OgsInMemorySessionStore()
+
     val http: OgsHttpClient = OgsHttpClient(
         baseUrl = config.baseUrl,
         appKey = config.appKey,
         transport = transport,
-        sessionStore = sessionStore,
-        allowInsecureLocalhost = config.allowInsecureLocalhost
+        sessionStore = this.sessionStore,
+        allowInsecureLocalhost = config.allowInsecureLocalhost,
+        maxSafeRetries = config.maxSafeRetries
     )
-    val manifest: OgsManifestClient = OgsManifestClient(config, billingBridge, http)
-    val auth: OgsAuthClient = OgsAuthClient(config, http, sessionStore)
+    private val resolvedConfigCacheStore: OgsConfigCacheStore? =
+        config.configCacheStore ?: context?.let { SharedPreferencesConfigCacheStore(it) }
+    val manifest: OgsManifestClient = OgsManifestClient(config, billingBridge, http, resolvedConfigCacheStore)
+    val auth: OgsAuthClient = OgsAuthClient(config, http, this.sessionStore)
     val billing: OgsBillingClient = OgsBillingClient(billingBridge, http)
     val ads: OgsAdsClient = OgsAdsClient(http)
+    val telemetry: OgsTelemetryClient = OgsTelemetryClient(config.appId, billingBridge.buildProfile())
+
+    init {
+        http.configureSessionHooks(
+            onServerTime = { hdr -> auth.sessionClock.observeServerTimeHeader(hdr) },
+            ensureFreshSession = {
+                val rt = this.sessionStore.get()?.refreshToken
+                if (!rt.isNullOrEmpty() && rt.length >= 16 && auth.sessionClock.isExpiringSoon(config.proactiveRefreshThresholdSec)) {
+                    auth.refreshToken()
+                }
+            },
+            refreshOnUnauthorized = {
+                val rt = this.sessionStore.get()?.refreshToken
+                if (rt.isNullOrEmpty() || rt.length < 16) {
+                    false
+                } else {
+                    try {
+                        auth.refreshToken()
+                        true
+                    } catch (_: Exception) {
+                        false
+                    }
+                }
+            }
+        )
+    }
 
     private val resolvedOtaStateStore: OgsOtaStateStore = otaStateStore
         ?: config.otaStateStore
@@ -475,7 +970,7 @@ class OgsSdk @JvmOverloads constructor(
             config: OgsConfig,
             billingBridge: OgsBillingBridge,
             transport: OgsHttpTransport = OgsUrlConnectionTransport(config.timeoutMs),
-            sessionStore: OgsSessionStore = OgsInMemorySessionStore(),
+            sessionStore: OgsSessionStore? = null,
             binaryTransport: OgsBinaryHttpTransport = OgsUrlConnectionBinaryTransport(config.timeoutMs),
             otaStateStore: OgsOtaStateStore? = null,
             context: Context? = null,
@@ -502,7 +997,7 @@ class OgsSdk @JvmOverloads constructor(
             config: OgsConfig,
             billingBridge: OgsBillingBridge,
             transport: OgsHttpTransport = OgsUrlConnectionTransport(config.timeoutMs),
-            sessionStore: OgsSessionStore = OgsInMemorySessionStore(),
+            sessionStore: OgsSessionStore? = null,
             binaryTransport: OgsBinaryHttpTransport = OgsUrlConnectionBinaryTransport(config.timeoutMs),
             otaStateStore: OgsOtaStateStore? = null,
             onBootRollback: ((OgsOtaRollbackEvent) -> Unit)? = null

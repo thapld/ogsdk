@@ -8,7 +8,9 @@
  * Enforces post-build STORE_SAFE forbidden-token scanning and Chrome 83 compatibility checks.
  */
 
+import { execFileSync } from "node:child_process";
 import {
+  existsSync,
   mkdirSync,
   readdirSync,
   readFileSync,
@@ -942,6 +944,38 @@ function verifyBuildOutputs(storeSafeFiles, allJsFiles) {
   }
 }
 
+function emitDeclarationsWithTsc(tsFiles) {
+  const localTsc = resolve(WEB_ROOT, "node_modules/.bin/tsc");
+  const tscBin =
+    (process.env.OGSDK_TSC_BIN && existsSync(process.env.OGSDK_TSC_BIN)
+      ? process.env.OGSDK_TSC_BIN
+      : null) ??
+    (existsSync(localTsc) ? localTsc : "tsc");
+  const args = [
+    "--declaration",
+    "--emitDeclarationOnly",
+    "--outDir",
+    DIST_ESM_DIR,
+    "--rootDir",
+    SRC_DIR,
+    "--target",
+    "ES2022",
+    "--lib",
+    "ES2022,DOM",
+    "--module",
+    "ESNext",
+    "--moduleResolution",
+    "Bundler",
+    "--allowImportingTsExtensions",
+    "--rewriteRelativeImportExtensions",
+    "--strict",
+    "--skipLibCheck",
+    "false",
+    ...tsFiles,
+  ];
+  execFileSync(tscBin, args, { cwd: WEB_ROOT, stdio: "inherit" });
+}
+
 function main() {
   rmSync(DIST_DIR, { recursive: true, force: true });
   mkdirSync(DIST_ESM_DIR, { recursive: true });
@@ -953,16 +987,16 @@ function main() {
   for (const fullPath of tsFiles) {
     const relTs = toPosix(relative(SRC_DIR, fullPath));
     const relJs = relTs.replace(/\.ts$/, ".js");
-    const relDts = relTs.replace(/\.ts$/, ".d.ts");
     const tsSource = readFileSync(fullPath, "utf-8");
 
     const esmOut = transpileToEsm(tsSource);
-    const dtsOut = generateDeclarationFile(tsSource);
 
     writeOut(join(DIST_ESM_DIR, relJs), esmOut);
-    writeOut(join(DIST_ESM_DIR, relDts), dtsOut);
     esmByModuleId.set(relJs, esmOut);
   }
+
+  // Emit strict, verified .d.ts declarations via real TypeScript compiler (skipLibCheck: false).
+  emitDeclarationsWithTsc(tsFiles);
 
   // Emit top-level per-profile ESM entrypoints in dist/esm/
   const topLevelEntries = [

@@ -14,7 +14,10 @@ let package = Package(
     targets: [
         .target(
             name: "OGSDKCore",
-            path: "sdks/ios/Sources/OGSDKCore"
+            path: "sdks/ios/Sources/OGSDKCore",
+            resources: [
+                .process("Resources/PrivacyInfo.xcprivacy"),
+            ]
         ),
         .target(
             name: "OGSDKStoreSafe",

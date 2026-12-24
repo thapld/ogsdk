@@ -24,8 +24,11 @@ namespace OgsStudio.Sdk
         public int OtaWatchdogTimeoutMs = 10000;
         public string OtaInitialBundleVersion = "";
         public string OtaDefaultPublicKeyB64 = "";
+        public string DeviceId = "";
         public bool AllowInsecureLocalhost = false;
         public Action<OgsOtaRollbackEvent> OtaOnBootRollback = null;
+        public IOgsSecureStorage SecureStorage = null;
+        public IOgsConfigCacheStore ConfigCacheStore = null;
         public Dictionary<string, string> OtaPublicKeys = new Dictionary<string, string>(StringComparer.Ordinal);
 
         public Dictionary<string, object> ToBridgeDictionary(string buildProfile)
@@ -63,6 +66,11 @@ namespace OgsStudio.Sdk
             {
                 dict["ota_default_public_key_b64"] = OtaDefaultPublicKeyB64;
                 dict["otaDefaultPublicKeyB64"] = OtaDefaultPublicKeyB64;
+            }
+            if (!string.IsNullOrEmpty(DeviceId))
+            {
+                dict["device_id"] = DeviceId;
+                dict["deviceId"] = DeviceId;
             }
             if (OtaPublicKeys != null && OtaPublicKeys.Count > 0)
             {

@@ -9,6 +9,12 @@ export interface HttpTransportConfig {
   readonly allowInsecureLocalhost?: boolean;
   readonly fetchImpl: FetchLike;
   readonly sessionStore: OgsSessionStore;
+  readonly useCookieRefresh?: boolean;
+  readonly maxSafeRetries?: number;
+  readonly retryBaseDelayMs?: number;
+  readonly onServerTime?: (headerValue: string) => void;
+  readonly ensureFreshSession?: () => Promise<void>;
+  readonly refreshOnUnauthorized?: () => Promise<boolean>;
 }
 
 export interface RequestOptions {
@@ -20,6 +26,9 @@ export interface RequestOptions {
   readonly includeAppKey?: boolean;
   readonly idempotencyKey?: string;
   readonly extraHeaders?: Readonly<Record<string, string>>;
+  readonly includeCredentials?: boolean;
+  readonly skipAutoRefresh?: boolean;
+  readonly retrySafe?: boolean;
 }
 
 interface EtagCacheEntry<T> {
@@ -34,6 +43,12 @@ export class OgsHttpTransport {
   private readonly timeoutMs: number;
   private readonly fetchImpl: FetchLike;
   private readonly sessionStore: OgsSessionStore;
+  private readonly useCookieRefresh: boolean;
+  private readonly maxSafeRetries: number;
+  private readonly retryBaseDelayMs: number;
+  private readonly onServerTime?: (headerValue: string) => void;
+  private readonly ensureFreshSession?: () => Promise<void>;
+  private readonly refreshOnUnauthorized?: () => Promise<boolean>;
   private readonly etagCache = new Map<string, EtagCacheEntry<unknown>>();
 
   constructor(config: HttpTransportConfig) {
@@ -47,6 +62,18 @@ export class OgsHttpTransport {
     this.timeoutMs = config.timeoutMs;
     this.fetchImpl = config.fetchImpl;
     this.sessionStore = config.sessionStore;
+    this.useCookieRefresh = Boolean(config.useCookieRefresh);
+    this.maxSafeRetries =
+      config.maxSafeRetries !== undefined && config.maxSafeRetries >= 0
+        ? Math.min(config.maxSafeRetries, 5)
+        : 2;
+    this.retryBaseDelayMs =
+      config.retryBaseDelayMs !== undefined && config.retryBaseDelayMs >= 0
+        ? config.retryBaseDelayMs
+        : 100;
+    this.onServerTime = config.onServerTime;
+    this.ensureFreshSession = config.ensureFreshSession;
+    this.refreshOnUnauthorized = config.refreshOnUnauthorized;
   }
 
   buildUrl(path: string, query?: Readonly<Record<string, string | undefined>>): string {
@@ -62,22 +89,99 @@ export class OgsHttpTransport {
   }
 
   async requestJson<T>(options: RequestOptions): Promise<T> {
-    const url = this.buildUrl(options.path, options.query);
-    const headers = this.buildHeaders(options);
-    return this.executeWithTimeout(
-      url,
-      {
+    if (options.auth && !options.skipAutoRefresh && this.ensureFreshSession) {
+      await this.ensureFreshSession();
+    }
+
+    const canReplay401 = Boolean(
+      options.auth &&
+        !options.skipAutoRefresh &&
+        this.refreshOnUnauthorized &&
+        !OgsHttpTransport.isNonReplayAuthPath(options.path),
+    );
+
+    const runOnce = async (): Promise<T> => {
+      const url = this.buildUrl(options.path, options.query);
+      const headers = this.buildHeaders(options);
+      const init: RequestInit = {
         method: options.method,
         headers,
         body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
-      },
-      (response) => this.handleJsonResponse<T>(response),
+        ...(options.includeCredentials || this.useCookieRefresh
+          ? { credentials: "include" as RequestCredentials }
+          : {}),
+      };
+      return this.executeWithTimeout(url, init, (response) => this.handleJsonResponse<T>(response));
+    };
+
+    const canRetryTransient = this.isTransientRetryAllowed(options);
+    const maxAttempts = canRetryTransient ? this.maxSafeRetries + 1 : 1;
+
+    let did401Replay = false;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      try {
+        return await runOnce();
+      } catch (err) {
+        if (
+          canReplay401 &&
+          !did401Replay &&
+          err instanceof OgsError &&
+          OgsHttpTransport.isAccessTokenUnauthorized(options.path, err)
+        ) {
+          const refreshed = await this.refreshOnUnauthorized!();
+          if (refreshed) {
+            did401Replay = true;
+            return await runOnce();
+          }
+        }
+        const isTimeoutErr =
+          err instanceof OgsNetworkError && err.message.indexOf("timed out") !== -1;
+        const retryableErr =
+          (!isTimeoutErr && err instanceof OgsNetworkError) ||
+          (err instanceof OgsError && err.retryable);
+        if (canRetryTransient && retryableErr && attempt + 1 < maxAttempts) {
+          await this.sleepBackoff(attempt);
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw new OgsNetworkError("Request failed after retries.");
+  }
+
+  private static readonly ACCESS_TOKEN_401_CODES = new Set([
+    "UNAUTHORIZED",
+    "TOKEN_EXPIRED",
+    "INVALID_TOKEN",
+    "INVALID_ACCESS_TOKEN",
+    "ACCESS_TOKEN_EXPIRED",
+    "MISSING_TOKEN",
+    "OGS_HTTP_401",
+  ]);
+
+  private static isNonReplayAuthPath(path: string): boolean {
+    return (
+      path === "/v1/auth/refresh" ||
+      path === "/v1/auth/guest" ||
+      path.indexOf("/v1/auth/oauth/") === 0 ||
+      path.indexOf("/v1/auth/passkey/login/") === 0 ||
+      path.indexOf("/v1/auth/telegram/") === 0
     );
+  }
+
+  private static isAccessTokenUnauthorized(path: string, err: OgsError): boolean {
+    if (err.httpStatus !== 401 || OgsHttpTransport.isNonReplayAuthPath(path)) {
+      return false;
+    }
+    return OgsHttpTransport.ACCESS_TOKEN_401_CODES.has(err.code.toUpperCase());
   }
 
   async requestRaw(
     options: RequestOptions,
   ): Promise<{ readonly status: number; readonly headers: Headers; readonly text: string }> {
+    if (options.auth && !options.skipAutoRefresh && this.ensureFreshSession) {
+      await this.ensureFreshSession();
+    }
     const url = this.buildUrl(options.path, options.query);
     const headers = this.buildHeaders(options);
     return this.executeWithTimeout(
@@ -86,8 +190,12 @@ export class OgsHttpTransport {
         method: options.method,
         headers,
         body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+        ...(options.includeCredentials || this.useCookieRefresh
+          ? { credentials: "include" as RequestCredentials }
+          : {}),
       },
       async (response) => {
+        this.captureServerTime(response);
         const text = response.status === 204 ? "" : await response.text();
         if (!response.ok) {
           let parsed: unknown = text;
@@ -132,57 +240,111 @@ export class OgsHttpTransport {
       extraHeaders,
     });
 
-    return this.executeWithTimeout(
-      url,
-      {
-        method: "GET",
-        headers,
-      },
-      async (response) => {
-        if (response.status === 304) {
-          if (!cached) {
-            throw parseApiError(304, {
-              code: "OGS_CACHE_MISS_304",
-              message: "Received HTTP 304 Not Modified without a cached snapshot.",
-            });
-          }
-          return {
-            data: cached.data,
-            etag: cached.etag,
-            configHash: cached.configHash,
-            notModified: true,
-          };
+    const maxAttempts = this.maxSafeRetries + 1;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      try {
+        return await this.executeWithTimeout(
+          url,
+          {
+            method: "GET",
+            headers,
+            ...(options.includeCredentials || this.useCookieRefresh
+              ? { credentials: "include" as RequestCredentials }
+              : {}),
+          },
+          async (response) => {
+            this.captureServerTime(response);
+            if (response.status === 304) {
+              if (!cached) {
+                throw parseApiError(304, {
+                  code: "OGS_CACHE_MISS_304",
+                  message: "Received HTTP 304 Not Modified without a cached snapshot.",
+                });
+              }
+              return {
+                data: cached.data,
+                etag: cached.etag,
+                configHash: cached.configHash,
+                notModified: true,
+              };
+            }
+
+            const parsed = await this.handleJsonResponse<unknown>(response);
+            const validated = validate ? validate(parsed) : (parsed as T);
+            const etag = response.headers.get("etag") ?? response.headers.get("ETag") ?? undefined;
+            const configHash =
+              response.headers.get("x-ogs-config-hash") ??
+              response.headers.get("X-OGS-Config-Hash") ??
+              undefined;
+
+            if (etag) {
+              this.etagCache.set(url, { etag, configHash, data: validated });
+            }
+
+            return {
+              data: validated,
+              etag,
+              configHash,
+              notModified: false,
+            };
+          },
+        );
+      } catch (err) {
+        const isTimeoutErr =
+          err instanceof OgsNetworkError && err.message.indexOf("timed out") !== -1;
+        const retryableErr =
+          (!isTimeoutErr && err instanceof OgsNetworkError) ||
+          (err instanceof OgsError && err.retryable);
+        if (retryableErr && attempt + 1 < maxAttempts) {
+          await this.sleepBackoff(attempt);
+          continue;
         }
-
-        const parsed = await this.handleJsonResponse<unknown>(response);
-        const validated = validate ? validate(parsed) : (parsed as T);
-        const etag = response.headers.get("etag") ?? response.headers.get("ETag") ?? undefined;
-        const configHash =
-          response.headers.get("x-ogs-config-hash") ??
-          response.headers.get("X-OGS-Config-Hash") ??
-          undefined;
-
-        if (etag) {
-          this.etagCache.set(url, { etag, configHash, data: validated });
-        }
-
-        return {
-          data: validated,
-          etag,
-          configHash,
-          notModified: false,
-        };
-      },
-    );
+        throw err;
+      }
+    }
+    throw new OgsNetworkError("GET request failed after retries.");
   }
 
   clearCache(): void {
     this.etagCache.clear();
   }
 
+  private isTransientRetryAllowed(options: RequestOptions): boolean {
+    if (options.retrySafe === false) {
+      return false;
+    }
+    if (options.method === "GET") {
+      return true;
+    }
+    // Only retry non-GET mutations when explicitly marked retrySafe AND carrying an Idempotency-Key.
+    return Boolean(options.retrySafe && options.idempotencyKey);
+  }
+
+  private async sleepBackoff(attempt: number): Promise<void> {
+    if (this.retryBaseDelayMs <= 0) {
+      return;
+    }
+    const exp = this.retryBaseDelayMs * Math.pow(2, attempt);
+    const jitter = Math.floor(Math.random() * Math.max(1, Math.floor(exp * 0.25)));
+    await new Promise((resolve) => setTimeout(resolve, exp + jitter));
+  }
+
+  private captureServerTime(response: Response): void {
+    if (!this.onServerTime) {
+      return;
+    }
+    const raw =
+      response.headers.get("x-ogs-server-time") ??
+      response.headers.get("X-OGS-Server-Time");
+    if (raw) {
+      this.onServerTime(raw);
+    }
+  }
+
   private buildHeaders(options: RequestOptions): Record<string, string> {
     const headers: Record<string, string> = {
       Accept: "application/json",
+      "X-OGS-Client": "ogsdk",
       ...(options.extraHeaders ?? {}),
     };
 
@@ -253,6 +415,7 @@ export class OgsHttpTransport {
   }
 
   private async handleJsonResponse<T>(response: Response): Promise<T> {
+    this.captureServerTime(response);
     const requestId =
       response.headers.get("x-request-id") ??
       response.headers.get("X-Request-Id") ??

@@ -66,12 +66,91 @@ export interface OgsSession {
   readonly expires_in: number;
   readonly openid: string;
   readonly legacy_uid?: string;
+  readonly device_id?: string;
 }
 
 export interface OgsSessionStore {
   get(): OgsSession | null;
   set(session: OgsSession): void;
   clear(): void;
+}
+
+/**
+ * Safe persistent storage adapter for NON-SENSITIVE runtime config & feature flag caching only.
+ * Never used to store access tokens, refresh tokens, or secrets.
+ */
+export interface OgsConfigCacheStorage {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+  removeItem?(key: string): void;
+}
+
+export interface OgsMaintenanceInfo {
+  readonly maintenance: boolean;
+  readonly configHash: string;
+  readonly message?: string;
+}
+
+export interface OgsForceUpdateInfo {
+  readonly minVersion: string;
+  readonly storeUrl: string;
+  readonly currentVersion: string;
+}
+
+export interface OgsKillSwitchInfo {
+  readonly module: string;
+  readonly reason: string;
+}
+
+export interface OgsLiveOpsCallbacks {
+  readonly onMaintenance?: (info: OgsMaintenanceInfo) => void;
+  readonly onForceUpdate?: (minVersion: string, storeUrl: string) => void;
+  readonly onKillSwitch?: (module: string, reason: string) => void;
+}
+
+export interface OgsTelemetryEvent {
+  readonly event: string;
+  readonly timestamp_ms: number;
+  readonly app_id: string;
+  readonly build_profile: string;
+  readonly props: Readonly<Record<string, unknown>>;
+}
+
+export interface OgsErrorReport {
+  readonly code: string;
+  readonly message: string;
+  readonly httpStatus: number;
+  readonly context?: Readonly<Record<string, unknown>>;
+  readonly timestamp_ms: number;
+}
+
+export interface OgsTelemetryConfig {
+  readonly enabled?: boolean;
+  readonly endpointPath?: string;
+  readonly maxQueueSize?: number;
+  readonly batchSize?: number;
+  readonly onFlush?: (events: readonly OgsTelemetryEvent[]) => Promise<void> | void;
+  readonly onError?: (report: OgsErrorReport) => void;
+}
+
+export interface EcP256PublicKeyJwk {
+  readonly kty: "EC";
+  readonly crv: "P-256";
+  readonly x: string;
+  readonly y: string;
+}
+
+export interface OgsTrustedDeviceKeyRecord {
+  readonly deviceId: string;
+  readonly privateKey: CryptoKey;
+  readonly publicKey: CryptoKey;
+  readonly publicKeyJwk: EcP256PublicKeyJwk;
+}
+
+export interface OgsTrustedDeviceKeyStore {
+  get(deviceId: string): Promise<OgsTrustedDeviceKeyRecord | null>;
+  put(record: OgsTrustedDeviceKeyRecord): Promise<void>;
+  delete(deviceId: string): Promise<void>;
 }
 
 export interface OgsInitConfig {
@@ -88,6 +167,16 @@ export interface OgsInitConfig {
   readonly allowInsecureLocalhost?: boolean;
   readonly fetchImpl?: FetchLike;
   readonly sessionStore?: OgsSessionStore;
+  readonly useCookieRefresh?: boolean;
+  readonly deviceId?: string;
+  readonly proactiveRefreshThresholdSec?: number;
+  readonly maxSafeRetries?: number;
+  readonly retryBaseDelayMs?: number;
+  readonly monotonicNowMs?: () => number;
+  readonly configCacheStorage?: OgsConfigCacheStorage;
+  readonly liveOps?: OgsLiveOpsCallbacks;
+  readonly telemetry?: OgsTelemetryConfig;
+  readonly trustedDeviceKeyStore?: OgsTrustedDeviceKeyStore;
   readonly otaPublicKeys?: Readonly<Record<string, string>>;
   readonly otaDefaultPublicKeyB64?: string;
   readonly otaWatchdogTimeoutMs?: number;
@@ -190,22 +279,148 @@ export interface OgsJwtClaims {
   readonly exp: number;
 }
 
-export interface GuestLoginRequest {
+export interface CaptchaTokenOptions {
+  readonly captcha_provider?: "altcha" | "turnstile" | string;
+  readonly captcha_token?: string;
+  readonly device_proof?: string;
+}
+
+export interface GuestLoginRequest extends CaptchaTokenOptions {
   readonly tenant_id?: string;
   readonly app_id?: string;
   readonly device_id_hash: string;
+  readonly device_id?: string;
+  readonly platform?: string;
   readonly locale?: string;
+  readonly use_cookie?: boolean;
 }
 
-export interface OAuthTokenRequest {
+export interface OAuthTokenRequest extends CaptchaTokenOptions {
   readonly tenant_id?: string;
   readonly app_id?: string;
   readonly id_token: string;
   readonly nonce?: string;
   readonly display_name?: string;
+  readonly device_id?: string;
+  readonly platform?: string;
+  readonly use_cookie?: boolean;
+}
+
+export interface CoreTelegramMiniAppLoginRequest extends CaptchaTokenOptions {
+  readonly tenant_id?: string;
+  readonly app_id?: string;
+  readonly channel?: string;
+  readonly init_data: string;
+  readonly start_param?: string;
+  readonly device_id?: string;
+  readonly platform?: string;
+  readonly use_cookie?: boolean;
 }
 
 export type AuthTokenPairResponse = OgsSession;
+
+export interface SessionSummary {
+  readonly family_id: string;
+  readonly device_id?: string;
+  readonly platform?: string;
+  readonly created_at: string;
+  readonly last_used_at: string;
+  readonly current: boolean;
+}
+
+export interface LogoutResponse {
+  readonly revoked: boolean;
+}
+
+export interface LogoutAllResponse {
+  readonly revoked: boolean;
+  readonly revoked_sessions: number;
+  readonly session_version: number;
+}
+
+export interface AccountDeleteResponse {
+  readonly deleted: boolean;
+  readonly session_version: number;
+}
+
+export interface TotpEnrollResponse {
+  readonly otpauth_uri: string;
+  readonly secret: string;
+  readonly issuer: string;
+  readonly account_name: string;
+  readonly digits: 6;
+  readonly period: 30;
+}
+
+export interface TotpActivateResponse {
+  readonly activated: boolean;
+  readonly recovery_codes: readonly string[];
+}
+
+export interface TotpDisableResponse {
+  readonly disabled: boolean;
+}
+
+export interface RecoveryCodesResponse {
+  readonly recovery_codes: readonly string[];
+}
+
+export type StepUpMethod = "totp" | "recovery_code" | "passkey";
+
+export interface StepUpVerifyRequest {
+  readonly challenge_id: string;
+  readonly method: StepUpMethod;
+  readonly code?: string;
+  readonly recovery_code?: string;
+  readonly passkey_challenge_id?: string;
+  readonly passkey_credential?: Readonly<Record<string, unknown>>;
+}
+
+export interface StepUpVerifyResponse {
+  readonly step_up_token: string;
+  readonly scope: string;
+  readonly expires_in: number;
+}
+
+export interface TrustDeviceRequest {
+  readonly device_id?: string;
+  readonly public_key_jwk?: EcP256PublicKeyJwk;
+  readonly device_name?: string;
+  readonly platform?: string;
+  readonly trust_days?: number;
+}
+
+export interface TrustedDeviceSummary {
+  readonly device_id: string;
+  readonly device_name?: string;
+  readonly platform?: string;
+  readonly trusted_until: string;
+  readonly last_used_at?: string;
+  readonly created_at: string;
+}
+
+export interface RevokeDeviceResponse {
+  readonly revoked: boolean;
+  readonly revoked_sessions: number;
+}
+
+export interface AltchaChallenge {
+  readonly algorithm: "SHA-256";
+  readonly challenge: string;
+  readonly salt: string;
+  readonly maxnumber: number;
+  readonly signature: string;
+  readonly risk_tier?: "low" | "medium" | "high";
+  readonly expires_at?: number;
+}
+
+export interface AltchaPayload {
+  readonly algorithm: "SHA-256";
+  readonly challenge: string;
+  readonly number: number;
+  readonly salt: string;
+  readonly signature: string;
+}
 
 export interface PasskeyBeginResponse {
   readonly challenge_id: string;
@@ -217,6 +432,9 @@ export interface PasskeyFinishRequest {
   readonly tenant_id?: string;
   readonly app_id?: string;
   readonly label?: string;
+  readonly device_id?: string;
+  readonly platform?: string;
+  readonly use_cookie?: boolean;
   readonly credential: Readonly<Record<string, unknown>>;
 }
 

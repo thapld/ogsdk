@@ -2,16 +2,112 @@ import Foundation
 
 // MARK: - Touchpoint 1: Runtime Config & Manifest Client
 
-@objc public final class OGSManifestClient: NSObject, Sendable {
+@objc public final class OGSManifestClient: NSObject, @unchecked Sendable {
     private let config: OGSConfig
     private let adapter: OgsBillingAdapter
     private let http: OGSHttpClient
+    private let configCacheStore: OGSConfigCacheStore?
+    private let cacheKey: String
+    private let lock = NSLock()
+    private var cachedRuntimeConfig: OGSRuntimeConfigResponse?
+    private var maintenanceListeners: [@Sendable (OGSMaintenanceInfo) -> Void] = []
+    private var forceUpdateListeners: [@Sendable (String, String) -> Void] = []
+    private var killSwitchListeners: [@Sendable (String, String) -> Void] = []
 
-    public init(config: OGSConfig, adapter: OgsBillingAdapter, http: OGSHttpClient) {
+    public init(
+        config: OGSConfig,
+        adapter: OgsBillingAdapter,
+        http: OGSHttpClient,
+        configCacheStore: OGSConfigCacheStore? = nil
+    ) {
         self.config = config
         self.adapter = adapter
         self.http = http
+        self.configCacheStore = configCacheStore ?? config.configCacheStore
+        self.cacheKey = "runtime_cfg_\(config.appId)_\(adapter.buildProfile)"
         super.init()
+        if let raw = self.configCacheStore?.load(key: self.cacheKey),
+           let decoded = try? JSONDecoder().decode(OGSRuntimeConfigResponse.self, from: raw) {
+            self.cachedRuntimeConfig = decoded
+        }
+    }
+
+    public func onMaintenance(_ listener: @escaping @Sendable (OGSMaintenanceInfo) -> Void) {
+        lock.withLock { maintenanceListeners.append(listener) }
+    }
+
+    public func onForceUpdate(_ listener: @escaping @Sendable (_ minVersion: String, _ storeUrl: String) -> Void) {
+        lock.withLock { forceUpdateListeners.append(listener) }
+    }
+
+    public func onKillSwitch(_ listener: @escaping @Sendable (_ module: String, _ reason: String) -> Void) {
+        lock.withLock { killSwitchListeners.append(listener) }
+    }
+
+    public func getCachedRuntimeConfig() -> OGSRuntimeConfigResponse? {
+        lock.withLock { cachedRuntimeConfig }
+    }
+
+    public func getFlagBool(_ key: String, defaultValue: Bool = false) -> Bool {
+        guard let val = lock.withLock({ cachedRuntimeConfig?.featureFlags[key] }) else {
+            return defaultValue
+        }
+        if let b = val.boolValue { return b }
+        if let i = val.intValue { return i != 0 }
+        if let s = val.stringValue?.lowercased() {
+            if s == "true" || s == "1" { return true }
+            if s == "false" || s == "0" { return false }
+        }
+        return defaultValue
+    }
+
+    public func getFlagString(_ key: String, defaultValue: String = "") -> String {
+        guard let val = lock.withLock({ cachedRuntimeConfig?.featureFlags[key] }) else {
+            return defaultValue
+        }
+        if let s = val.stringValue { return s }
+        if let b = val.boolValue { return b ? "true" : "false" }
+        if let i = val.intValue { return String(i) }
+        return defaultValue
+    }
+
+    public func getFlagInt(_ key: String, defaultValue: Int = 0) -> Int {
+        guard let val = lock.withLock({ cachedRuntimeConfig?.featureFlags[key] }) else {
+            return defaultValue
+        }
+        if let i = val.intValue { return i }
+        if let s = val.stringValue, let parsed = Int(s) { return parsed }
+        return defaultValue
+    }
+
+    private func persistAndNotifyLiveOps(_ cfg: OGSRuntimeConfigResponse) {
+        lock.withLock { cachedRuntimeConfig = cfg }
+        if let store = configCacheStore, let encoded = try? JSONEncoder().encode(cfg) {
+            store.save(key: cacheKey, data: encoded)
+        }
+        let (maintListeners, updateListeners, killListeners) = lock.withLock {
+            (maintenanceListeners, forceUpdateListeners, killSwitchListeners)
+        }
+        if cfg.maintenance {
+            let info = OGSMaintenanceInfo(
+                maintenance: true,
+                configHash: cfg.configHash,
+                message: cfg.featureFlags["maintenance_message"]?.stringValue
+            )
+            for l in maintListeners { l(info) }
+        }
+        if cfg.forceUpdate {
+            let storeUrl = cfg.featureFlags["store_url"]?.stringValue ?? ""
+            for l in updateListeners { l(cfg.minVersion, storeUrl) }
+        }
+        for (k, v) in cfg.featureFlags where k.hasPrefix("kill_switch.") {
+            let isOn = v.boolValue == true || v.intValue == 1 || v.stringValue?.lowercased() == "true"
+            if isOn {
+                let mod = String(k.dropFirst("kill_switch.".count))
+                let reason = cfg.featureFlags["kill_switch_reason.\(mod)"]?.stringValue ?? "remote_kill_switch"
+                for l in killListeners { l(mod, reason) }
+            }
+        }
     }
 
     public func fetchRuntimeConfig(
@@ -52,6 +148,8 @@ import Foundation
             featureFlags: result.data.featureFlags
         )
 
+        persistAndNotifyLiveOps(filteredConfig)
+
         return OGSCachedResult(
             data: filteredConfig,
             etag: result.etag,
@@ -63,9 +161,14 @@ import Foundation
     public func fetchManifest(
         gameSlug: String,
         locale: String? = nil,
-        platform: String = "IOS"
+        platform: String = "IOS",
+        cachedETag: String? = nil
     ) async throws -> OGSCachedResult<OGSGameManifestResponse> {
         try OGSContractValidator.validateGameSlug(gameSlug)
+        var extra: [String: String] = [:]
+        if let cachedETag, !cachedETag.isEmpty {
+            extra["If-None-Match"] = cachedETag
+        }
         return try await http.getCachedJSON(
             path: "/v1/manifest/\(gameSlug)",
             query: [
@@ -74,8 +177,18 @@ import Foundation
                 "platform": platform
             ],
             includeAppKey: true,
+            extraHeaders: extra,
             validate: OGSContractValidator.validateGameManifest
         )
+    }
+
+    public func fetchGameManifest(
+        gameSlug: String,
+        cachedETag: String? = nil,
+        locale: String? = nil,
+        platform: String = "IOS"
+    ) async throws -> OGSCachedResult<OGSGameManifestResponse> {
+        try await fetchManifest(gameSlug: gameSlug, locale: locale, platform: platform, cachedETag: cachedETag)
     }
 
     // MARK: - Objective-C Completion-Handler Wrappers
@@ -124,57 +237,153 @@ import Foundation
     private let config: OGSConfig
     private let http: OGSHttpClient
     private let sessionStore: OGSSessionStore
+    public let sessionClock: OGSMonotonicSessionClock
+    public let refreshCoordinator: OGSTokenRefreshCoordinator
+    public let trustedDeviceCrypto: OGSTrustedDeviceCrypto
 
-    public init(config: OGSConfig, http: OGSHttpClient, sessionStore: OGSSessionStore) {
+    public init(
+        config: OGSConfig,
+        http: OGSHttpClient,
+        sessionStore: OGSSessionStore,
+        sessionClock: OGSMonotonicSessionClock? = nil,
+        refreshCoordinator: OGSTokenRefreshCoordinator = OGSTokenRefreshCoordinator(),
+        trustedDeviceCrypto: OGSTrustedDeviceCrypto? = nil
+    ) {
         self.config = config
         self.http = http
         self.sessionStore = sessionStore
+        self.sessionClock = sessionClock ?? OGSMonotonicSessionClock(
+            uptimeProvider: config.uptimeProvider ?? { ProcessInfo.processInfo.systemUptime }
+        )
+        self.refreshCoordinator = refreshCoordinator
+        self.trustedDeviceCrypto = trustedDeviceCrypto ?? config.trustedDeviceCrypto ?? OGSTrustedDeviceCrypto(useKeychain: true)
         super.init()
+    }
+
+    @discardableResult
+    private func persistSession(_ session: OGSSession, boundDeviceId: String? = nil) -> OGSSession {
+        let stored = session.withDeviceId(boundDeviceId)
+        sessionStore.save(stored)
+        sessionClock.recordSessionIssued(expiresInSeconds: stored.expiresIn)
+        return stored
+    }
+
+    private func extractDeviceIdFromProof(_ deviceProof: String?) -> String? {
+        guard let deviceProof, !deviceProof.isEmpty else { return nil }
+        let parts = deviceProof.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4, !parts[0].isEmpty else { return nil }
+        return String(parts[0])
+    }
+
+    private func securityHeaders(
+        stepUpToken: String? = nil,
+        captchaProvider: String? = nil,
+        captchaToken: String? = nil,
+        deviceProof: String? = nil
+    ) -> [String: String] {
+        var h: [String: String] = [:]
+        if let s = stepUpToken, !s.isEmpty { h["X-OGS-Step-Up-Token"] = s }
+        if let p = captchaProvider, !p.isEmpty { h["X-OGS-Captcha-Provider"] = p }
+        if let t = captchaToken, !t.isEmpty { h["X-OGS-Captcha-Token"] = t }
+        if let d = deviceProof, !d.isEmpty { h["X-OGS-Device-Proof"] = d }
+        return h
     }
 
     public func fetchJwks() async throws -> OGSJwksDocument {
         try await http.requestJSON(method: "GET", path: "/.well-known/jwks.json")
     }
 
-    public func loginGuest(deviceIdHash: String, locale: String? = nil) async throws -> OGSSession {
+    public func loginGuest(
+        deviceIdHash: String,
+        locale: String? = nil,
+        captchaProvider: String? = nil,
+        captchaToken: String? = nil,
+        deviceProof: String? = nil,
+        deviceId: String? = nil
+    ) async throws -> OGSSession {
         guard (16...128).contains(deviceIdHash.count) else {
             throw OGSSdkError.validation("device_id_hash must be between 16 and 128 characters.")
         }
         guard !config.tenantId.isEmpty else {
             throw OGSSdkError.validation("tenantId is required for guest login.")
         }
+        let resolvedDeviceId = (deviceId?.isEmpty == false ? deviceId : nil)
+            ?? extractDeviceIdFromProof(deviceProof)
+            ?? config.deviceId
         struct Payload: Encodable {
             let tenant_id: String
             let app_id: String
             let device_id_hash: String
+            let device_id: String?
             let locale: String
+            let captcha_provider: String?
+            let captcha_token: String?
         }
         let body = try JSONEncoder().encode(
             Payload(
                 tenant_id: config.tenantId,
                 app_id: config.appId,
                 device_id_hash: deviceIdHash,
-                locale: locale ?? config.locale
+                device_id: resolvedDeviceId,
+                locale: locale ?? config.locale,
+                captcha_provider: captchaProvider,
+                captcha_token: captchaToken
             )
         )
-        let session: OGSSession = try await http.requestJSON(method: "POST", path: "/v1/auth/guest", bodyData: body)
-        sessionStore.save(session)
-        return session
+        let session: OGSSession = try await http.requestJSON(
+            method: "POST",
+            path: "/v1/auth/guest",
+            bodyData: body,
+            extraHeaders: securityHeaders(
+                captchaProvider: captchaProvider,
+                captchaToken: captchaToken,
+                deviceProof: deviceProof
+            )
+        )
+        return persistSession(session, boundDeviceId: resolvedDeviceId)
     }
 
-    public func loginWithApple(idToken: String, nonce: String? = nil, displayName: String? = nil) async throws -> OGSSession {
-        try await loginOidc(providerPath: "apple", idToken: idToken, nonce: nonce, displayName: displayName)
+    public func loginWithApple(
+        idToken: String,
+        nonce: String? = nil,
+        displayName: String? = nil,
+        deviceId: String? = nil,
+        deviceProof: String? = nil
+    ) async throws -> OGSSession {
+        try await loginOidc(
+            providerPath: "apple",
+            idToken: idToken,
+            nonce: nonce,
+            displayName: displayName,
+            deviceId: deviceId,
+            deviceProof: deviceProof
+        )
     }
 
-    public func loginWithGoogle(idToken: String, nonce: String? = nil, displayName: String? = nil) async throws -> OGSSession {
-        try await loginOidc(providerPath: "google", idToken: idToken, nonce: nonce, displayName: displayName)
+    public func loginWithGoogle(
+        idToken: String,
+        nonce: String? = nil,
+        displayName: String? = nil,
+        deviceId: String? = nil,
+        deviceProof: String? = nil
+    ) async throws -> OGSSession {
+        try await loginOidc(
+            providerPath: "google",
+            idToken: idToken,
+            nonce: nonce,
+            displayName: displayName,
+            deviceId: deviceId,
+            deviceProof: deviceProof
+        )
     }
 
     private func loginOidc(
         providerPath: String,
         idToken: String,
         nonce: String?,
-        displayName: String?
+        displayName: String?,
+        deviceId: String? = nil,
+        deviceProof: String? = nil
     ) async throws -> OGSSession {
         guard !idToken.isEmpty else {
             throw OGSSdkError.validation("id_token is required.")
@@ -182,10 +391,14 @@ import Foundation
         guard !config.tenantId.isEmpty else {
             throw OGSSdkError.validation("tenantId is required for OIDC login.")
         }
+        let resolvedDeviceId = (deviceId?.isEmpty == false ? deviceId : nil)
+            ?? extractDeviceIdFromProof(deviceProof)
+            ?? config.deviceId
         struct Payload: Encodable {
             let tenant_id: String
             let app_id: String
             let id_token: String
+            let device_id: String?
             let nonce: String?
             let display_name: String?
         }
@@ -194,6 +407,7 @@ import Foundation
                 tenant_id: config.tenantId,
                 app_id: config.appId,
                 id_token: idToken,
+                device_id: resolvedDeviceId,
                 nonce: nonce,
                 display_name: displayName
             )
@@ -201,26 +415,240 @@ import Foundation
         let session: OGSSession = try await http.requestJSON(
             method: "POST",
             path: "/v1/auth/oauth/\(providerPath)",
-            bodyData: body
+            bodyData: body,
+            extraHeaders: securityHeaders(deviceProof: deviceProof)
         )
-        sessionStore.save(session)
-        return session
+        return persistSession(session, boundDeviceId: resolvedDeviceId)
     }
 
-    public func refreshToken(refreshTokenOverride: String? = nil) async throws -> OGSSession {
-        let token = refreshTokenOverride ?? sessionStore.currentSession()?.refreshToken ?? ""
-        guard token.count >= 16 else {
-            throw OGSSdkError.validation("Valid refresh_token (>= 16 chars) is required.")
+    public func refreshToken(
+        refreshTokenOverride: String? = nil,
+        deviceIdOverride: String? = nil
+    ) async throws -> OGSSession {
+        try await refreshCoordinator.runSingleFlight {
+            let current = self.sessionStore.currentSession()
+            let token = refreshTokenOverride ?? current?.refreshToken ?? ""
+            guard token.count >= 16 else {
+                throw OGSSdkError.validation("Valid refresh_token (>= 16 chars) is required.")
+            }
+            let resolvedDeviceId = (deviceIdOverride?.isEmpty == false ? deviceIdOverride : nil)
+                ?? (current?.deviceId?.isEmpty == false ? current?.deviceId : nil)
+                ?? self.config.deviceId
+            struct RefreshBody: Encodable {
+                let refresh_token: String
+                let device_id: String?
+            }
+            let body = try JSONEncoder().encode(RefreshBody(refresh_token: token, device_id: resolvedDeviceId))
+            let session: OGSSession = try await self.http.requestJSON(
+                method: "POST",
+                path: "/v1/auth/refresh",
+                bodyData: body,
+                skipAutoRefresh: true,
+                retrySafe: false
+            )
+            return self.persistSession(session, boundDeviceId: resolvedDeviceId)
         }
-        let body = try JSONEncoder().encode(["refresh_token": token])
-        let session: OGSSession = try await http.requestJSON(method: "POST", path: "/v1/auth/refresh", bodyData: body)
-        sessionStore.save(session)
-        return session
+    }
+
+    // MARK: - Wave 6B Session Lifecycle, 2FA/TOTP, Step-Up, Trusted Device & ALTCHA PoW
+
+    public func logout(refreshTokenOverride: String? = nil) async throws -> OGSLogoutResponse {
+        let current = sessionStore.currentSession()
+        let rt = refreshTokenOverride ?? current?.refreshToken
+        let body: Data? = rt != nil ? try JSONEncoder().encode(["refresh_token": rt!]) : nil
+        let res: OGSLogoutResponse = try await http.requestJSON(
+            method: "POST",
+            path: "/v1/auth/logout",
+            bodyData: body,
+            authenticated: current != nil,
+            skipAutoRefresh: true
+        )
+        sessionStore.clear()
+        sessionClock.clearSession()
+        return res
+    }
+
+    public func logoutAll(stepUpToken: String? = nil) async throws -> OGSLogoutAllResponse {
+        let res: OGSLogoutAllResponse = try await http.requestJSON(
+            method: "POST",
+            path: "/v1/auth/logout-all",
+            bodyData: Data("{}".utf8),
+            authenticated: true,
+            extraHeaders: securityHeaders(stepUpToken: stepUpToken)
+        )
+        sessionStore.clear()
+        sessionClock.clearSession()
+        return res
+    }
+
+    public func deleteAccount(reason: String? = nil, stepUpToken: String? = nil) async throws -> OGSAccountDeleteResponse {
+        struct Body: Encodable { let reason: String? }
+        let body = try JSONEncoder().encode(Body(reason: reason))
+        let res: OGSAccountDeleteResponse = try await http.requestJSON(
+            method: "POST",
+            path: "/v1/auth/account-delete",
+            bodyData: body,
+            authenticated: true,
+            extraHeaders: securityHeaders(stepUpToken: stepUpToken)
+        )
+        sessionStore.clear()
+        sessionClock.clearSession()
+        return res
+    }
+
+    public func listSessions() async throws -> [OGSSessionSummary] {
+        struct Wrapper: Decodable { let sessions: [OGSSessionSummary] }
+        let res: Wrapper = try await http.requestJSON(method: "GET", path: "/v1/auth/sessions", authenticated: true)
+        return res.sessions
+    }
+
+    public func enrollTotp(issuer: String? = nil, stepUpToken: String? = nil) async throws -> OGSTotpEnrollResponse {
+        struct Body: Encodable { let issuer: String? }
+        let body = try JSONEncoder().encode(Body(issuer: issuer))
+        return try await http.requestJSON(
+            method: "POST",
+            path: "/v1/auth/mfa/totp/enroll",
+            bodyData: body,
+            authenticated: true,
+            extraHeaders: securityHeaders(stepUpToken: stepUpToken)
+        )
+    }
+
+    public func activateTotp(code: String) async throws -> OGSTotpActivateResponse {
+        let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 6 else {
+            throw OGSSdkError.validation("6-digit TOTP code is required.")
+        }
+        let body = try JSONEncoder().encode(["code": trimmed])
+        return try await http.requestJSON(
+            method: "POST",
+            path: "/v1/auth/mfa/totp/activate",
+            bodyData: body,
+            authenticated: true
+        )
+    }
+
+    public func disableTotp(stepUpToken: String) async throws -> OGSTotpDisableResponse {
+        guard !stepUpToken.isEmpty else {
+            throw OGSSdkError.validation("stepUpToken is required to disable TOTP.")
+        }
+        return try await http.requestJSON(
+            method: "POST",
+            path: "/v1/auth/mfa/totp/disable",
+            bodyData: Data("{}".utf8),
+            authenticated: true,
+            extraHeaders: securityHeaders(stepUpToken: stepUpToken)
+        )
+    }
+
+    public func regenerateRecoveryCodes(stepUpToken: String) async throws -> OGSRecoveryCodesResponse {
+        guard !stepUpToken.isEmpty else {
+            throw OGSSdkError.validation("stepUpToken is required to regenerate recovery codes.")
+        }
+        return try await http.requestJSON(
+            method: "POST",
+            path: "/v1/auth/mfa/recovery-codes/regenerate",
+            bodyData: Data("{}".utf8),
+            authenticated: true,
+            extraHeaders: securityHeaders(stepUpToken: stepUpToken)
+        )
+    }
+
+    public func verifyStepUp(_ request: OGSStepUpVerifyRequest) async throws -> OGSStepUpVerifyResponse {
+        guard !request.challengeId.isEmpty else {
+            throw OGSSdkError.validation("challenge_id is required for step-up verification.")
+        }
+        let body = try JSONEncoder().encode(request)
+        return try await http.requestJSON(
+            method: "POST",
+            path: "/v1/auth/mfa/step-up/verify",
+            bodyData: body,
+            authenticated: true
+        )
+    }
+
+    public func trustDevice(
+        deviceId: String? = nil,
+        deviceName: String? = nil,
+        platform: String = "IOS",
+        trustDays: Int? = nil,
+        stepUpToken: String? = nil
+    ) async throws -> OGSTrustedDeviceSummary {
+        let resolvedId = deviceId ?? config.deviceId ?? "ios_\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16))"
+        let jwk = try trustedDeviceCrypto.getOrCreatePublicKeyJwk(deviceId: resolvedId)
+        struct Body: Encodable {
+            let device_id: String
+            let public_key_jwk: OGSEcP256PublicKeyJwk
+            let device_name: String?
+            let platform: String
+            let trust_days: Int?
+        }
+        let body = try JSONEncoder().encode(
+            Body(
+                device_id: resolvedId,
+                public_key_jwk: jwk,
+                device_name: deviceName,
+                platform: platform,
+                trust_days: trustDays
+            )
+        )
+        return try await http.requestJSON(
+            method: "POST",
+            path: "/v1/auth/devices/trust",
+            bodyData: body,
+            authenticated: true,
+            extraHeaders: securityHeaders(stepUpToken: stepUpToken)
+        )
+    }
+
+    public func listDevices() async throws -> [OGSTrustedDeviceSummary] {
+        struct Wrapper: Decodable { let devices: [OGSTrustedDeviceSummary] }
+        let res: Wrapper = try await http.requestJSON(method: "GET", path: "/v1/auth/devices", authenticated: true)
+        return res.devices
+    }
+
+    public func revokeDevice(deviceId: String, stepUpToken: String? = nil) async throws -> OGSRevokeDeviceResponse {
+        guard deviceId.count >= 8 else {
+            throw OGSSdkError.validation("device_id must be at least 8 characters.")
+        }
+        let encoded = OGSURLValidator.percentEncodePathSegment(deviceId)
+        let res: OGSRevokeDeviceResponse = try await http.requestJSON(
+            method: "DELETE",
+            path: "/v1/auth/devices/\(encoded)",
+            authenticated: true,
+            extraHeaders: securityHeaders(stepUpToken: stepUpToken)
+        )
+        trustedDeviceCrypto.deleteKey(deviceId: deviceId)
+        return res
+    }
+
+    public func signDeviceProof(nonce: String, tenantId: String? = nil, deviceId: String? = nil) throws -> String {
+        let tid = tenantId ?? config.tenantId
+        guard let did = deviceId ?? config.deviceId, !did.isEmpty else {
+            throw OGSSdkError.validation("deviceId is required to sign X-OGS-Device-Proof.")
+        }
+        let ts = sessionClock.estimatedServerUnixSec()
+        return try trustedDeviceCrypto.signDeviceProof(nonce: nonce, tenantId: tid, deviceId: did, timestampUnixSec: ts)
+    }
+
+    public func fetchCaptchaChallenge(action: String = "login", tenantId: String? = nil) async throws -> OGSAltchaChallenge {
+        try await http.requestJSON(
+            method: "GET",
+            path: "/v1/auth/captcha/challenge",
+            query: [
+                "tenant_id": tenantId ?? (config.tenantId.isEmpty ? nil : config.tenantId),
+                "action": action
+            ]
+        )
+    }
+
+    public func solveAltchaChallenge(_ challenge: OGSAltchaChallenge) throws -> (token: String, payload: OGSAltchaPayload) {
+        try OGSAltchaSolver.solve(challenge)
     }
 
     // MARK: - Passkey Registration, Login & CRUD
 
-    public func beginPasskeyRegister(label: String? = nil) async throws -> OGSPasskeyBeginResponse {
+    public func beginPasskeyRegister(label: String? = nil, stepUpToken: String? = nil) async throws -> OGSPasskeyBeginResponse {
         if let label, label.count > 64 {
             throw OGSSdkError.validation("Passkey label exceeds max length 64.")
         }
@@ -232,14 +660,16 @@ import Foundation
             method: "POST",
             path: "/v1/auth/passkey/register/begin",
             bodyData: body,
-            authenticated: true
+            authenticated: true,
+            extraHeaders: securityHeaders(stepUpToken: stepUpToken)
         )
     }
 
     public func finishPasskeyRegister(
         challengeId: String,
         credential: [String: OGSJSONValue],
-        label: String? = nil
+        label: String? = nil,
+        stepUpToken: String? = nil
     ) async throws -> OGSPasskeySummary {
         guard !challengeId.isEmpty else {
             throw OGSSdkError.validation("challenge_id is required for passkey registration.")
@@ -259,7 +689,8 @@ import Foundation
             method: "POST",
             path: "/v1/auth/passkey/register/finish",
             bodyData: body,
-            authenticated: true
+            authenticated: true,
+            extraHeaders: securityHeaders(stepUpToken: stepUpToken)
         )
     }
 
@@ -284,7 +715,9 @@ import Foundation
 
     public func finishPasskeyLogin(
         challengeId: String,
-        credential: [String: OGSJSONValue]
+        credential: [String: OGSJSONValue],
+        deviceId: String? = nil,
+        deviceProof: String? = nil
     ) async throws -> OGSSession {
         guard !challengeId.isEmpty else {
             throw OGSSdkError.validation("challenge_id is required for passkey login.")
@@ -292,21 +725,25 @@ import Foundation
         guard !config.tenantId.isEmpty else {
             throw OGSSdkError.validation("tenantId is required for passkey login.")
         }
+        let resolvedDeviceId = (deviceId?.isEmpty == false ? deviceId : nil)
+            ?? extractDeviceIdFromProof(deviceProof)
+            ?? config.deviceId
         let payload = OGSPasskeyFinishRequest(
             challengeId: challengeId,
             tenantId: config.tenantId,
             appId: config.appId,
             label: nil,
+            deviceId: resolvedDeviceId,
             credential: credential
         )
         let body = try JSONEncoder().encode(payload)
         let session: OGSSession = try await http.requestJSON(
             method: "POST",
             path: "/v1/auth/passkey/login/finish",
-            bodyData: body
+            bodyData: body,
+            extraHeaders: securityHeaders(deviceProof: deviceProof)
         )
-        sessionStore.save(session)
-        return session
+        return persistSession(session, boundDeviceId: resolvedDeviceId)
     }
 
     public func listPasskeys() async throws -> [OGSPasskeySummary] {
@@ -315,7 +752,7 @@ import Foundation
         return res.passkeys
     }
 
-    public func deletePasskey(credentialId: String) async throws -> Bool {
+    public func deletePasskey(credentialId: String, stepUpToken: String? = nil) async throws -> Bool {
         guard credentialId.count >= 8 else {
             throw OGSSdkError.validation("credential_id must be at least 8 characters.")
         }
@@ -324,7 +761,8 @@ import Foundation
         let res: Wrapper = try await http.requestJSON(
             method: "DELETE",
             path: "/v1/auth/passkeys/\(encodedId)",
-            authenticated: true
+            authenticated: true,
+            extraHeaders: securityHeaders(stepUpToken: stepUpToken)
         )
         return res.deleted
     }
@@ -638,6 +1076,7 @@ private struct OGSObjCBillingAdapterBridge: OgsBillingAdapter {
     @objc public let billing: OGSBillingClient
     @objc public let ads: OGSAdsClient
     @objc public let ota: OGSOTAClient
+    public let telemetry: OGSTelemetryClient
 
     @objc public var buildProfile: String { adapter.buildProfile }
     @objc public var allowedProviders: [String] { adapter.allowedProviders }
@@ -647,26 +1086,70 @@ private struct OGSObjCBillingAdapterBridge: OgsBillingAdapter {
         config: OGSConfig,
         adapter: OgsBillingAdapter,
         transport: OGSHttpTransport? = nil,
-        sessionStore: OGSSessionStore = OGSInMemorySessionStore(),
+        sessionStore: OGSSessionStore? = nil,
         otaStateStore: OGSOTAStateStore? = nil,
+        trustedDeviceCrypto: OGSTrustedDeviceCrypto? = nil,
         onBootRollback: (@Sendable (OGSOTARollbackEvent) -> Void)? = nil
     ) throws {
+        let resolvedSessionStore: OGSSessionStore
+        if let injectedStore = sessionStore {
+            resolvedSessionStore = injectedStore
+        } else {
+            #if canImport(Security)
+            resolvedSessionStore = OGSKeychainSessionStore(service: "com.ogsstudio.ogsdk.session.\(config.appId)")
+            #else
+            resolvedSessionStore = OGSInMemorySessionStore()
+            #endif
+        }
         let resolvedTransport = transport ?? OGSURLSessionTransport(timeoutSeconds: config.timeoutSeconds)
         let httpClient = try OGSHttpClient(
             baseUrl: config.baseUrl,
             appKey: config.appKey,
             transport: resolvedTransport,
-            sessionStore: sessionStore,
-            allowInsecureLocalhost: config.allowInsecureLocalhost
+            sessionStore: resolvedSessionStore,
+            allowInsecureLocalhost: config.allowInsecureLocalhost,
+            maxSafeRetries: config.maxSafeRetries
+        )
+        let authClient = OGSAuthClient(
+            config: config,
+            http: httpClient,
+            sessionStore: resolvedSessionStore,
+            trustedDeviceCrypto: trustedDeviceCrypto
+        )
+        let proactiveThreshold = config.proactiveRefreshThresholdSeconds
+        httpClient.configureSessionHooks(
+            onServerTime: { headerValue in
+                authClient.sessionClock.observeServerTimeHeader(headerValue)
+            },
+            ensureFreshSession: {
+                guard let rt = resolvedSessionStore.currentSession()?.refreshToken, rt.count >= 16 else {
+                    return
+                }
+                if authClient.sessionClock.isExpiringSoon(thresholdSeconds: proactiveThreshold) {
+                    _ = try await authClient.refreshToken()
+                }
+            },
+            refreshOnUnauthorized: {
+                guard let rt = resolvedSessionStore.currentSession()?.refreshToken, rt.count >= 16 else {
+                    return false
+                }
+                do {
+                    _ = try await authClient.refreshToken()
+                    return true
+                } catch {
+                    return false
+                }
+            }
         )
         self.config = config
         self.adapter = adapter
-        self.sessionStore = sessionStore
+        self.sessionStore = resolvedSessionStore
         self.http = httpClient
         self.manifest = OGSManifestClient(config: config, adapter: adapter, http: httpClient)
-        self.auth = OGSAuthClient(config: config, http: httpClient, sessionStore: sessionStore)
+        self.auth = authClient
         self.billing = OGSBillingClient(adapter: adapter, http: httpClient)
         self.ads = OGSAdsClient(http: httpClient)
+        self.telemetry = OGSTelemetryClient(appId: config.appId, buildProfile: adapter.buildProfile)
         self.ota = OGSOTAClient(
             config: config,
             adapter: adapter,
@@ -686,13 +1169,14 @@ private struct OGSObjCBillingAdapterBridge: OgsBillingAdapter {
         try self.init(config: config, adapter: bridge)
     }
 
-    /// Static factory supporting custom `otaStateStore` and `onBootRollback` injection.
+    /// Static factory supporting custom `otaStateStore`, `sessionStore`, `trustedDeviceCrypto`, and `onBootRollback` injection.
     public static func initialize(
         config: OGSConfig,
         adapter: OgsBillingAdapter,
         transport: OGSHttpTransport? = nil,
-        sessionStore: OGSSessionStore = OGSInMemorySessionStore(),
+        sessionStore: OGSSessionStore? = nil,
         otaStateStore: OGSOTAStateStore? = nil,
+        trustedDeviceCrypto: OGSTrustedDeviceCrypto? = nil,
         onBootRollback: (@Sendable (OGSOTARollbackEvent) -> Void)? = nil
     ) throws -> OGSDK {
         try OGSDK(
@@ -701,6 +1185,7 @@ private struct OGSObjCBillingAdapterBridge: OgsBillingAdapter {
             transport: transport,
             sessionStore: sessionStore,
             otaStateStore: otaStateStore,
+            trustedDeviceCrypto: trustedDeviceCrypto,
             onBootRollback: onBootRollback
         )
     }
