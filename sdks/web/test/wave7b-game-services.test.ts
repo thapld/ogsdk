@@ -908,3 +908,209 @@ test("Wave 7B Fix R1: analytics hygiene/byte-split/4xx-drop, cold-304 recovery, 
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
+
+test("Wave 8B Web SDK: logout/logoutAll clear session on 500 (preserve on 403/429), analytics NUL guard + 503/500 outage safety + poison bisect, OTA telemetry X-OGS-App-Key", async () => {
+  const otaTelemetryAppKeys: Array<string | undefined> = [];
+  const analyticsAcceptedEvents: string[] = [];
+  let analyticsMode: "normal" | "503" | "500_all" | "fail_first_n_500" = "normal";
+  let analyticsFail500Remaining = 0;
+  let analyticsRequests = 0;
+  let logoutAllStatus = 500;
+
+  const server = http.createServer((req, res) => {
+    const u = new URL(req.url ?? "/", "http://127.0.0.1");
+    const method = req.method ?? "GET";
+    let rawBody = "";
+    req.on("data", (c) => {
+      rawBody += String(c);
+    });
+    req.on("end", () => {
+      const json = (status: number, body: unknown) => {
+        res.writeHead(status, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(body));
+      };
+
+      if (u.pathname === "/v1/auth/guest" && method === "POST") {
+        return json(200, {
+          access_token: "at_w8b_web",
+          refresh_token: "rt_w8b_web",
+          token_type: "Bearer",
+          expires_in: 900,
+          openid: "ogs_w8b_web",
+        });
+      }
+      if (u.pathname === "/v1/auth/logout" && method === "POST") {
+        return json(500, { code: "INTERNAL", message: "server unreachable" });
+      }
+      if (u.pathname === "/v1/auth/logout-all" && method === "POST") {
+        const code =
+          logoutAllStatus === 403
+            ? "INVALID_STEP_UP_TOKEN"
+            : logoutAllStatus === 429
+              ? "RATE_LIMITED"
+              : "INTERNAL";
+        return json(logoutAllStatus, { code, message: "logout-all error" });
+      }
+      if (u.pathname === "/v1/analytics/events" && method === "POST") {
+        analyticsRequests += 1;
+        if (analyticsMode === "503") {
+          return json(503, { code: "UNAVAILABLE", message: "gateway 503" });
+        }
+        if (analyticsMode === "500_all") {
+          return json(500, { code: "INTERNAL", message: "full 500 outage" });
+        }
+        if (analyticsMode === "fail_first_n_500" && analyticsFail500Remaining > 0) {
+          analyticsFail500Remaining -= 1;
+          return json(500, { code: "INTERNAL", message: "transient mid-bisect 500" });
+        }
+        const parsed = JSON.parse(rawBody) as { events: Array<{ name: string; props?: Record<string, unknown> }> };
+        if (parsed.events.some((e) => e.name === "poison_500")) {
+          return json(500, { code: "INTERNAL", message: "db error on poison row" });
+        }
+        for (const ev of parsed.events) {
+          analyticsAcceptedEvents.push(ev.name);
+        }
+        return json(200, { accepted: parsed.events.length });
+      }
+      if (u.pathname === "/v1/ota/telemetry" && method === "POST") {
+        const hdr = req.headers["x-ogs-app-key"];
+        otaTelemetryAppKeys.push(typeof hdr === "string" ? hdr : undefined);
+        return json(200, { accepted: true });
+      }
+      return json(404, { code: "NOT_FOUND", message: `${method} ${u.pathname}` });
+    });
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address();
+  assert.ok(addr && typeof addr !== "string");
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    const sdk = createWebPortalMiniAppClient({
+      baseUrl,
+      appId: "my_game",
+      gameSlug: "my-game",
+      appKey: "ogs_w8b_app_key_01",
+      tenantId: "tnt_demo",
+      version: "1.2.1",
+      allowInsecureLocalhost: true,
+      maxSafeRetries: 0,
+    });
+
+    // S3-1 & Sev-3 #3: logout() clears session on 500; logoutAll() preserves session on 403/429 and clears on 500
+    await sdk.auth.loginGuest({ device_id_hash: "w8b_web_device_01" });
+    assert.notEqual(sdk.auth.getSession(), null);
+    await assert.rejects(() => sdk.auth.logout());
+    assert.equal(sdk.auth.getSession(), null, "logout() must clear local session even on 500");
+
+    await sdk.auth.loginGuest({ device_id_hash: "w8b_web_device_01" });
+    logoutAllStatus = 403;
+    await assert.rejects(() => sdk.auth.logoutAll("bad_stepup"));
+    assert.notEqual(sdk.auth.getSession(), null, "logoutAll() must preserve session on 403 step-up failure");
+
+    logoutAllStatus = 429;
+    await assert.rejects(() => sdk.auth.logoutAll("bad_stepup"));
+    assert.notEqual(sdk.auth.getSession(), null, "logoutAll() must preserve session on 429 rate limit");
+
+    logoutAllStatus = 500;
+    await assert.rejects(() => sdk.auth.logoutAll());
+    assert.equal(sdk.auth.getSession(), null, "logoutAll() must clear local session on 500");
+
+    // Re-login for analytics & OTA checks
+    await sdk.auth.loginGuest({ device_id_hash: "w8b_web_device_01" });
+
+    // S3-10: NUL byte rejected at track() before enqueueing
+    assert.equal(sdk.analytics.track("bad\u0000name"), null);
+    assert.equal(sdk.analytics.track("bad_prop_val", { note: "hello\u0000world" }), null);
+    assert.equal(sdk.analytics.track("bad_prop_key", { ["k\u0000ey"]: "val" }), null);
+    assert.equal(sdk.analytics.pendingCount(), 0);
+
+    // S2-B Case 1: 503 outage-then-recovery (4 consecutive 503 flushes -> 1 req/flush -> recovery 20/20)
+    analyticsRequests = 0;
+    analyticsMode = "503";
+    for (let i = 0; i < 20; i++) {
+      assert.notEqual(sdk.analytics.track(`outage_503_${i}`, { idx: i }), null);
+    }
+    for (let attempt = 1; attempt <= 4; attempt++) {
+      await assert.rejects(() => sdk.analytics.flush());
+      assert.equal(analyticsRequests, attempt, "503 must NEVER bisect (1 request per flush)");
+      assert.equal(sdk.analytics.pendingCount(), 20);
+    }
+    analyticsMode = "normal";
+    const rec503 = await sdk.analytics.flush();
+    assert.equal(rec503.accepted, 20);
+    assert.equal(sdk.analytics.pendingCount(), 0);
+
+    // S2-B Case 2: Full 500 outage-then-recovery (4 consecutive 500 flushes -> 0 dropped -> recovery 20/20)
+    analyticsAcceptedEvents.length = 0;
+    analyticsMode = "500_all";
+    for (let i = 0; i < 20; i++) {
+      assert.notEqual(sdk.analytics.track(`outage_500_${i}`, { idx: i }), null);
+    }
+    for (let attempt = 1; attempt <= 4; attempt++) {
+      await assert.rejects(() => sdk.analytics.flush());
+      assert.equal(sdk.analytics.pendingCount(), 20, `full 500 outage attempt ${attempt} must drop 0 events`);
+    }
+    analyticsMode = "normal";
+    const rec500 = await sdk.analytics.flush();
+    assert.equal(rec500.accepted, 20);
+    assert.equal(sdk.analytics.pendingCount(), 0);
+
+    // S2-B Case 3: Real poison 500 (20 healthy + 1 poison -> retries 2x then bisects on 3rd 500 -> 20/20 delivered, 1 poison dropped)
+    analyticsAcceptedEvents.length = 0;
+    analyticsMode = "normal";
+    for (let i = 0; i < 10; i++) {
+      assert.notEqual(sdk.analytics.track(`valid_pre_${i}`, { idx: i }), null);
+    }
+    assert.notEqual(sdk.analytics.track("poison_500", { bad: true }), null);
+    for (let i = 0; i < 10; i++) {
+      assert.notEqual(sdk.analytics.track(`valid_post_${i}`, { idx: i }), null);
+    }
+    assert.equal(sdk.analytics.pendingCount(), 21);
+
+    await assert.rejects(() => sdk.analytics.flush());
+    assert.equal(sdk.analytics.pendingCount(), 21, "1st 500 must requeue");
+    await assert.rejects(() => sdk.analytics.flush());
+    assert.equal(sdk.analytics.pendingCount(), 21, "2nd 500 must requeue");
+
+    const rescued = await sdk.analytics.flush();
+    assert.equal(rescued.accepted, 20, "3rd 500 must bisect, drop poison event, and flush all 20 valid events");
+    assert.equal(sdk.analytics.pendingCount(), 0, "analytics queue must not deadlock");
+    assert.equal(analyticsAcceptedEvents.length, 20);
+    assert.ok(!analyticsAcceptedEvents.includes("poison_500"));
+
+    // Wave 8B R2 Sev-3 #1: Mid-bisect 500 recovery (first 7 calls 500 so event 0 lands in held500Events, then 200 -> 20/20 delivered)
+    analyticsAcceptedEvents.length = 0;
+    analyticsMode = "fail_first_n_500";
+    analyticsFail500Remaining = 7;
+    for (let i = 0; i < 20; i++) {
+      assert.notEqual(sdk.analytics.track(`mid_bisect_${i}`, { idx: i }), null);
+    }
+    await assert.rejects(() => sdk.analytics.flush());
+    await assert.rejects(() => sdk.analytics.flush());
+    const midBisectRes = await sdk.analytics.flush();
+    assert.equal(midBisectRes.accepted, 20, "mid-bisect 500 recovery must retry held single events and deliver 20/20");
+    assert.equal(sdk.analytics.pendingCount(), 0);
+    assert.equal(analyticsAcceptedEvents.length, 20);
+    assert.ok(analyticsAcceptedEvents.includes("mid_bisect_0"));
+    analyticsMode = "normal";
+
+    // S3-19: POST /v1/ota/telemetry sends X-OGS-App-Key when configured
+    const telRes = await sdk.ota.reportTelemetry({
+      tenant_id: "tnt_demo",
+      app_id: "my_game",
+      platform: "web",
+      channel: "prod",
+      bundle_type: "WEB_BUNDLE_ZIP",
+      build_profile: "WEB_PORTAL_MINIAPP",
+      current_version: "1.2.1",
+      native_version: "1.2.1",
+      event: "CHECKED",
+    });
+    assert.equal(telRes.accepted, true);
+    assert.deepEqual(otaTelemetryAppKeys, ["ogs_w8b_app_key_01"]);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});

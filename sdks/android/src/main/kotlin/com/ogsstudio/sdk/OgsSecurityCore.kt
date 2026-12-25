@@ -630,8 +630,13 @@ class OgsTrustedDeviceCrypto @JvmOverloads constructor(
                 if (ks.containsAlias(alias)) {
                     ks.deleteEntry(alias)
                 }
-            } catch (_: Exception) {
-                // Ignore keystore cleanup errors outside Android runtime.
+            } catch (e: Throwable) {
+                throw OgsException(
+                    code = "DEVICE_KEYSTORE_UNAVAILABLE",
+                    message = "Android Keystore unavailable while deleting trusted device key: ${e.message ?: e::class.java.simpleName}",
+                    httpStatus = 0,
+                    cause = e
+                )
             }
         }
     }
@@ -652,8 +657,13 @@ class OgsTrustedDeviceCrypto @JvmOverloads constructor(
                     .build()
                 kpg.initialize(spec)
                 return kpg.generateKeyPair()
-            } catch (_: Throwable) {
-                // Fallback to JCA in non-Android JVM unit test environments.
+            } catch (e: Throwable) {
+                throw OgsException(
+                    code = "DEVICE_KEYSTORE_UNAVAILABLE",
+                    message = "Android Keystore unavailable while provisioning trusted device key: ${e.message ?: e::class.java.simpleName}",
+                    httpStatus = 0,
+                    cause = e
+                )
             }
         }
         return memoryPairs.computeIfAbsent(deviceId) {
@@ -668,9 +678,14 @@ class OgsTrustedDeviceCrypto @JvmOverloads constructor(
             try {
                 val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
                 val entry = ks.getEntry(aliasPrefix + deviceId, null) as? KeyStore.PrivateKeyEntry
-                if (entry != null) return entry.privateKey
-            } catch (_: Throwable) {
-                // Fallback below.
+                return entry?.privateKey
+            } catch (e: Throwable) {
+                throw OgsException(
+                    code = "DEVICE_KEYSTORE_UNAVAILABLE",
+                    message = "Android Keystore unavailable while loading trusted device key: ${e.message ?: e::class.java.simpleName}",
+                    httpStatus = 0,
+                    cause = e
+                )
             }
         }
         return memoryPairs[deviceId]?.private
@@ -838,14 +853,18 @@ class OgsTelemetryClient @JvmOverloads constructor(
 
     @JvmOverloads
     fun track(event: String, props: Map<String, Any?> = emptyMap()): OgsTelemetryEvent? {
+        if (event.indexOf('\u0000') >= 0) return null
         val clean = event.trim()
         if (!EVENT_NAME_RE.matches(clean)) return null
+        if (containsNulByte(props)) return null
+        val redacted = redactMap(props)
+        if (containsNulByte(redacted)) return null
         val entry = OgsTelemetryEvent(
             event = clean,
             timestampMs = System.currentTimeMillis(),
             appId = appId,
             buildProfile = buildProfile,
-            props = redactMap(props)
+            props = redacted
         )
         synchronized(lock) {
             if (queue.size >= maxQueueSize) {
@@ -854,6 +873,23 @@ class OgsTelemetryClient @JvmOverloads constructor(
             queue.addLast(entry)
         }
         return entry
+    }
+
+    private fun containsNulByte(value: Any?, depth: Int = 0): Boolean {
+        if (value == null || depth > 8) return false
+        return when (value) {
+            is CharSequence -> value.indexOf('\u0000') >= 0
+            is Map<*, *> -> value.entries.any { (k, v) ->
+                (k is CharSequence && k.indexOf('\u0000') >= 0) ||
+                    (k?.toString()?.indexOf('\u0000') ?: -1) >= 0 ||
+                    containsNulByte(v, depth + 1)
+            }
+            is Iterable<*> -> value.any { containsNulByte(it, depth + 1) }
+            is Array<*> -> value.any { containsNulByte(it, depth + 1) }
+            is JSONObject -> value.toString().let { it.indexOf('\u0000') >= 0 || it.contains("\\u0000") }
+            is JSONArray -> value.toString().let { it.indexOf('\u0000') >= 0 || it.contains("\\u0000") }
+            else -> value.toString().indexOf('\u0000') >= 0
+        }
     }
 
     fun pendingCount(): Int = synchronized(lock) { queue.size }

@@ -2426,7 +2426,8 @@ private struct ParsedContentRange {
         let ack: TelemetryAck = try await http.requestJSON(
             method: "POST",
             path: "/v1/ota/telemetry",
-            bodyData: body
+            bodyData: body,
+            includeAppKey: config.appKey.count >= 8
         )
         return ack.accepted
     }

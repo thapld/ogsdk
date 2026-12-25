@@ -1252,7 +1252,12 @@ class OgsOtaClient @JvmOverloads constructor(
     fun markReadyConfirmed(): Boolean = markReady().confirmed
 
     fun reportTelemetry(event: OgsOtaTelemetryEvent): Boolean {
-        val res = http.requestJson("POST", "/v1/ota/telemetry", body = event.toJson())
+        val res = http.requestJson(
+            method = "POST",
+            path = "/v1/ota/telemetry",
+            body = event.toJson(),
+            includeAppKey = config.appKey.length >= 8
+        )
         return res.optBoolean("accepted", true)
     }
 

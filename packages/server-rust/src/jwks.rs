@@ -130,7 +130,7 @@ struct RawClaims {
 }
 
 struct VerifierState {
-    keys: HashMap<String, VerifyingKey>,
+    fetched_keys: HashMap<String, VerifyingKey>,
     last_fetch_secs: Option<i64>,
     last_attempt_secs: Option<i64>,
     min_sv_by_account: HashMap<String, i64>,
@@ -145,6 +145,7 @@ pub struct JwksVerifier {
     leeway_secs: i64,
     cache_ttl_secs: i64,
     refetch_cooldown_secs: i64,
+    static_keys: HashMap<String, VerifyingKey>,
     transport: Arc<dyn HttpTransport>,
     now_secs: Arc<dyn Fn() -> i64 + Send + Sync>,
     state: RwLock<VerifierState>,
@@ -195,10 +196,11 @@ impl JwksVerifier {
             leeway_secs: cfg.leeway_secs.max(0),
             cache_ttl_secs: cfg.cache_ttl_secs.max(1),
             refetch_cooldown_secs: cfg.refetch_cooldown_secs.max(0),
+            static_keys: cfg.static_keys,
             transport,
             now_secs: now_fn,
             state: RwLock::new(VerifierState {
-                keys: cfg.static_keys,
+                fetched_keys: HashMap::new(),
                 last_fetch_secs: None,
                 last_attempt_secs: None,
                 min_sv_by_account: HashMap::new(),
@@ -301,9 +303,8 @@ impl JwksVerifier {
         }
         let now = (self.now_secs)();
         if let Ok(mut st) = self.state.write() {
-            for (k, v) in parsed {
-                st.keys.insert(k, v);
-            }
+            // Atomically replace fetched keys so signing keys removed from JWKS are immediately evicted.
+            st.fetched_keys = parsed;
             st.last_fetch_secs = Some(now);
             st.last_attempt_secs = Some(now);
         }
@@ -315,13 +316,16 @@ impl JwksVerifier {
         if clean_kid.is_empty() {
             return Err(JwksError::UnknownKid(String::new()));
         }
+        if let Some(vk) = self.static_keys.get(clean_kid) {
+            return Ok(*vk);
+        }
         let now = (self.now_secs)();
         let (cached, stale, can_attempt) = {
             let st = self
                 .state
                 .read()
                 .map_err(|_| JwksError::InvalidToken("state lock poisoned".to_string()))?;
-            let found = st.keys.get(clean_kid).copied();
+            let found = st.fetched_keys.get(clean_kid).copied();
             let is_stale = self.jwks_url.is_some()
                 && st
                     .last_fetch_secs
@@ -357,7 +361,7 @@ impl JwksVerifier {
                 .state
                 .read()
                 .map_err(|_| JwksError::InvalidToken("state lock poisoned".to_string()))?;
-            let found = st.keys.get(clean_kid).copied();
+            let found = st.fetched_keys.get(clean_kid).copied();
             let fresh = st
                 .last_fetch_secs
                 .is_some_and(|t| now2 - t < self.cache_ttl_secs);
@@ -390,7 +394,7 @@ impl JwksVerifier {
             .state
             .read()
             .map_err(|_| JwksError::InvalidToken("state lock poisoned".to_string()))?;
-        st.keys
+        st.fetched_keys
             .get(clean_kid)
             .copied()
             .ok_or_else(|| JwksError::UnknownKid(clean_kid.to_string()))
@@ -398,8 +402,10 @@ impl JwksVerifier {
 
     pub async fn verify_access_token(&self, raw_token: &str) -> Result<AccessClaims, JwksError> {
         let mut token = raw_token.trim();
-        if token.len() >= 7 && token[..7].eq_ignore_ascii_case("bearer ") {
-            token = token[7..].trim();
+        if let Some(prefix) = token.get(..7)
+            && prefix.eq_ignore_ascii_case("bearer ")
+        {
+            token = token.get(7..).unwrap_or_default().trim();
         }
         let mut parts = token.split('.');
         let (Some(hdr_b64), Some(pay_b64), Some(sig_b64), None) =

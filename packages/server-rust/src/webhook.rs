@@ -25,6 +25,8 @@ pub enum WebhookError {
     TimestampSkew,
     #[error("invalid webhook signature")]
     InvalidSignature,
+    #[error("webhook tenant_id or app_id mismatch")]
+    TenantMismatch,
     #[error("invalid webhook json payload: {0}")]
     InvalidPayload(String),
 }
@@ -46,6 +48,8 @@ pub struct WebhookVerifierConfig {
     pub key_lookup: Option<Arc<dyn PublicKeyLookup>>,
     pub hmac_secret: Option<Vec<u8>>,
     pub require_hmac: bool,
+    pub expected_tenant_id: Option<String>,
+    pub expected_app_id: Option<String>,
     pub max_skew_secs: i64,
     pub now_secs: Option<Arc<dyn Fn() -> i64 + Send + Sync>>,
 }
@@ -57,6 +61,8 @@ impl Default for WebhookVerifierConfig {
             key_lookup: None,
             hmac_secret: None,
             require_hmac: false,
+            expected_tenant_id: None,
+            expected_app_id: None,
             max_skew_secs: DEFAULT_WEBHOOK_MAX_SKEW_SECS,
             now_secs: None,
         }
@@ -81,6 +87,8 @@ pub struct WebhookVerifier {
     key_lookup: Option<Arc<dyn PublicKeyLookup>>,
     hmac_secret: Option<Vec<u8>>,
     require_hmac: bool,
+    expected_tenant_id: Option<String>,
+    expected_app_id: Option<String>,
     max_skew_secs: i64,
     now_secs: Arc<dyn Fn() -> i64 + Send + Sync>,
 }
@@ -92,6 +100,36 @@ impl WebhookVerifier {
                 "public_keys or key_lookup is required".to_string(),
             ));
         }
+        let hmac_secret = cfg.hmac_secret.filter(|s| !s.is_empty());
+        if cfg.require_hmac && hmac_secret.is_none() {
+            return Err(WebhookError::Config(
+                "require_hmac is true but hmac_secret is empty or unset".to_string(),
+            ));
+        }
+        let expected_tenant_id = match cfg.expected_tenant_id {
+            Some(raw) if !raw.is_empty() && raw.trim().is_empty() => {
+                return Err(WebhookError::Config(
+                    "expected_tenant_id must not be whitespace-only".to_string(),
+                ));
+            }
+            Some(raw) => {
+                let t = raw.trim().to_string();
+                if t.is_empty() { None } else { Some(t) }
+            }
+            None => None,
+        };
+        let expected_app_id = match cfg.expected_app_id {
+            Some(raw) if !raw.is_empty() && raw.trim().is_empty() => {
+                return Err(WebhookError::Config(
+                    "expected_app_id must not be whitespace-only".to_string(),
+                ));
+            }
+            Some(raw) => {
+                let t = raw.trim().to_string();
+                if t.is_empty() { None } else { Some(t) }
+            }
+            None => None,
+        };
         let now_fn = cfg.now_secs.unwrap_or_else(|| {
             Arc::new(|| {
                 SystemTime::now()
@@ -103,8 +141,10 @@ impl WebhookVerifier {
         Ok(Self {
             static_keys: cfg.public_keys,
             key_lookup: cfg.key_lookup,
-            hmac_secret: cfg.hmac_secret,
+            hmac_secret,
             require_hmac: cfg.require_hmac,
+            expected_tenant_id,
+            expected_app_id,
             max_skew_secs: cfg.max_skew_secs.max(1),
             now_secs: now_fn,
         })
@@ -154,23 +194,37 @@ impl WebhookVerifier {
         vk.verify(canonical.as_bytes(), &sig)
             .map_err(|_| WebhookError::InvalidSignature)?;
 
-        if let Some(secret) = &self.hmac_secret
-            && (self.require_hmac || !hmac_hdr.is_empty())
-        {
-            if hmac_hdr.is_empty() {
+        if self.require_hmac {
+            let Some(secret) = &self.hmac_secret else {
                 return Err(WebhookError::InvalidSignature);
+            };
+            verify_hmac_header(secret, &canonical, hmac_hdr)?;
+        } else if let Some(secret) = &self.hmac_secret
+            && !hmac_hdr.is_empty()
+        {
+            verify_hmac_header(secret, &canonical, hmac_hdr)?;
+        }
+
+        if self.expected_tenant_id.is_some() || self.expected_app_id.is_some() {
+            #[derive(Deserialize)]
+            struct TenantScopeCheck {
+                tenant_id: Option<String>,
+                app_id: Option<String>,
             }
-            let expected_hex = hmac_hdr
-                .strip_prefix("sha256=")
-                .or_else(|| hmac_hdr.strip_prefix("SHA256="))
-                .ok_or(WebhookError::InvalidSignature)?;
-            let provided_mac =
-                hex::decode(expected_hex).map_err(|_| WebhookError::InvalidSignature)?;
-            let mut mac =
-                HmacSha256::new_from_slice(secret).expect("HMAC accepts keys of any length");
-            mac.update(canonical.as_bytes());
-            mac.verify_slice(&provided_mac)
-                .map_err(|_| WebhookError::InvalidSignature)?;
+            let scope: TenantScopeCheck = serde_json::from_slice(raw_body)
+                .map_err(|e| WebhookError::InvalidPayload(e.to_string()))?;
+            if let Some(exp_tenant) = &self.expected_tenant_id {
+                let got = scope.tenant_id.as_deref().unwrap_or("");
+                if !constant_time_eq(got.as_bytes(), exp_tenant.as_bytes()) {
+                    return Err(WebhookError::TenantMismatch);
+                }
+            }
+            if let Some(exp_app) = &self.expected_app_id {
+                let got = scope.app_id.as_deref().unwrap_or("");
+                if !constant_time_eq(got.as_bytes(), exp_app.as_bytes()) {
+                    return Err(WebhookError::TenantMismatch);
+                }
+            }
         }
 
         Ok(())
@@ -211,6 +265,32 @@ impl WebhookVerifier {
         self.verify(headers, raw_body).await?;
         serde_json::from_slice(raw_body).map_err(|e| WebhookError::InvalidPayload(e.to_string()))
     }
+}
+
+fn verify_hmac_header(secret: &[u8], canonical: &str, hmac_hdr: &str) -> Result<(), WebhookError> {
+    if hmac_hdr.is_empty() {
+        return Err(WebhookError::InvalidSignature);
+    }
+    let expected_hex = hmac_hdr
+        .strip_prefix("sha256=")
+        .or_else(|| hmac_hdr.strip_prefix("SHA256="))
+        .ok_or(WebhookError::InvalidSignature)?;
+    let provided_mac = hex::decode(expected_hex).map_err(|_| WebhookError::InvalidSignature)?;
+    let mut mac = HmacSha256::new_from_slice(secret).expect("HMAC accepts keys of any length");
+    mac.update(canonical.as_bytes());
+    mac.verify_slice(&provided_mac)
+        .map_err(|_| WebhookError::InvalidSignature)
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 fn get_header<'a>(headers: &'a HashMap<String, String>, name_lower: &str) -> &'a str {

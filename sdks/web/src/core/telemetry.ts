@@ -15,6 +15,31 @@ const BEARER_OR_JWT_VALUE_PATTERN =
 
 const PHONE_E164_VALUE_PATTERN = /^\+[1-9][0-9]{6,14}$/;
 
+function containsNulByte(value: unknown, depth = 0): boolean {
+  if (depth > 8 || value === null || value === undefined) {
+    return false;
+  }
+  if (typeof value === "string") {
+    return value.indexOf("\0") !== -1;
+  }
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      if (containsNulByte(value[i], depth + 1)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (typeof value === "object") {
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (k.indexOf("\0") !== -1 || containsNulByte(v, depth + 1)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 /**
  * Recursively scrubs PII, secrets, bearer/JWT tokens, OTPs, and E.164 phone numbers
  * before any telemetry or error hook emits data.
@@ -81,11 +106,25 @@ export class OgsTelemetryClient {
     if (!this.enabled) {
       return null;
     }
+    if (event.indexOf("\0") !== -1) {
+      return null;
+    }
     const cleanName = event.trim();
     if (!EVENT_NAME_PATTERN.test(cleanName)) {
       return null;
     }
+    if (props && containsNulByte(props)) {
+      return null;
+    }
     const redactedProps = (props ? redactTelemetryValue(props) : {}) as Record<string, unknown>;
+    try {
+      const serialized = JSON.stringify(redactedProps);
+      if (serialized.indexOf("\0") !== -1 || serialized.indexOf("\\u0000") !== -1) {
+        return null;
+      }
+    } catch {
+      return null;
+    }
     const entry: OgsTelemetryEvent = {
       event: cleanName,
       timestamp_ms: Date.now(),

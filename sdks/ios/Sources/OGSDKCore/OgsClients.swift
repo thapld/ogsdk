@@ -242,6 +242,7 @@ import Foundation
     public let sessionClock: OGSMonotonicSessionClock
     public let refreshCoordinator: OGSTokenRefreshCoordinator
     public let trustedDeviceCrypto: OGSTrustedDeviceCrypto
+    private let onKeychainError: (@Sendable (OGSSdkError) -> Void)?
 
     public init(
         config: OGSConfig,
@@ -249,7 +250,8 @@ import Foundation
         sessionStore: OGSSessionStore,
         sessionClock: OGSMonotonicSessionClock? = nil,
         refreshCoordinator: OGSTokenRefreshCoordinator = OGSTokenRefreshCoordinator(),
-        trustedDeviceCrypto: OGSTrustedDeviceCrypto? = nil
+        trustedDeviceCrypto: OGSTrustedDeviceCrypto? = nil,
+        onKeychainError: (@Sendable (OGSSdkError) -> Void)? = nil
     ) {
         self.config = config
         self.http = http
@@ -259,6 +261,7 @@ import Foundation
         )
         self.refreshCoordinator = refreshCoordinator
         self.trustedDeviceCrypto = trustedDeviceCrypto ?? config.trustedDeviceCrypto ?? OGSTrustedDeviceCrypto(useKeychain: true)
+        self.onKeychainError = onKeychainError
         super.init()
     }
 
@@ -458,6 +461,10 @@ import Foundation
         let current = sessionStore.currentSession()
         let rt = refreshTokenOverride ?? current?.refreshToken
         let body: Data? = rt != nil ? try JSONEncoder().encode(["refresh_token": rt!]) : nil
+        defer {
+            sessionStore.clear()
+            sessionClock.clearSession()
+        }
         let res: OGSLogoutResponse = try await http.requestJSON(
             method: "POST",
             path: "/v1/auth/logout",
@@ -465,22 +472,37 @@ import Foundation
             authenticated: current != nil,
             skipAutoRefresh: true
         )
-        sessionStore.clear()
-        sessionClock.clearSession()
         return res
     }
 
     public func logoutAll(stepUpToken: String? = nil) async throws -> OGSLogoutAllResponse {
-        let res: OGSLogoutAllResponse = try await http.requestJSON(
-            method: "POST",
-            path: "/v1/auth/logout-all",
-            bodyData: Data("{}".utf8),
-            authenticated: true,
-            extraHeaders: securityHeaders(stepUpToken: stepUpToken)
-        )
-        sessionStore.clear()
-        sessionClock.clearSession()
-        return res
+        var keepSessionForStepUpRetry = false
+        defer {
+            if !keepSessionForStepUpRetry {
+                sessionStore.clear()
+                sessionClock.clearSession()
+            }
+        }
+        do {
+            let res: OGSLogoutAllResponse = try await http.requestJSON(
+                method: "POST",
+                path: "/v1/auth/logout-all",
+                bodyData: Data("{}".utf8),
+                authenticated: true,
+                extraHeaders: securityHeaders(stepUpToken: stepUpToken)
+            )
+            return res
+        } catch let err as OGSSdkError {
+            switch err {
+            case .stepUpRequired, .captchaRequired:
+                keepSessionForStepUpRetry = true
+            case .api(let payload) where payload.httpStatus == 403 || payload.httpStatus == 428 || payload.httpStatus == 429:
+                keepSessionForStepUpRetry = true
+            default:
+                break
+            }
+            throw err
+        }
     }
 
     public func deleteAccount(reason: String? = nil, stepUpToken: String? = nil) async throws -> OGSAccountDeleteResponse {
@@ -620,7 +642,14 @@ import Foundation
             authenticated: true,
             extraHeaders: securityHeaders(stepUpToken: stepUpToken)
         )
-        trustedDeviceCrypto.deleteKey(deviceId: deviceId)
+        do {
+            try trustedDeviceCrypto.deleteKeyThrowing(deviceId: deviceId)
+        } catch let err as OGSSdkError {
+            // Server-side revocation already succeeded; surface Keychain cleanup error without masking success.
+            onKeychainError?(err)
+        } catch {
+            onKeychainError?(OGSSdkError.validation("DEVICE_KEYCHAIN_UNAVAILABLE: \(error.localizedDescription)"))
+        }
         return res
     }
 
@@ -1106,12 +1135,18 @@ private struct OGSObjCBillingAdapterBridge: OgsBillingAdapter {
         trustedDeviceCrypto: OGSTrustedDeviceCrypto? = nil,
         onBootRollback: (@Sendable (OGSOTARollbackEvent) -> Void)? = nil
     ) throws {
+        let telemetryClient = OGSTelemetryClient(appId: config.appId, buildProfile: adapter.buildProfile)
         let resolvedSessionStore: OGSSessionStore
         if let injectedStore = sessionStore {
             resolvedSessionStore = injectedStore
         } else {
             #if canImport(Security)
-            resolvedSessionStore = OGSKeychainSessionStore(service: "com.ogsstudio.ogsdk.session.\(config.appId)")
+            resolvedSessionStore = OGSKeychainSessionStore(
+                service: "com.ogsstudio.ogsdk.session.\(config.appId)",
+                onKeychainError: { err in
+                    telemetryClient.reportError(err, context: ["component": .string("keychain_session_store")])
+                }
+            )
             #else
             resolvedSessionStore = OGSInMemorySessionStore()
             #endif
@@ -1129,7 +1164,13 @@ private struct OGSObjCBillingAdapterBridge: OgsBillingAdapter {
             config: config,
             http: httpClient,
             sessionStore: resolvedSessionStore,
-            trustedDeviceCrypto: trustedDeviceCrypto
+            trustedDeviceCrypto: trustedDeviceCrypto,
+            onKeychainError: { err in
+                telemetryClient.reportError(
+                    err,
+                    context: ["component": .string("trusted_device_keychain"), "action": .string("revoke_device")]
+                )
+            }
         )
         let proactiveThreshold = config.proactiveRefreshThresholdSeconds
         httpClient.configureSessionHooks(
@@ -1158,7 +1199,6 @@ private struct OGSObjCBillingAdapterBridge: OgsBillingAdapter {
         )
         let manifestClient = OGSManifestClient(config: config, adapter: adapter, http: httpClient)
         let billingClient = OGSBillingClient(adapter: adapter, http: httpClient)
-        let telemetryClient = OGSTelemetryClient(appId: config.appId, buildProfile: adapter.buildProfile)
 
         self.initConfig = config
         self.config = OGSConfigClient(initConfig: config, manifest: manifestClient)

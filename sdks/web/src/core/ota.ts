@@ -2284,6 +2284,7 @@ export class OgsOtaClient {
     return this.config.transport.requestJson<{ readonly accepted: boolean }>({
       method: "POST",
       path: "/v1/ota/telemetry",
+      includeAppKey: this.config.transport.hasAppKey(),
       body: event,
     });
   }

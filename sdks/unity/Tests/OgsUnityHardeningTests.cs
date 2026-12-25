@@ -929,6 +929,35 @@ namespace OgsStudio.Sdk.Tests
             AssertTrue(mail.settlement_state == "SETTLED", "OgsMailMessage must parse settlement_state");
         }
 
+        public static void TestWave8BAnalyticsNulGuardRejectsBeforeEnqueueing()
+        {
+            var opts = CreateOptions();
+            opts.AppId = "my_game";
+            opts.GameSlug = "my-game";
+            var bridge = new OgsEditorMockBridge();
+            var client = new OgsClient(
+                opts,
+                new TestStoreSafeProfile(),
+                bridge,
+                new InMemoryOtaStateStore());
+
+            // S3-10: NUL bytes in event name, prop keys, or prop values MUST be rejected at Track() before enqueueing
+            AssertTrue(client.Analytics.Track("bad\0name") == null, "NUL in event name must be rejected");
+            AssertTrue(
+                client.Analytics.Track("bad_val", new Dictionary<string, object> { ["msg"] = "hello\0world" }) == null,
+                "NUL in prop value must be rejected");
+            AssertTrue(
+                client.Analytics.Track("bad_key", new Dictionary<string, object> { ["k\0ey"] = "ok" }) == null,
+                "NUL in prop key must be rejected");
+            AssertTrue(client.Telemetry.PendingCount == 0, "Rejected NUL events must never be enqueued");
+
+            // Valid event still enqueues and flushes cleanly
+            var okEv = client.Analytics.Track("valid_w8b", new Dictionary<string, object> { ["score"] = 42 });
+            AssertTrue(okEv != null && client.Telemetry.PendingCount == 1, "Valid event must enqueue cleanly");
+            var flushRes = client.Analytics.FlushAsync().GetAwaiter().GetResult();
+            AssertTrue(flushRes.accepted == 1, "Valid event must flush cleanly after NUL rejections");
+        }
+
         public static int RunAll()
         {
             var suites = new (string Name, Action Fn)[]
@@ -940,7 +969,8 @@ namespace OgsStudio.Sdk.Tests
                 ("Finding #8: Scoped pointer_version Across Channel & Bundle Types", TestFinding8ScopedPointerVersionsAcrossBundleTypes),
                 ("Findings #11/#12/#15/#16: Off-Thread Native Bridge + Main-Thread Continuation, MarkReady=false, AllowInsecureLocalhost, SemVer & itunes.apple.com", TestFindings11_12_15_16AsyncMarkReadyLocalhostSemverAndItunes),
                 ("Wave 7B: All 14 Ergonomic Namespaces & 409 OgsSaveConflictException on EditorMockBridge", TestWave7BAll14NamespacesWithEditorMockBridge),
-                ("Wave 7B Fix R1: Track/FlushAsync Ordering, >2^53 Saves, EditorMockBridge CAS & Mail settlement_state", TestWave7BFixRound1TrackFlushOrderingEditorMockCasAndMailSettlementState)
+                ("Wave 7B Fix R1: Track/FlushAsync Ordering, >2^53 Saves, EditorMockBridge CAS & Mail settlement_state", TestWave7BFixRound1TrackFlushOrderingEditorMockCasAndMailSettlementState),
+                ("Wave 8B: Analytics NUL Guard Rejects Before Enqueueing", TestWave8BAnalyticsNulGuardRejectsBeforeEnqueueing)
             };
 
             int passed = 0;

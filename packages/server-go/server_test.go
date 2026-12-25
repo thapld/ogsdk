@@ -505,3 +505,158 @@ func TestJWKSVerifierDetachesSingleFlightFromCanceledFirstCaller(t *testing.T) {
 		t.Fatalf("expected exactly 1 JWKS fetch, got %d", hits.Load())
 	}
 }
+
+func TestJWKSVerifierEvictsRemovedKeysPreservingStaticKeys(t *testing.T) {
+	pub1, priv1, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub2, priv2, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubStatic, privStatic, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var rotatedOut atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var keys []map[string]string
+		if !rotatedOut.Load() {
+			keys = []map[string]string{{
+				"kty": "OKP", "crv": "Ed25519", "alg": "EdDSA", "use": "sig",
+				"kid": "k1", "x": base64.RawURLEncoding.EncodeToString(pub1),
+			}}
+		} else {
+			keys = []map[string]string{{
+				"kty": "OKP", "crv": "Ed25519", "alg": "EdDSA", "use": "sig",
+				"kid": "k2", "x": base64.RawURLEncoding.EncodeToString(pub2),
+			}}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"keys": keys})
+	}))
+	defer srv.Close()
+
+	now := time.Unix(1766500000, 0).UTC()
+	verifier, err := NewJWKSVerifier(JWKSVerifierConfig{
+		JWKSURL:         srv.URL + "/.well-known/jwks.json",
+		ExpectedAud:     "ogs-games",
+		ExpectedTenant:  "tnt_demo",
+		RefetchCooldown: time.Millisecond,
+		StaticKeys:      map[string]ed25519.PublicKey{"k-static": pubStatic},
+		Now:             func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	makeTok := func(priv ed25519.PrivateKey, kid string) string {
+		return signTestJWT(t, priv, kid, "at+jwt", map[string]any{
+			"iss": DefaultIssuer, "aud": []string{"ogs-games"}, "sub": "ogs_evict_1",
+			"tenant_id": "tnt_demo", "app_id": "demo", "role": "PLAYER", "sv": 1,
+			"iat": now.Unix(), "exp": now.Add(15 * time.Minute).Unix(),
+		})
+	}
+	tok1 := makeTok(priv1, "k1")
+	tok2 := makeTok(priv2, "k2")
+	tokStatic := makeTok(privStatic, "k-static")
+
+	if _, err := verifier.VerifyAccessToken(context.Background(), tok1); err != nil {
+		t.Fatalf("expected k1 token to verify before rotation, got %v", err)
+	}
+	if _, err := verifier.VerifyAccessToken(context.Background(), tokStatic); err != nil {
+		t.Fatalf("expected static key token to verify, got %v", err)
+	}
+
+	// Rotate JWKS to {k2} only (evicting k1) and refresh
+	rotatedOut.Store(true)
+	now = now.Add(time.Second)
+	if err := verifier.RefreshJWKS(context.Background()); err != nil {
+		t.Fatalf("expected RefreshJWKS to succeed, got %v", err)
+	}
+
+	// k1 MUST be rejected even though exp is still valid
+	if _, err := verifier.VerifyAccessToken(context.Background(), tok1); !errors.Is(err, ErrUnknownKeyID) {
+		t.Fatalf("expected ErrUnknownKeyID for removed key k1, got %v", err)
+	}
+	// k2 MUST succeed
+	if _, err := verifier.VerifyAccessToken(context.Background(), tok2); err != nil {
+		t.Fatalf("expected k2 token to verify after rotation, got %v", err)
+	}
+	// explicit static key MUST still succeed
+	if _, err := verifier.VerifyAccessToken(context.Background(), tokStatic); err != nil {
+		t.Fatalf("expected static key token to survive rotation, got %v", err)
+	}
+}
+
+func TestWebhookVerifierRequireHMACFailClosedAndTenantBinding(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// RequireHMAC=true without secret MUST fail closed
+	if _, err := NewWebhookVerifier(WebhookVerifierConfig{
+		PublicKeys:  map[string]ed25519.PublicKey{"k1": pub},
+		RequireHMAC: true,
+	}); err == nil {
+		t.Fatal("expected error when RequireHMAC is true and HMACSecret is empty")
+	}
+
+	// Whitespace-only ExpectedTenantID / ExpectedAppID MUST fail closed as config error
+	if _, err := NewWebhookVerifier(WebhookVerifierConfig{
+		PublicKeys:       map[string]ed25519.PublicKey{"k1": pub},
+		ExpectedTenantID: "   ",
+	}); err == nil {
+		t.Fatal("expected error for whitespace-only ExpectedTenantID")
+	}
+	if _, err := NewWebhookVerifier(WebhookVerifierConfig{
+		PublicKeys:    map[string]ed25519.PublicKey{"k1": pub},
+		ExpectedAppID: "\t ",
+	}); err == nil {
+		t.Fatal("expected error for whitespace-only ExpectedAppID")
+	}
+
+	now := time.Unix(1766470100, 0).UTC()
+	verifier, err := NewWebhookVerifier(WebhookVerifierConfig{
+		PublicKeys:       map[string]ed25519.PublicKey{"k1": pub},
+		ExpectedTenantID: "tnt_alpha",
+		ExpectedAppID:    "app_alpha",
+		Now:              func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	signHeaders := func(eventID string, body []byte) http.Header {
+		ts := "1766470090"
+		msg := CanonicalWebhookMessage(ts, eventID, body)
+		sig := ed25519.Sign(priv, []byte(msg))
+		h := http.Header{}
+		h.Set(HeaderTimestamp, ts)
+		h.Set(HeaderEventID, eventID)
+		h.Set(HeaderKeyID, "k1")
+		h.Set(HeaderSignatureEd25519, base64.RawURLEncoding.EncodeToString(sig))
+		return h
+	}
+
+	// Validly signed event for tenant_alpha / app_alpha succeeds
+	okBody := []byte(`{"event_id":"evt_ok","event_type":"SESSION_REVOKED","tenant_id":"tnt_alpha","app_id":"app_alpha","openid":"ogs_1","session_version":2,"reason":"logout","revoked_at":"2026-12-25T00:00:00Z"}`)
+	if _, err := verifier.VerifySessionRevoked(context.Background(), signHeaders("evt_ok", okBody), okBody); err != nil {
+		t.Fatalf("expected matching tenant/app event to verify, got %v", err)
+	}
+
+	// Validly signed event for another tenant MUST be rejected
+	otherTenantBody := []byte(`{"event_id":"evt_other_t","event_type":"SESSION_REVOKED","tenant_id":"tnt_beta","app_id":"app_alpha","openid":"ogs_1","session_version":2,"reason":"logout","revoked_at":"2026-12-25T00:00:00Z"}`)
+	if _, err := verifier.VerifySessionRevoked(context.Background(), signHeaders("evt_other_t", otherTenantBody), otherTenantBody); !errors.Is(err, ErrWebhookTenantMismatch) {
+		t.Fatalf("expected ErrWebhookTenantMismatch for cross-tenant event, got %v", err)
+	}
+
+	// Validly signed event for another app MUST be rejected
+	otherAppBody := []byte(`{"event_id":"evt_other_a","event_type":"SESSION_REVOKED","tenant_id":"tnt_alpha","app_id":"app_beta","openid":"ogs_1","session_version":2,"reason":"logout","revoked_at":"2026-12-25T00:00:00Z"}`)
+	if _, err := verifier.VerifySessionRevoked(context.Background(), signHeaders("evt_other_a", otherAppBody), otherAppBody); !errors.Is(err, ErrWebhookTenantMismatch) {
+		t.Fatalf("expected ErrWebhookTenantMismatch for cross-app event, got %v", err)
+	}
+}

@@ -216,7 +216,8 @@ class OgsAuthClient @JvmOverloads constructor(
         config.monotonicNowMs ?: { OgsMonotonicSessionClock.defaultMonotonicMs() }
     ),
     val refreshLock: OgsSingleFlightRefreshLock = OgsSingleFlightRefreshLock(),
-    val trustedDeviceCrypto: OgsTrustedDeviceCrypto = OgsTrustedDeviceCrypto()
+    val trustedDeviceCrypto: OgsTrustedDeviceCrypto = OgsTrustedDeviceCrypto(),
+    private val onKeystoreError: ((Throwable) -> Unit)? = null
 ) {
     private fun persistSession(session: OgsSession, boundDeviceId: String? = null): OgsSession {
         val resolvedDeviceId = boundDeviceId?.takeIf { it.isNotBlank() } ?: session.deviceId
@@ -383,34 +384,50 @@ class OgsAuthClient @JvmOverloads constructor(
         val current = sessionStore.get()
         val rt = refreshTokenOverride ?: current?.refreshToken
         val body = JSONObject().apply { rt?.let { put("refresh_token", it) } }
-        val json = http.requestJson(
-            method = "POST",
-            path = "/v1/auth/logout",
-            body = body,
-            authenticated = current != null,
-            skipAutoRefresh = true
-        )
-        sessionStore.clear()
-        sessionClock.clearSession()
-        return json.optBoolean("revoked", true)
+        return try {
+            val json = http.requestJson(
+                method = "POST",
+                path = "/v1/auth/logout",
+                body = body,
+                authenticated = current != null,
+                skipAutoRefresh = true
+            )
+            json.optBoolean("revoked", true)
+        } finally {
+            sessionStore.clear()
+            sessionClock.clearSession()
+        }
     }
 
     @JvmOverloads
     fun logoutAll(stepUpToken: String? = null): OgsLogoutAllResult {
-        val json = http.requestJson(
-            method = "POST",
-            path = "/v1/auth/logout-all",
-            body = JSONObject(),
-            authenticated = true,
-            extraHeaders = securityHeaders(stepUpToken = stepUpToken)
-        )
-        sessionStore.clear()
-        sessionClock.clearSession()
-        return OgsLogoutAllResult(
-            revoked = json.optBoolean("revoked", true),
-            revokedSessions = json.optInt("revoked_sessions", 0),
-            sessionVersion = json.optLong("session_version", 0L)
-        )
+        var keepSessionForStepUpRetry = false
+        try {
+            val json = http.requestJson(
+                method = "POST",
+                path = "/v1/auth/logout-all",
+                body = JSONObject(),
+                authenticated = true,
+                extraHeaders = securityHeaders(stepUpToken = stepUpToken)
+            )
+            return OgsLogoutAllResult(
+                revoked = json.optBoolean("revoked", true),
+                revokedSessions = json.optInt("revoked_sessions", 0),
+                sessionVersion = json.optLong("session_version", 0L)
+            )
+        } catch (e: Throwable) {
+            if (e is OgsStepUpRequiredException ||
+                (e is OgsException && (e.httpStatus == 403 || e.httpStatus == 428 || e.httpStatus == 429))
+            ) {
+                keepSessionForStepUpRetry = true
+            }
+            throw e
+        } finally {
+            if (!keepSessionForStepUpRetry) {
+                sessionStore.clear()
+                sessionClock.clearSession()
+            }
+        }
     }
 
     @JvmOverloads
@@ -584,7 +601,12 @@ class OgsAuthClient @JvmOverloads constructor(
             authenticated = true,
             extraHeaders = securityHeaders(stepUpToken = stepUpToken)
         )
-        trustedDeviceCrypto.deleteKey(deviceId)
+        try {
+            trustedDeviceCrypto.deleteKey(deviceId)
+        } catch (e: Throwable) {
+            // Server-side revocation already succeeded; surface local Keystore cleanup error without masking success.
+            onKeystoreError?.invoke(e)
+        }
         return OgsRevokeDeviceResult(
             revoked = json.optBoolean("revoked", true),
             revokedSessions = json.optInt("revoked_sessions", 0)
@@ -890,12 +912,19 @@ class OgsSdk @JvmOverloads constructor(
     )
     private val resolvedConfigCacheStore: OgsConfigCacheStore? =
         initConfig.configCacheStore ?: context?.let { SharedPreferencesConfigCacheStore(it) }
+    val telemetry: OgsTelemetryClient = OgsTelemetryClient(initConfig.appId, billingBridge.buildProfile())
     val manifest: OgsManifestClient = OgsManifestClient(initConfig, billingBridge, http, resolvedConfigCacheStore)
-    val auth: OgsAuthClient = OgsAuthClient(initConfig, http, this.sessionStore)
+    val auth: OgsAuthClient = OgsAuthClient(
+        config = initConfig,
+        http = http,
+        sessionStore = this.sessionStore,
+        onKeystoreError = { err ->
+            telemetry.reportError(err, mapOf("component" to "trusted_device_keystore", "action" to "revoke_device"))
+        }
+    )
     val billing: OgsBillingClient = OgsBillingClient(billingBridge, http)
     val iap: OgsBillingClient = billing
     val ads: OgsAdsClient = OgsAdsClient(http)
-    val telemetry: OgsTelemetryClient = OgsTelemetryClient(initConfig.appId, billingBridge.buildProfile())
 
     // Wave 7B: All 14 ergonomic Game Services namespaces
     val players: OgsPlayersClient = OgsPlayersClient(http, auth)

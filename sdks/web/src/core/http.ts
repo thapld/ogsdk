@@ -78,6 +78,10 @@ export class OgsHttpTransport {
     this.refreshOnUnauthorized = config.refreshOnUnauthorized;
   }
 
+  hasAppKey(): boolean {
+    return Boolean(this.appKey && this.appKey.length >= 8);
+  }
+
   buildUrl(path: string, query?: Readonly<Record<string, string | undefined>>): string {
     const url = new URL(`${this.baseUrl}${path}`);
     if (query) {

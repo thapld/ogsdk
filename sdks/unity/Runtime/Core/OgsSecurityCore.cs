@@ -449,9 +449,13 @@ namespace OgsStudio.Sdk
 
         public OgsTelemetryEvent Track(string eventName, Dictionary<string, object> props = null)
         {
-            if (string.IsNullOrWhiteSpace(eventName)) return null;
+            if (string.IsNullOrWhiteSpace(eventName) || eventName.IndexOf('\0') >= 0) return null;
             string clean = eventName.Trim();
             if (!EventNameRegex.IsMatch(clean)) return null;
+            if (props != null && ContainsNulByte(props, 0)) return null;
+
+            var redacted = RedactDictionary(props);
+            if (ContainsNulByte(redacted, 0)) return null;
 
             var entry = new OgsTelemetryEvent
             {
@@ -459,7 +463,7 @@ namespace OgsStudio.Sdk
                 timestamp_ms = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
                 app_id = _appId,
                 build_profile = _buildProfile,
-                props = RedactDictionary(props)
+                props = redacted
             };
             lock (_lock)
             {
@@ -470,6 +474,49 @@ namespace OgsStudio.Sdk
                 _queue.Enqueue(entry);
             }
             return entry;
+        }
+
+        private static bool ContainsNulByte(object value, int depth)
+        {
+            if (value == null || depth > 8) return false;
+            var s = value as string;
+            if (s != null) return s.IndexOf('\0') >= 0;
+            var dict = value as IDictionary<string, object>;
+            if (dict != null)
+            {
+                foreach (var kv in dict)
+                {
+                    if ((kv.Key != null && kv.Key.IndexOf('\0') >= 0) || ContainsNulByte(kv.Value, depth + 1))
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            var rawDict = value as System.Collections.IDictionary;
+            if (rawDict != null)
+            {
+                foreach (System.Collections.DictionaryEntry entry in rawDict)
+                {
+                    string keyStr = entry.Key != null ? entry.Key.ToString() : null;
+                    if ((keyStr != null && keyStr.IndexOf('\0') >= 0) || ContainsNulByte(entry.Value, depth + 1))
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            var list = value as System.Collections.IEnumerable;
+            if (list != null)
+            {
+                foreach (var item in list)
+                {
+                    if (ContainsNulByte(item, depth + 1)) return true;
+                }
+                return false;
+            }
+            string asStr = value.ToString();
+            return asStr != null && asStr.IndexOf('\0') >= 0;
         }
 
         public int PendingCount

@@ -402,7 +402,8 @@ public enum OGSSdkError: Error, Sendable, Equatable, LocalizedError {
         case .validation(let msg):
             if let colon = msg.firstIndex(of: ":") {
                 let prefix = String(msg[..<colon])
-                if prefix.hasPrefix("OTA_") && prefix.allSatisfy({ $0.isUppercase || $0.isNumber || $0 == "_" }) {
+                if (prefix.hasPrefix("OTA_") || prefix.hasPrefix("DEVICE_KEYCHAIN_") || prefix.hasPrefix("KEYCHAIN_"))
+                    && prefix.allSatisfy({ $0.isUppercase || $0.isNumber || $0 == "_" }) {
                     return prefix
                 }
             }

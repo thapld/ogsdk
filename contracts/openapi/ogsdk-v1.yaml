@@ -9,7 +9,7 @@ info:
     (3) Billing/IAP/Dynamic Checkout Sheet/Orders/Subscriptions,
     (4) Rewarded Ads SSV (GET & POST callbacks, AdMob priority #1),
     (5) SMS OTP (send & verify) + Telegram Hub,
-    (6) OGS OTA & Multi-Engine Hot Update Core (GET /v1/ota/manifest snake_case, GET /api/v1/mobile/ota/manifest Legacy Mobile camelCase compat, POST /v1/ota/telemetry).
+    (6) OGS OTA & Multi-Engine Hot Update Core (GET /v1/ota/manifest snake_case, GET /api/v1/mobile/ota/manifest mobile camelCase compat, POST /v1/ota/telemetry).
     All monetary values are strictly decimal strings (never JSON numbers).
 servers:
   - url: https://ogs.your-domain.com
@@ -131,6 +131,33 @@ paths:
       responses:
         '200':
           description: EdDSA JWKS document
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [keys]
+                properties:
+                  keys:
+                    type: array
+                    items:
+                      type: object
+                      required: [kty, crv, alg, use, kid, x]
+                      properties:
+                        kty: { type: string, enum: [OKP] }
+                        crv: { type: string, enum: [Ed25519] }
+                        alg: { type: string, enum: [EdDSA] }
+                        use: { type: string, enum: [sig] }
+                        kid: { type: string }
+                        x: { type: string }
+
+  /.well-known/ogs-outbox-jwks.json:
+    get:
+      tags: [Identity]
+      operationId: getOutboxJWKS
+      summary: Public Ed25519 (EdDSA) JWKS exclusively for S2S Outbox webhook signature verification (strictly separate from identity /.well-known/jwks.json)
+      responses:
+        '200':
+          description: Dedicated Outbox EdDSA JWKS document (kid matches X-OGS-Key-Id)
           content:
             application/json:
               schema:
@@ -710,6 +737,30 @@ paths:
                 properties:
                   recorded: { type: boolean }
 
+  /v1/player/roles:
+    get:
+      tags: [PlayerRoles]
+      operationId: listPlayerRoles
+      summary: List multi-server player role snapshots for the authenticated player
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: server_id
+          in: query
+          required: false
+          schema: { type: string }
+      responses:
+        '200':
+          description: Player role snapshots
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [roles]
+                properties:
+                  roles:
+                    type: array
+                    items: { $ref: '#/components/schemas/PlayerRoleReport' }
+
   /v1/billing/checkout-sheet:
     post:
       tags: [Billing]
@@ -839,6 +890,28 @@ paths:
       responses:
         '200':
           description: RTDN accepted
+
+  /v1/billing/webhooks/stripe:
+    post:
+      tags: [Billing]
+      operationId: webhookStripe
+      summary: Receive signed Stripe webhook notifications (WEB_PORTAL_MINIAPP profile only)
+      parameters:
+        - name: Stripe-Signature
+          in: header
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '200':
+          description: Stripe webhook accepted
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
 
   /v1/ads/intents:
     post:
@@ -1023,6 +1096,36 @@ paths:
                   dispatch_id: { type: string }
                   cooldown_sec: { type: integer }
 
+  /v1/messaging/telegram/webhooks/player/{tenant_id}/{app_id}:
+    post:
+      tags: [Messaging]
+      operationId: webhookTelegramPlayerBot
+      summary: Receive Telegram Player Bot webhook updates verified via X-Telegram-Bot-Api-Secret-Token
+      parameters:
+        - name: tenant_id
+          in: path
+          required: true
+          schema: { type: string }
+        - name: app_id
+          in: path
+          required: true
+          schema: { type: string }
+        - name: X-Telegram-Bot-Api-Secret-Token
+          in: header
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '200':
+          description: Webhook update acknowledged
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+
   /v1/ota/manifest:
     get:
       tags: [OTA]
@@ -1105,7 +1208,7 @@ paths:
     get:
       tags: [OTA]
       operationId: getMobileOTAManifestCompat
-      summary: Legacy Mobile (com.ogs.demo) backward-compatible camelCase OTA manifest endpoint (1:1 with live Capacitor app)
+      summary: Mobile backward-compatible camelCase OTA manifest endpoint for existing Capacitor/hybrid apps
       parameters:
         - name: platform
           in: query
@@ -1126,14 +1229,14 @@ paths:
         - name: appId
           in: query
           required: false
-          schema: { type: string, default: com.ogs.demo }
+          schema: { type: string, default: com.ogs.mobile }
         - name: deviceId
           in: query
           required: false
           schema: { type: string, maxLength: 128 }
       responses:
         '200':
-          description: Active Legacy Mobile camelCase manifest (or forceStoreUpdate directive)
+          description: Active mobile camelCase OTA manifest (or forceStoreUpdate directive)
           headers:
             Cache-Control:
               schema: { type: string, enum: [no-store] }
@@ -1153,6 +1256,12 @@ paths:
       tags: [OTA]
       operationId: reportOTATelemetry
       summary: Report OGSDK.ota lifecycle telemetry (download, verify, apply, markReady, 10s watchdog auto-rollback) without PII
+      parameters:
+        - name: X-OGS-App-Key
+          in: header
+          required: false
+          description: Optional app key; when supplied, strictly verified against (tenant_id, app_id) (401/403 on mismatch). Keyless v1.2.0 clients remain supported under IP rate-limiting.
+          schema: { type: string }
       requestBody:
         required: true
         content:
@@ -1169,6 +1278,12 @@ paths:
                 properties:
                   accepted: { type: boolean }
         '400':
+          $ref: '#/components/responses/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/UnauthorizedProblemResponse'
+        '403':
+          $ref: '#/components/responses/ErrorResponse'
+        '429':
           $ref: '#/components/responses/ErrorResponse'
 
   /v1/player/profile:
@@ -1338,6 +1453,34 @@ paths:
         '401':
           $ref: '#/components/responses/ErrorResponse'
 
+  /v1/liveops/offers/{offerId}/claim:
+    post:
+      tags: [GameServices]
+      operationId: claimLiveOpsOffer
+      summary: Atomically claim a LiveOps offer enforcing max_per_user redemption cap (409 OFFER_USER_LIMIT_REACHED when exhausted)
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: offerId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Offer redemption recorded
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [offer_id, redeemed_count, max_per_user]
+                properties:
+                  offer_id: { type: string }
+                  redeemed_count: { type: integer, minimum: 1 }
+                  max_per_user: { type: integer, minimum: 0 }
+        '404':
+          $ref: '#/components/responses/ErrorResponse'
+        '409':
+          $ref: '#/components/responses/ErrorResponse'
+
   /v1/liveops/checkin/claim:
     post:
       tags: [GameServices]
@@ -1457,6 +1600,33 @@ paths:
         '410':
           $ref: '#/components/responses/ErrorResponse'
         '503':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /v1/leaderboards/{boardKey}/session:
+    post:
+      tags: [GameServices]
+      operationId: createLeaderboardSession
+      summary: Issue a short-lived signed single-use submission proof token & nonce for boards with require_signed_proof enabled
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: boardKey
+          in: path
+          required: true
+          schema: { type: string, pattern: '^[a-zA-Z0-9._-]{1,64}$' }
+      responses:
+        '200':
+          description: Signed leaderboard submission session
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [board_key, nonce, session_token, expires_at]
+                properties:
+                  board_key: { type: string }
+                  nonce: { type: string }
+                  session_token: { type: string }
+                  expires_at: { type: string, format: date-time }
+        '404':
           $ref: '#/components/responses/ErrorResponse'
 
   /v1/leaderboards/{boardKey}/submit:
@@ -1801,12 +1971,15 @@ components:
       required: [external_order_id, status, sku_id, currency, gross_fiat_dec, wallet_ownership_mode]
       properties:
         external_order_id: { type: string }
-        status: { type: string, enum: [PENDING, VERIFIED, FULFILLMENT_PENDING, FULFILLED, REFUNDED, CHARGEBACK] }
+        status: { type: string, enum: [PENDING, VERIFIED, FULFILLMENT_PENDING, FULFILLED, FAILED, REFUND_PENDING, REFUNDED, CHARGEBACK] }
         sku_id: { type: string }
         currency: { type: string }
         gross_fiat_dec: { $ref: '#/components/schemas/DecimalAmount' }
+        net_amount_dec: { $ref: '#/components/schemas/DecimalAmount' }
         wallet_ownership_mode: { $ref: '#/components/schemas/WalletOwnershipMode' }
         checkout_url: { type: string, format: uri }
+        refund_required: { type: boolean, description: "True when an already-charged store-verified IAP exceeded offer max_per_user and was recorded as REFUND_PENDING" }
+        refund_reason: { type: string, description: "Machine-readable reason code when refund_required is true (e.g. OFFER_USER_LIMIT_REACHED)" }
 
     AdSSVCallbackRequest:
       type: object
@@ -1903,7 +2076,7 @@ components:
 
     LegacyMobileOTAManifestCompatResponse:
       type: object
-      description: 1:1 camelCase compatibility manifest for live Legacy Mobile (com.ogs.demo) Capacitor client (url/sha256/sizeBytes/signature omitted when forceStoreUpdate=true; signedPlatform, pointerVersion, signatureVersion, and ed25519SigV2B64 provide canonical v2 & platform=all verification)
+      description: 1:1 camelCase compatibility manifest for mobile Capacitor/hybrid clients (url/sha256/sizeBytes/signature omitted when forceStoreUpdate=true; signedPlatform, pointerVersion, signatureVersion, and ed25519SigV2B64 provide canonical v2 & platform=all verification)
       required:
         - version
         - channel
@@ -2210,6 +2383,10 @@ components:
         claimed_days:
           type: array
           items: { type: integer, minimum: 1 }
+        pending_days:
+          type: array
+          description: Days whose claim was recorded while ledger settlement was unavailable and are awaiting background reconciliation (excluded from claimed_days until SETTLED).
+          items: { type: integer, minimum: 1 }
         current_streak: { type: integer, minimum: 0 }
         can_claim_today: { type: boolean }
         next_day: { type: integer, minimum: 0 }
@@ -2303,6 +2480,7 @@ components:
         season_id: { type: string }
         nonce: { type: string, minLength: 8, maxLength: 128 }
         proof_hmac: { type: string, pattern: '^[0-9a-f]{64}$' }
+        session_token: { type: string, description: 'Signed single-use session token from POST /v1/leaderboards/{boardKey}/session' }
         metadata: { type: object }
 
     SubmitScoreResponse:

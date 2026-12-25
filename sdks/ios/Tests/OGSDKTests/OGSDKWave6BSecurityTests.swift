@@ -92,21 +92,23 @@ struct OGSDKWave6BSecurityTests {
     }
 
     @Test func unityBridgeHonorsTimeoutMs() throws {
-        OGSUnityBridgeRuntime.shared.reset()
-        defer { OGSUnityBridgeRuntime.shared.reset() }
-        OGSUnityBridgeRuntime.shared.setSessionStoreOverride(OGSInMemorySessionStore())
+        OGSUnityBridgeTestLock.withLock {
+            OGSUnityBridgeRuntime.shared.reset()
+            defer { OGSUnityBridgeRuntime.shared.reset() }
+            OGSUnityBridgeRuntime.shared.setSessionStoreOverride(OGSInMemorySessionStore())
 
-        let req = #"{"base_url":"https://ogs.example.test","app_id":"demo_ios","version":"1.1.0","build_profile":"STORE_SAFE","timeout_ms":25000,"ota_watchdog_timeout_ms":15000}"#
-        let ptr = req.withCString { ogsdk_ios_initialize($0) }
-        defer { ogsdk_ios_free_string(ptr) }
-        #expect(ptr != nil)
-        let respStr = String(cString: ptr!)
-        #expect(respStr.contains(#""initialized":true"#))
+            let req = #"{"base_url":"https://ogs.example.test","app_id":"demo_ios","version":"1.1.0","build_profile":"STORE_SAFE","timeout_ms":25000,"ota_watchdog_timeout_ms":15000}"#
+            let ptr = req.withCString { ogsdk_ios_initialize($0) }
+            defer { ogsdk_ios_free_string(ptr) }
+            #expect(ptr != nil)
+            let respStr = String(cString: ptr!)
+            #expect(respStr.contains(#""initialized":true"#))
 
-        // Verify timeout_ms=25000 became 25.0s instead of falling back to 10.0s
-        let sdkPtr = #"{}"#.withCString { ogsdk_ios_ota_mark_ready($0) }
-        defer { ogsdk_ios_free_string(sdkPtr) }
-        #expect(sdkPtr != nil)
+            // Verify timeout_ms=25000 became 25.0s instead of falling back to 10.0s
+            let sdkPtr = #"{}"#.withCString { ogsdk_ios_ota_mark_ready($0) }
+            defer { ogsdk_ios_free_string(sdkPtr) }
+            #expect(sdkPtr != nil)
+        }
     }
 
     @Test func monotonicClockProactiveRefreshAndSingleFlight401Replay() async throws {
@@ -524,21 +526,25 @@ struct OGSDKWave6BSecurityTests {
             }
             return jsonResp(404, ["code": "NOT_FOUND", "message": "not found"])
         }
-        OGSUnityBridgeRuntime.shared.setTransportOverride(transport)
-        OGSUnityBridgeRuntime.shared.setSessionStoreOverride(OGSInMemorySessionStore())
-        let initReq = #"{"base_url":"https://ogs.example.test","app_id":"demo_ios","tenant_id":"tnt_demo","version":"1.1.0","build_profile":"STORE_SAFE"}"#
-        let initPtr = initReq.withCString { ogsdk_ios_initialize($0) }
-        defer { ogsdk_ios_free_string(initPtr) }
-        #expect(String(cString: initPtr!).contains(#""initialized":true"#))
+        OGSUnityBridgeTestLock.withLock {
+            OGSUnityBridgeRuntime.shared.reset()
+            defer { OGSUnityBridgeRuntime.shared.reset() }
+            OGSUnityBridgeRuntime.shared.setTransportOverride(transport)
+            OGSUnityBridgeRuntime.shared.setSessionStoreOverride(OGSInMemorySessionStore())
+            let initReq = #"{"base_url":"https://ogs.example.test","app_id":"demo_ios","tenant_id":"tnt_demo","version":"1.1.0","build_profile":"STORE_SAFE"}"#
+            let initPtr = initReq.withCString { ogsdk_ios_initialize($0) }
+            defer { ogsdk_ios_free_string(initPtr) }
+            #expect(String(cString: initPtr!).contains(#""initialized":true"#))
 
-        let guestReq = #"{"device_id_hash":"device_ios_hash_br01","captcha_provider":"altcha","captcha_token":"tok_abc","device_proof":"dev1.100.nonce123.sig"}"#
-        let guestPtr = guestReq.withCString { ogsdk_ios_login_guest($0) }
-        defer { ogsdk_ios_free_string(guestPtr) }
-        let guestResp = String(cString: guestPtr!)
-        #expect(guestResp.contains(#""code":"CAPTCHA_REQUIRED""#))
-        #expect(guestResp.contains(#""captcha_provider":"altcha""#))
-        #expect(guestResp.contains(#""risk_tier":"high""#))
-        #expect(seenHeaders.values == ["cp:altcha", "ct:tok_abc", "dp:dev1.100.nonce123.sig"])
+            let guestReq = #"{"device_id_hash":"device_ios_hash_br01","captcha_provider":"altcha","captcha_token":"tok_abc","device_proof":"dev1.100.nonce123.sig"}"#
+            let guestPtr = guestReq.withCString { ogsdk_ios_login_guest($0) }
+            defer { ogsdk_ios_free_string(guestPtr) }
+            let guestResp = String(cString: guestPtr!)
+            #expect(guestResp.contains(#""code":"CAPTCHA_REQUIRED""#))
+            #expect(guestResp.contains(#""captcha_provider":"altcha""#))
+            #expect(guestResp.contains(#""risk_tier":"high""#))
+            #expect(seenHeaders.values == ["cp:altcha", "ct:tok_abc", "dp:dev1.100.nonce123.sig"])
+        }
     }
 }
 #endif

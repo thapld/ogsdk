@@ -97,7 +97,8 @@ type JWKSVerifier struct {
 	now             func() time.Time
 
 	mu             sync.RWMutex
-	keys           map[string]ed25519.PublicKey
+	staticKeys     map[string]ed25519.PublicKey
+	fetchedKeys    map[string]ed25519.PublicKey
 	lastFetch      time.Time
 	lastAttempt    time.Time
 	minSVByAccount map[string]int64
@@ -135,14 +136,14 @@ func NewJWKSVerifier(cfg JWKSVerifierConfig) (*JWKSVerifier, error) {
 	if nowFn == nil {
 		nowFn = func() time.Time { return time.Now().UTC() }
 	}
-	keys := make(map[string]ed25519.PublicKey, len(cfg.StaticKeys))
+	staticKeys := make(map[string]ed25519.PublicKey, len(cfg.StaticKeys))
 	for k, pub := range cfg.StaticKeys {
 		if len(pub) != ed25519.PublicKeySize {
 			return nil, fmt.Errorf("ogs: invalid ed25519 public key length for kid %q", k)
 		}
 		cp := make(ed25519.PublicKey, ed25519.PublicKeySize)
 		copy(cp, pub)
-		keys[k] = cp
+		staticKeys[k] = cp
 	}
 	return &JWKSVerifier{
 		jwksURL:         strings.TrimSpace(cfg.JWKSURL),
@@ -155,7 +156,8 @@ func NewJWKSVerifier(cfg JWKSVerifierConfig) (*JWKSVerifier, error) {
 		refetchCooldown: cooldown,
 		httpClient:      client,
 		now:             nowFn,
-		keys:            keys,
+		staticKeys:      staticKeys,
+		fetchedKeys:     make(map[string]ed25519.PublicKey),
 		minSVByAccount:  make(map[string]int64),
 	}, nil
 }
@@ -186,9 +188,12 @@ func (v *JWKSVerifier) GetPublicKey(ctx context.Context, kid string) (ed25519.Pu
 	if kid == "" {
 		return nil, ErrUnknownKeyID
 	}
+	if pub, ok := v.staticKeys[kid]; ok {
+		return pub, nil
+	}
 	now := v.now()
 	v.mu.RLock()
-	pub, ok := v.keys[kid]
+	pub, ok := v.fetchedKeys[kid]
 	stale := v.jwksURL != "" && (v.lastFetch.IsZero() || now.Sub(v.lastFetch) >= v.cacheTTL)
 	canAttempt := v.jwksURL != "" && (v.lastAttempt.IsZero() || now.Sub(v.lastAttempt) >= v.refetchCooldown)
 	v.mu.RUnlock()
@@ -213,7 +218,7 @@ func (v *JWKSVerifier) GetPublicKey(ctx context.Context, kid string) (ed25519.Pu
 		return nil, err
 	}
 	v.mu.RLock()
-	pub, ok = v.keys[kid]
+	pub, ok = v.fetchedKeys[kid]
 	v.mu.RUnlock()
 	if !ok {
 		return nil, ErrUnknownKeyID
@@ -236,7 +241,7 @@ func (v *JWKSVerifier) refreshSingleFlight(ctx context.Context, wantedKid string
 	// Re-check under lock in case another goroutine just completed a fetch.
 	now := v.now()
 	v.mu.RLock()
-	_, hasKid := v.keys[wantedKid]
+	_, hasKid := v.fetchedKeys[wantedKid]
 	fresh := !v.lastFetch.IsZero() && now.Sub(v.lastFetch) < v.cacheTTL
 	withinCooldown := !v.lastAttempt.IsZero() && now.Sub(v.lastAttempt) < v.refetchCooldown
 	v.mu.RUnlock()
@@ -353,9 +358,8 @@ func (v *JWKSVerifier) fetchAndStoreJWKS(ctx context.Context) error {
 	}
 	now := v.now()
 	v.mu.Lock()
-	for kid, pub := range parsed {
-		v.keys[kid] = pub
-	}
+	// Atomically replace fetched keys so signing keys removed from JWKS are immediately evicted.
+	v.fetchedKeys = parsed
 	v.lastFetch = now
 	v.lastAttempt = now
 	v.mu.Unlock()

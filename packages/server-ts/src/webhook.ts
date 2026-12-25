@@ -8,6 +8,8 @@ export interface WebhookVerifierConfig {
   readonly keyResolver?: Pick<JWKSVerifier, "getPublicKey">;
   readonly hmacSecret?: string | Uint8Array;
   readonly requireHmac?: boolean;
+  readonly expectedTenantId?: string;
+  readonly expectedAppId?: string;
   readonly maxSkewSec?: number;
   readonly nowMs?: () => number;
 }
@@ -167,11 +169,19 @@ function decodeEd25519Sig(raw: string): Buffer {
   throw new OgsServerAuthError("WEBHOOK_INVALID_SIGNATURE", "Invalid Ed25519 signature encoding.");
 }
 
+function timingSafeEqualStrings(a: string, b: string): boolean {
+  const ab = Buffer.from(a, "utf8");
+  const bb = Buffer.from(b, "utf8");
+  return ab.byteLength === bb.byteLength && crypto.timingSafeEqual(ab, bb);
+}
+
 export class WebhookVerifier {
   private readonly staticKeys = new Map<string, crypto.KeyObject>();
   private readonly keyResolver?: Pick<JWKSVerifier, "getPublicKey">;
   private readonly hmacSecret?: Buffer;
   private readonly requireHmac: boolean;
+  private readonly expectedTenantId?: string;
+  private readonly expectedAppId?: string;
   private readonly maxSkewSec: number;
   private readonly nowMs: () => number;
 
@@ -185,12 +195,30 @@ export class WebhookVerifier {
       }
     }
     this.keyResolver = config.keyResolver;
-    this.hmacSecret = config.hmacSecret
+    const rawSecret = config.hmacSecret
       ? typeof config.hmacSecret === "string"
         ? Buffer.from(config.hmacSecret, "utf8")
         : Buffer.from(config.hmacSecret)
       : undefined;
+    this.hmacSecret = rawSecret && rawSecret.byteLength > 0 ? rawSecret : undefined;
     this.requireHmac = Boolean(config.requireHmac);
+    if (this.requireHmac && !this.hmacSecret) {
+      throw new OgsServerAuthError("CONFIG_ERROR", "requireHmac is true but hmacSecret is empty or unset.");
+    }
+    if (config.expectedTenantId !== undefined) {
+      const trimmed = config.expectedTenantId.trim();
+      if (config.expectedTenantId.length > 0 && trimmed.length === 0) {
+        throw new OgsServerAuthError("CONFIG_ERROR", "expectedTenantId must not be whitespace-only.");
+      }
+      this.expectedTenantId = trimmed.length > 0 ? trimmed : undefined;
+    }
+    if (config.expectedAppId !== undefined) {
+      const trimmed = config.expectedAppId.trim();
+      if (config.expectedAppId.length > 0 && trimmed.length === 0) {
+        throw new OgsServerAuthError("CONFIG_ERROR", "expectedAppId must not be whitespace-only.");
+      }
+      this.expectedAppId = trimmed.length > 0 ? trimmed : undefined;
+    }
     this.maxSkewSec = config.maxSkewSec ?? DEFAULT_WEBHOOK_MAX_SKEW_SEC;
     this.nowMs = config.nowMs ?? (() => Date.now());
   }
@@ -230,14 +258,46 @@ export class WebhookVerifier {
       throw new OgsServerAuthError("WEBHOOK_INVALID_SIGNATURE", "Ed25519 webhook signature invalid.");
     }
 
-    if (this.hmacSecret && (this.requireHmac || hmacHdr.length > 0)) {
-      if (!hmacHdr) {
-        throw new OgsServerAuthError("WEBHOOK_INVALID_SIGNATURE", "Missing required HMAC-SHA256 signature.");
+    if (this.requireHmac) {
+      if (!this.hmacSecret || !hmacHdr) {
+        throw new OgsServerAuthError("WEBHOOK_INVALID_SIGNATURE", "Missing required HMAC-SHA256 signature or secret.");
       }
       const expected = Buffer.from(computeWebhookHmac(this.hmacSecret, canonical), "utf8");
       const actual = Buffer.from(hmacHdr.toLowerCase(), "utf8");
       if (expected.byteLength !== actual.byteLength || !crypto.timingSafeEqual(expected, actual)) {
         throw new OgsServerAuthError("WEBHOOK_INVALID_SIGNATURE", "HMAC-SHA256 webhook signature invalid.");
+      }
+    } else if (this.hmacSecret && hmacHdr.length > 0) {
+      const expected = Buffer.from(computeWebhookHmac(this.hmacSecret, canonical), "utf8");
+      const actual = Buffer.from(hmacHdr.toLowerCase(), "utf8");
+      if (expected.byteLength !== actual.byteLength || !crypto.timingSafeEqual(expected, actual)) {
+        throw new OgsServerAuthError("WEBHOOK_INVALID_SIGNATURE", "HMAC-SHA256 webhook signature invalid.");
+      }
+    }
+
+    if (this.expectedTenantId || this.expectedAppId) {
+      const text = typeof rawBody === "string" ? rawBody : Buffer.from(rawBody).toString("utf8");
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        throw new OgsServerAuthError("WEBHOOK_INVALID_PAYLOAD", "Webhook body is not valid JSON.");
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new OgsServerAuthError("WEBHOOK_INVALID_PAYLOAD", "Webhook JSON payload must be a JSON object.");
+      }
+      const scope = parsed as { tenant_id?: unknown; app_id?: unknown };
+      if (this.expectedTenantId) {
+        const gotTenant = typeof scope.tenant_id === "string" ? scope.tenant_id : "";
+        if (!timingSafeEqualStrings(gotTenant, this.expectedTenantId)) {
+          throw new OgsServerAuthError("WEBHOOK_TENANT_MISMATCH", "Webhook tenant_id does not match expectedTenantId.");
+        }
+      }
+      if (this.expectedAppId) {
+        const gotApp = typeof scope.app_id === "string" ? scope.app_id : "";
+        if (!timingSafeEqualStrings(gotApp, this.expectedAppId)) {
+          throw new OgsServerAuthError("WEBHOOK_TENANT_MISMATCH", "Webhook app_id does not match expectedAppId.");
+        }
       }
     }
   }
@@ -248,7 +308,11 @@ export class WebhookVerifier {
   ): Promise<T> {
     await this.verify(headers, rawBody);
     const text = typeof rawBody === "string" ? rawBody : Buffer.from(rawBody).toString("utf8");
-    return JSON.parse(text) as T;
+    try {
+      return JSON.parse(text) as T;
+    } catch {
+      throw new OgsServerAuthError("WEBHOOK_INVALID_PAYLOAD", "Webhook body is not valid JSON.");
+    }
   }
 
   verifySessionRevoked(

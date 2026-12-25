@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -32,6 +33,7 @@ var (
 	ErrWebhookInvalidSignature = errors.New("ogs: invalid webhook signature")
 	ErrWebhookTimestampSkew    = errors.New("ogs: webhook timestamp outside allowed skew window")
 	ErrWebhookMissingHeaders   = errors.New("ogs: missing required webhook headers")
+	ErrWebhookTenantMismatch   = errors.New("ogs: webhook tenant_id or app_id mismatch")
 )
 
 // PublicKeyResolver resolves an Ed25519 public key by key ID (implemented by *JWKSVerifier).
@@ -41,29 +43,44 @@ type PublicKeyResolver interface {
 
 // WebhookVerifierConfig configures S2S Outbox webhook verification.
 type WebhookVerifierConfig struct {
-	PublicKeys  map[string]ed25519.PublicKey
-	KeyResolver PublicKeyResolver
-	HMACSecret  []byte
-	RequireHMAC bool
-	MaxSkew     time.Duration
-	Now         func() time.Time
+	PublicKeys       map[string]ed25519.PublicKey
+	KeyResolver      PublicKeyResolver
+	HMACSecret       []byte
+	RequireHMAC      bool
+	ExpectedTenantID string
+	ExpectedAppID    string
+	MaxSkew          time.Duration
+	Now              func() time.Time
 }
 
 // WebhookVerifier verifies Ed25519 + optional HMAC-SHA256 signatures and timestamp skew
 // on /internal/ogs/{fulfill,refund-notice,session-revoked,security-alert}.
 type WebhookVerifier struct {
-	staticKeys  map[string]ed25519.PublicKey
-	keyResolver PublicKeyResolver
-	hmacSecret  []byte
-	requireHMAC bool
-	maxSkew     time.Duration
-	now         func() time.Time
+	staticKeys       map[string]ed25519.PublicKey
+	keyResolver      PublicKeyResolver
+	hmacSecret       []byte
+	requireHMAC      bool
+	expectedTenantID string
+	expectedAppID    string
+	maxSkew          time.Duration
+	now              func() time.Time
 }
 
 // NewWebhookVerifier constructs an S2S Outbox webhook verifier.
 func NewWebhookVerifier(cfg WebhookVerifierConfig) (*WebhookVerifier, error) {
 	if len(cfg.PublicKeys) == 0 && cfg.KeyResolver == nil {
 		return nil, errors.New("ogs: PublicKeys or KeyResolver is required for WebhookVerifier")
+	}
+	if cfg.RequireHMAC && len(cfg.HMACSecret) == 0 {
+		return nil, errors.New("ogs: RequireHMAC is true but HMACSecret is empty")
+	}
+	expectedTenantID := strings.TrimSpace(cfg.ExpectedTenantID)
+	if cfg.ExpectedTenantID != "" && expectedTenantID == "" {
+		return nil, errors.New("ogs: ExpectedTenantID must not be whitespace-only")
+	}
+	expectedAppID := strings.TrimSpace(cfg.ExpectedAppID)
+	if cfg.ExpectedAppID != "" && expectedAppID == "" {
+		return nil, errors.New("ogs: ExpectedAppID must not be whitespace-only")
 	}
 	maxSkew := cfg.MaxSkew
 	if maxSkew <= 0 {
@@ -87,12 +104,14 @@ func NewWebhookVerifier(cfg WebhookVerifierConfig) (*WebhookVerifier, error) {
 		secret = append([]byte(nil), cfg.HMACSecret...)
 	}
 	return &WebhookVerifier{
-		staticKeys:  keys,
-		keyResolver: cfg.KeyResolver,
-		hmacSecret:  secret,
-		requireHMAC: cfg.RequireHMAC,
-		maxSkew:     maxSkew,
-		now:         nowFn,
+		staticKeys:       keys,
+		keyResolver:      cfg.KeyResolver,
+		hmacSecret:       secret,
+		requireHMAC:      cfg.RequireHMAC,
+		expectedTenantID: expectedTenantID,
+		expectedAppID:    expectedAppID,
+		maxSkew:          maxSkew,
+		now:              nowFn,
 	}, nil
 }
 
@@ -147,13 +166,34 @@ func (w *WebhookVerifier) Verify(ctx context.Context, headers http.Header, rawBo
 		return ErrWebhookInvalidSignature
 	}
 
-	if len(w.hmacSecret) > 0 && (w.requireHMAC || hmacHeader != "") {
-		if hmacHeader == "" {
+	if w.requireHMAC {
+		if len(w.hmacSecret) == 0 || hmacHeader == "" {
 			return ErrWebhookInvalidSignature
 		}
 		expected := ComputeWebhookHMAC(w.hmacSecret, canonical)
 		if !hmac.Equal([]byte(strings.ToLower(hmacHeader)), []byte(expected)) {
 			return ErrWebhookInvalidSignature
+		}
+	} else if len(w.hmacSecret) > 0 && hmacHeader != "" {
+		expected := ComputeWebhookHMAC(w.hmacSecret, canonical)
+		if !hmac.Equal([]byte(strings.ToLower(hmacHeader)), []byte(expected)) {
+			return ErrWebhookInvalidSignature
+		}
+	}
+
+	if w.expectedTenantID != "" || w.expectedAppID != "" {
+		var scope struct {
+			TenantID string `json:"tenant_id"`
+			AppID    string `json:"app_id"`
+		}
+		if err := json.Unmarshal(rawBody, &scope); err != nil {
+			return fmt.Errorf("ogs: invalid webhook json: %w", err)
+		}
+		if w.expectedTenantID != "" && subtle.ConstantTimeCompare([]byte(scope.TenantID), []byte(w.expectedTenantID)) != 1 {
+			return ErrWebhookTenantMismatch
+		}
+		if w.expectedAppID != "" && subtle.ConstantTimeCompare([]byte(scope.AppID), []byte(w.expectedAppID)) != 1 {
+			return ErrWebhookTenantMismatch
 		}
 	}
 	return nil

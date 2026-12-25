@@ -74,7 +74,8 @@ export class JWKSVerifier {
   private readonly fetchTimeoutMs: number;
   private readonly fetchImpl: typeof fetch;
   private readonly nowMs: () => number;
-  private readonly keys = new Map<string, crypto.KeyObject>();
+  private readonly staticKeys = new Map<string, crypto.KeyObject>();
+  private fetchedKeys = new Map<string, crypto.KeyObject>();
   private readonly minSvByAccount = new Map<string, number>();
   private lastFetchMs = 0;
   private lastAttemptMs = 0;
@@ -98,7 +99,7 @@ export class JWKSVerifier {
 
     if (config.staticKeys) {
       for (const [kid, k] of Object.entries(config.staticKeys)) {
-        this.keys.set(kid, importEd25519PublicKey(k));
+        this.staticKeys.set(kid, importEd25519PublicKey(k));
       }
     }
   }
@@ -139,19 +140,20 @@ export class JWKSVerifier {
         const doc = (await resp.json()) as {
           keys?: Array<{ kty?: string; crv?: string; alg?: string; kid?: string; x?: string }>;
         };
-        let loaded = 0;
+        const parsed = new Map<string, crypto.KeyObject>();
         for (const k of doc.keys ?? []) {
           if (k.kty !== "OKP" || k.crv !== "Ed25519" || k.alg !== "EdDSA" || !k.kid || !k.x) {
             continue;
           }
           const raw = Buffer.from(k.x, "base64url");
           if (raw.byteLength !== 32) continue;
-          this.keys.set(k.kid, importEd25519PublicKey(raw));
-          loaded += 1;
+          parsed.set(k.kid, importEd25519PublicKey(raw));
         }
-        if (loaded === 0) {
+        if (parsed.size === 0) {
           throw new OgsServerAuthError("JWKS_EMPTY", "JWKS document contained zero valid Ed25519 keys.");
         }
+        // Atomically replace fetched keys so signing keys removed from JWKS are immediately evicted.
+        this.fetchedKeys = parsed;
         const ts = this.nowMs();
         this.lastFetchMs = ts;
         this.lastAttemptMs = ts;
@@ -171,8 +173,12 @@ export class JWKSVerifier {
     if (!cleanKid) {
       throw new OgsServerAuthError("UNKNOWN_KID", "JWT header missing kid.");
     }
+    const pinned = this.staticKeys.get(cleanKid);
+    if (pinned) {
+      return pinned;
+    }
     const now = this.nowMs();
-    const cached = this.keys.get(cleanKid);
+    const cached = this.fetchedKeys.get(cleanKid);
     const stale = Boolean(this.jwksUrl) && (this.lastFetchMs === 0 || now - this.lastFetchMs >= this.cacheTtlMs);
 
     if (cached && !stale) {
@@ -195,7 +201,7 @@ export class JWKSVerifier {
       if (cached) return cached;
       throw err;
     }
-    const resolved = this.keys.get(cleanKid);
+    const resolved = this.fetchedKeys.get(cleanKid);
     if (!resolved) {
       throw new OgsServerAuthError("UNKNOWN_KID", `Unknown JWKS kid '${cleanKid}'.`);
     }

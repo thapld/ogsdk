@@ -418,4 +418,256 @@ class OgsWave7BGameServicesTest {
             OgsUnityBridge.resetForTesting()
         }
     }
+
+    @Test
+    fun wave8bKeystoreFailClosedAnalyticsNulAnd5xxBisectAndOtaTelemetryAppKey() {
+        // S3-3: Android Keystore production error surfacing (never silently fall back to memory when useAndroidKeyStore = true)
+        val prodCrypto = OgsTrustedDeviceCrypto(useAndroidKeyStore = true)
+        val jwkErr = try {
+            prodCrypto.getOrCreatePublicKeyJwk("dev_w8b_12345678")
+            null
+        } catch (e: OgsException) {
+            e
+        }
+        assertNotNull("Expected OgsException when AndroidKeyStore is unavailable", jwkErr)
+        assertEquals("DEVICE_KEYSTORE_UNAVAILABLE", jwkErr!!.code)
+
+        val signErr = try {
+            prodCrypto.signDeviceProof("nonce_12345678", "tnt_demo", "dev_w8b_12345678", 1766500000L)
+            null
+        } catch (e: OgsException) {
+            e
+        }
+        assertNotNull("Expected OgsException on signDeviceProof when AndroidKeyStore is unavailable", signErr)
+        assertEquals("DEVICE_KEYSTORE_UNAVAILABLE", signErr!!.code)
+
+        val delErr = try {
+            prodCrypto.deleteKey("dev_w8b_12345678")
+            null
+        } catch (e: OgsException) {
+            e
+        }
+        assertNotNull("Expected OgsException on deleteKey when AndroidKeyStore is unavailable", delErr)
+        assertEquals("DEVICE_KEYSTORE_UNAVAILABLE", delErr!!.code)
+
+        // Explicit in-memory override for tests still succeeds
+        val testCrypto = OgsTrustedDeviceCrypto(useAndroidKeyStore = false)
+        assertEquals("P-256", testCrypto.getOrCreatePublicKeyJwk("dev_w8b_12345678").getString("crv"))
+
+        // S3-10, S2-B, S3-19 & Sev-3 #3/#4: Analytics NUL + 503/500 outage safety + poison bisect + OTA X-OGS-App-Key + logout/revoke
+        val acceptedNames = mutableListOf<String>()
+        val telemetryAppKeys = mutableListOf<String?>()
+        var analyticsMode = "normal" // "normal" | "503" | "500_all" | "fail_first_n_500"
+        var analyticsFail500Remaining = 0
+        var analyticsRequests = 0
+        var logoutAllStatus = 500
+
+        val transport = object : OgsHttpTransport {
+            override fun send(request: OgsHttpRequest): OgsHttpResponse {
+                val url = request.url
+                return when {
+                    url.endsWith("/v1/auth/guest") -> jsonResp(
+                        200,
+                        """{"access_token":"at_w8b_and","refresh_token":"rt_w8b_and","token_type":"Bearer","expires_in":900,"openid":"ogs_w8b_and"}"""
+                    )
+                    url.endsWith("/v1/auth/logout") -> jsonResp(
+                        500,
+                        """{"code":"INTERNAL","message":"server down"}"""
+                    )
+                    url.endsWith("/v1/auth/logout-all") -> {
+                        val code = when (logoutAllStatus) {
+                            403 -> "INVALID_STEP_UP_TOKEN"
+                            429 -> "RATE_LIMITED"
+                            else -> "INTERNAL"
+                        }
+                        jsonResp(logoutAllStatus, """{"code":"$code","message":"logout-all err"}""")
+                    }
+                    url.contains("/v1/auth/devices/") && request.method == "DELETE" -> jsonResp(
+                        200,
+                        """{"revoked":true,"revoked_sessions":1}"""
+                    )
+                    url.contains("/v1/analytics/events") -> {
+                        analyticsRequests += 1
+                        if (analyticsMode == "503") {
+                            return jsonResp(503, """{"code":"UNAVAILABLE","message":"gateway 503"}""")
+                        }
+                        if (analyticsMode == "500_all") {
+                            return jsonResp(500, """{"code":"INTERNAL","message":"full 500 outage"}""")
+                        }
+                        if (analyticsMode == "fail_first_n_500" && analyticsFail500Remaining > 0) {
+                            analyticsFail500Remaining -= 1
+                            return jsonResp(500, """{"code":"INTERNAL","message":"transient mid-bisect 500"}""")
+                        }
+                        val body = JSONObject(request.body ?: "{}")
+                        val evs = body.getJSONArray("events")
+                        var hasPoison = false
+                        for (i in 0 until evs.length()) {
+                            if (evs.getJSONObject(i).getString("name") == "poison_500") hasPoison = true
+                        }
+                        if (hasPoison) {
+                            jsonResp(500, """{"code":"INTERNAL","message":"poison row"}""")
+                        } else {
+                            for (i in 0 until evs.length()) {
+                                acceptedNames.add(evs.getJSONObject(i).getString("name"))
+                            }
+                            jsonResp(200, """{"accepted":${evs.length()}}""")
+                        }
+                    }
+                    url.endsWith("/v1/ota/telemetry") -> {
+                        telemetryAppKeys.add(request.headers["X-OGS-App-Key"])
+                        jsonResp(200, """{"accepted":true}""")
+                    }
+                    else -> jsonResp(404, """{"code":"NOT_FOUND","message":"$url"}""")
+                }
+            }
+        }
+
+        val webPortalBridge = object : OgsBillingBridge {
+            override fun buildProfile(): String = "WEB_PORTAL_MINIAPP"
+            override fun allowedStoreProviders(): List<String> = listOf("GOOGLE_IAP")
+        }
+        val sdk = OgsSdk(
+            config = OgsConfig(
+                baseUrl = "https://ogs.your-domain.com",
+                appId = "my_game",
+                appKey = "ogs_w8b_and_key_01",
+                tenantId = "tnt_demo",
+                version = "1.2.1",
+                maxSafeRetries = 0
+            ),
+            billingBridge = webPortalBridge,
+            transport = transport,
+            sessionStore = OgsInMemorySessionStore()
+        )
+        sdk.auth.loginGuest("android_w8b_dev_01")
+
+        // Sev-3 #3: logout() clears session on 500; logoutAll() preserves on 403/429 and clears on 500
+        var logoutThrew = false
+        try { sdk.auth.logout() } catch (_: OgsException) { logoutThrew = true }
+        assertTrue(logoutThrew)
+        assertNull("logout() must clear local session on 500", sdk.sessionStore.get())
+
+        sdk.auth.loginGuest("android_w8b_dev_01")
+        logoutAllStatus = 403
+        try { sdk.auth.logoutAll("bad_stepup") } catch (_: OgsException) {}
+        assertNotNull("logoutAll() must preserve session on 403", sdk.sessionStore.get())
+
+        logoutAllStatus = 429
+        try { sdk.auth.logoutAll("bad_stepup") } catch (_: OgsException) {}
+        assertNotNull("logoutAll() must preserve session on 429", sdk.sessionStore.get())
+
+        logoutAllStatus = 500
+        try { sdk.auth.logoutAll() } catch (_: OgsException) {}
+        assertNull("logoutAll() must clear local session on 500", sdk.sessionStore.get())
+
+        // Sev-3 #4: revokeDevice succeeds after server 200 even if local Keystore delete fails, surfacing error
+        val reportedCodes = mutableListOf<String>()
+        val authWithFailingKs = OgsAuthClient(
+            config = sdk.initConfig,
+            http = sdk.http,
+            sessionStore = sdk.sessionStore,
+            trustedDeviceCrypto = prodCrypto,
+            onKeystoreError = { err ->
+                if (err is OgsException) reportedCodes.add(err.code)
+            }
+        )
+        authWithFailingKs.loginGuest("android_w8b_dev_01")
+        val revRes = authWithFailingKs.revokeDevice("dev_w8b_12345678")
+        assertTrue(revRes.revoked)
+        assertTrue(reportedCodes.contains("DEVICE_KEYSTORE_UNAVAILABLE"))
+
+        // NUL byte rejected at track() before enqueueing
+        assertNull(sdk.analytics.track("bad\u0000name"))
+        assertNull(sdk.analytics.track("bad_prop", mapOf("note" to "hi\u0000there")))
+        assertNull(sdk.analytics.track("bad_key", mapOf("k\u0000ey" to "ok")))
+        assertEquals(0, sdk.analytics.pendingCount())
+
+        // S2-B Case 1: 503 outage-then-recovery (4 consecutive 503 flushes -> ONLY 1 req/flush -> 200 delivers 20/20)
+        analyticsRequests = 0
+        analyticsMode = "503"
+        for (i in 0 until 20) assertNotNull(sdk.analytics.track("outage_503_$i", mapOf("i" to i)))
+        for (attempt in 1..4) {
+            var threw = false
+            try { sdk.analytics.flush() } catch (_: OgsException) { threw = true }
+            assertTrue(threw)
+            assertEquals("503 must NEVER bisect (1 req/flush)", attempt, analyticsRequests)
+            assertEquals(20, sdk.analytics.pendingCount())
+        }
+        analyticsMode = "normal"
+        assertEquals(20, sdk.analytics.flush().accepted)
+        assertEquals(0, sdk.analytics.pendingCount())
+
+        // S2-B Case 2: Full 500 outage-then-recovery (4 consecutive 500 flushes -> 0 dropped -> 200 delivers 20/20)
+        acceptedNames.clear()
+        analyticsMode = "500_all"
+        for (i in 0 until 20) assertNotNull(sdk.analytics.track("outage_500_$i", mapOf("i" to i)))
+        for (attempt in 1..4) {
+            var threw = false
+            try { sdk.analytics.flush() } catch (_: OgsException) { threw = true }
+            assertTrue(threw)
+            assertEquals("Full 500 outage attempt $attempt must drop 0 events", 20, sdk.analytics.pendingCount())
+        }
+        analyticsMode = "normal"
+        assertEquals(20, sdk.analytics.flush().accepted)
+        assertEquals(0, sdk.analytics.pendingCount())
+
+        // S2-B Case 3: Real poison 500 (20 valid + 1 simulated 500 poison event -> 20/20 delivered, 1 poison dropped)
+        acceptedNames.clear()
+        analyticsMode = "normal"
+        for (i in 0 until 10) assertNotNull(sdk.analytics.track("valid_pre_$i", mapOf("i" to i)))
+        assertNotNull(sdk.analytics.track("poison_500", mapOf("bad" to true)))
+        for (i in 0 until 10) assertNotNull(sdk.analytics.track("valid_post_$i", mapOf("i" to i)))
+        assertEquals(21, sdk.analytics.pendingCount())
+
+        for (attempt in 1..2) {
+            var threw = false
+            try {
+                sdk.analytics.flush()
+            } catch (_: OgsException) {
+                threw = true
+            }
+            assertTrue("Attempt $attempt must requeue and throw 500", threw)
+            assertEquals(21, sdk.analytics.pendingCount())
+        }
+
+        val rescued = sdk.analytics.flush()
+        assertEquals(20, rescued.accepted)
+        assertEquals(0, sdk.analytics.pendingCount())
+        assertEquals(20, acceptedNames.size)
+        assertFalse(acceptedNames.contains("poison_500"))
+
+        // Wave 8B R2 Sev-3 #1: Mid-bisect 500 recovery (first 7 calls 500 so event 0 lands in held500Events, then 200 -> 20/20 delivered)
+        acceptedNames.clear()
+        analyticsMode = "fail_first_n_500"
+        analyticsFail500Remaining = 7
+        for (i in 0 until 20) assertNotNull(sdk.analytics.track("mid_bisect_$i", mapOf("i" to i)))
+        for (attempt in 1..2) {
+            var threw = false
+            try { sdk.analytics.flush() } catch (_: OgsException) { threw = true }
+            assertTrue(threw)
+        }
+        val midBisectRes = sdk.analytics.flush()
+        assertEquals("mid-bisect 500 recovery must retry held single events and deliver 20/20", 20, midBisectRes.accepted)
+        assertEquals(0, sdk.analytics.pendingCount())
+        assertEquals(20, acceptedNames.size)
+        assertTrue(acceptedNames.contains("mid_bisect_0"))
+        analyticsMode = "normal"
+
+        // S3-19: OTA telemetry sends X-OGS-App-Key when configured
+        val telOk = sdk.ota.reportTelemetry(
+            OgsOtaTelemetryEvent(
+                tenantId = "tnt_demo",
+                appId = "my_game",
+                platform = "android",
+                channel = "prod",
+                bundleType = "ASSET_PACK_ZIP",
+                buildProfile = "WEB_PORTAL_MINIAPP",
+                currentVersion = "1.2.1",
+                nativeVersion = "1.2.1",
+                event = "CHECKED"
+            )
+        )
+        assertTrue(telOk)
+        assertEquals(listOf("ogs_w8b_and_key_01"), telemetryAppKeys)
+    }
 }

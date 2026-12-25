@@ -1,5 +1,5 @@
 import { assertDecimalAmount } from "./decimal.ts";
-import { OgsPolicyError, OgsValidationError } from "./errors.ts";
+import { OgsError, OgsPolicyError, OgsStepUpRequiredError, OgsValidationError } from "./errors.ts";
 import {
   createAnalyticsNamespace,
   createArtNamespace,
@@ -910,29 +910,45 @@ export class OgsCoreClient {
   async logout(refreshTokenOverride?: string): Promise<LogoutResponse> {
     const session = this.sessionStore.get();
     const token = refreshTokenOverride ?? session?.refresh_token;
-    const res = await this.transport.requestJson<LogoutResponse>({
-      method: "POST",
-      path: "/v1/auth/logout",
-      auth: Boolean(session?.access_token),
-      includeCredentials: this.initConfig.useCookieRefresh,
-      skipAutoRefresh: true,
-      body: token ? { refresh_token: token } : {},
-    });
-    this.clearSession();
-    return res;
+    try {
+      return await this.transport.requestJson<LogoutResponse>({
+        method: "POST",
+        path: "/v1/auth/logout",
+        auth: Boolean(session?.access_token),
+        includeCredentials: this.initConfig.useCookieRefresh,
+        skipAutoRefresh: true,
+        body: token ? { refresh_token: token } : {},
+      });
+    } finally {
+      this.clearSession();
+    }
   }
 
   async logoutAll(stepUpToken?: string): Promise<LogoutAllResponse> {
-    const res = await this.transport.requestJson<LogoutAllResponse>({
-      method: "POST",
-      path: "/v1/auth/logout-all",
-      auth: true,
-      includeCredentials: this.initConfig.useCookieRefresh,
-      extraHeaders: this.buildSecurityHeaders({ stepUpToken }),
-      body: {},
-    });
-    this.clearSession();
-    return res;
+    let keepSessionForStepUpRetry = false;
+    try {
+      return await this.transport.requestJson<LogoutAllResponse>({
+        method: "POST",
+        path: "/v1/auth/logout-all",
+        auth: true,
+        includeCredentials: this.initConfig.useCookieRefresh,
+        extraHeaders: this.buildSecurityHeaders({ stepUpToken }),
+        body: {},
+      });
+    } catch (err) {
+      if (
+        err instanceof OgsStepUpRequiredError ||
+        (err instanceof OgsError &&
+          (err.httpStatus === 403 || err.httpStatus === 428 || err.httpStatus === 429))
+      ) {
+        keepSessionForStepUpRetry = true;
+      }
+      throw err;
+    } finally {
+      if (!keepSessionForStepUpRetry) {
+        this.clearSession();
+      }
+    }
   }
 
   async deleteAccount(options?: {

@@ -377,6 +377,60 @@ public actor OGSTokenRefreshCoordinator {
 
 // MARK: - Secure Keychain Session Storage (kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly)
 
+/// Injectable Keychain operations wrapper so unit tests can verify OSStatus error handling
+/// deterministically on macOS CI without modifying the login Keychain.
+public struct OGSKeychainOperations: Sendable {
+    public let add: @Sendable ([String: Any]) -> Int32
+    public let update: @Sendable ([String: Any], [String: Any]) -> Int32
+    public let copyMatching: @Sendable ([String: Any]) -> (status: Int32, result: AnyObject?)
+    public let delete: @Sendable ([String: Any]) -> Int32
+
+    public init(
+        add: @escaping @Sendable ([String: Any]) -> Int32,
+        update: @escaping @Sendable ([String: Any], [String: Any]) -> Int32,
+        copyMatching: @escaping @Sendable ([String: Any]) -> (status: Int32, result: AnyObject?),
+        delete: @escaping @Sendable ([String: Any]) -> Int32
+    ) {
+        self.add = add
+        self.update = update
+        self.copyMatching = copyMatching
+        self.delete = delete
+    }
+
+    public static let live = OGSKeychainOperations(
+        add: { query in
+            #if canImport(Security)
+            return Int32(SecItemAdd(query as CFDictionary, nil))
+            #else
+            return -4 // errSecUnimplemented
+            #endif
+        },
+        update: { query, attrs in
+            #if canImport(Security)
+            return Int32(SecItemUpdate(query as CFDictionary, attrs as CFDictionary))
+            #else
+            return -4 // errSecUnimplemented
+            #endif
+        },
+        copyMatching: { query in
+            #if canImport(Security)
+            var result: AnyObject?
+            let status = SecItemCopyMatching(query as CFDictionary, &result)
+            return (Int32(status), result)
+            #else
+            return (-4, nil)
+            #endif
+        },
+        delete: { query in
+            #if canImport(Security)
+            return Int32(SecItemDelete(query as CFDictionary))
+            #else
+            return -4 // errSecUnimplemented
+            #endif
+        }
+    )
+}
+
 /// Stores OGSSession securely in Apple Keychain with:
 /// - `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` (never synced to iCloud)
 /// - `kSecAttrSynchronizable = kCFBooleanFalse`
@@ -386,24 +440,35 @@ public final class OGSKeychainSessionStore: OGSSessionStore, @unchecked Sendable
 
     private let service: String
     private let account: String
+    private let keychainOps: OGSKeychainOperations
+    private let onKeychainError: (@Sendable (OGSSdkError) -> Void)?
     private let lock = NSLock()
     private var cachedSession: OGSSession?
+    private var _lastKeychainStatus: Int32 = 0
+
+    public var lastKeychainStatus: Int32 {
+        lock.withLock { _lastKeychainStatus }
+    }
 
     public init(
         service: String = "com.ogsstudio.ogsdk.session",
         account: String = "current_session",
-        userDefaults: UserDefaults = .standard
+        userDefaults: UserDefaults = .standard,
+        keychainOps: OGSKeychainOperations = .live,
+        onKeychainError: (@Sendable (OGSSdkError) -> Void)? = nil
     ) {
         self.service = service
         self.account = account
+        self.keychainOps = keychainOps
+        self.onKeychainError = onKeychainError
 
         // Fresh-reinstall guard: UserDefaults is wiped on uninstall while Keychain survives.
         // If `ogs_install_marker` is missing, purge any orphaned Keychain item immediately.
         if userDefaults.string(forKey: Self.installMarkerKey) == nil {
-            Self.deleteFromKeychain(service: service, account: account)
+            _ = try? Self.deleteFromKeychain(service: service, account: account, ops: keychainOps)
             userDefaults.set(UUID().uuidString, forKey: Self.installMarkerKey)
         } else {
-            self.cachedSession = Self.readFromKeychain(service: service, account: account)
+            self.cachedSession = Self.readFromKeychain(service: service, account: account, ops: keychainOps)
         }
     }
 
@@ -413,30 +478,92 @@ public final class OGSKeychainSessionStore: OGSSessionStore, @unchecked Sendable
         if let cached = cachedSession {
             return cached
         }
-        let loaded = Self.readFromKeychain(service: service, account: account)
+        let loaded = Self.readFromKeychain(service: service, account: account, ops: keychainOps)
         cachedSession = loaded
         return loaded
     }
 
     public func save(_ session: OGSSession) {
+        do {
+            try saveThrowing(session)
+        } catch let err as OGSSdkError {
+            onKeychainError?(err)
+        } catch {
+            onKeychainError?(OGSSdkError.validation("KEYCHAIN_WRITE_FAILED: \(error.localizedDescription)"))
+        }
+    }
+
+    public func saveThrowing(_ session: OGSSession) throws {
         lock.lock()
         defer { lock.unlock() }
         cachedSession = session
-        Self.writeToKeychain(session, service: service, account: account)
+        do {
+            try Self.writeToKeychain(session, service: service, account: account, ops: keychainOps)
+            _lastKeychainStatus = 0
+        } catch let err as OGSSdkError {
+            _lastKeychainStatus = Self.extractStatus(from: err) ?? -1
+            throw err
+        }
     }
 
     public func clear() {
+        do {
+            try clearThrowing()
+        } catch let err as OGSSdkError {
+            onKeychainError?(err)
+        } catch {
+            onKeychainError?(OGSSdkError.validation("KEYCHAIN_DELETE_FAILED: \(error.localizedDescription)"))
+        }
+    }
+
+    public func clearThrowing() throws {
         lock.lock()
         defer { lock.unlock() }
         cachedSession = nil
-        Self.deleteFromKeychain(service: service, account: account)
+        do {
+            try Self.deleteFromKeychain(service: service, account: account, ops: keychainOps)
+            _lastKeychainStatus = 0
+        } catch let err as OGSSdkError {
+            _lastKeychainStatus = Self.extractStatus(from: err) ?? -1
+            throw err
+        }
     }
 
-    private static func writeToKeychain(_ session: OGSSession, service: String, account: String) {
+    private static func extractStatus(from err: OGSSdkError) -> Int32? {
+        guard let msg = err.errorDescription,
+              let range = msg.range(of: "OSStatus ") else { return nil }
+        let suffix = msg[range.upperBound...].prefix { $0 == "-" || $0.isNumber }
+        return Int32(suffix)
+    }
+
+    private static func writeToKeychain(
+        _ session: OGSSession,
+        service: String,
+        account: String,
+        ops: OGSKeychainOperations
+    ) throws {
         #if canImport(Security)
-        guard let data = try? JSONEncoder().encode(session) else { return }
-        deleteFromKeychain(service: service, account: account)
-        let query: [String: Any] = [
+        let data = try JSONEncoder().encode(session)
+        let matchQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecAttrSynchronizable as String: kCFBooleanFalse as Any
+        ]
+        let updateAttrs: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        ]
+        let updateStatus = ops.update(matchQuery, updateAttrs)
+        if updateStatus == Int32(errSecSuccess) {
+            return
+        }
+        if updateStatus != Int32(errSecItemNotFound) {
+            throw OGSSdkError.validation(
+                "KEYCHAIN_WRITE_FAILED: SecItemUpdate failed with OSStatus \(updateStatus)."
+            )
+        }
+        let addQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
@@ -444,11 +571,20 @@ public final class OGSKeychainSessionStore: OGSSessionStore, @unchecked Sendable
             kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
             kSecValueData as String: data
         ]
-        _ = SecItemAdd(query as CFDictionary, nil)
+        let addStatus = ops.add(addQuery)
+        guard addStatus == Int32(errSecSuccess) else {
+            throw OGSSdkError.validation(
+                "KEYCHAIN_WRITE_FAILED: SecItemAdd failed with OSStatus \(addStatus)."
+            )
+        }
         #endif
     }
 
-    private static func readFromKeychain(service: String, account: String) -> OGSSession? {
+    private static func readFromKeychain(
+        service: String,
+        account: String,
+        ops: OGSKeychainOperations
+    ) -> OGSSession? {
         #if canImport(Security)
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -458,9 +594,8 @@ public final class OGSKeychainSessionStore: OGSSessionStore, @unchecked Sendable
             kSecReturnData as String: kCFBooleanTrue as Any,
             kSecMatchLimit as String: kSecMatchLimitOne
         ]
-        var result: AnyObject?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
-        guard status == errSecSuccess, let data = result as? Data else {
+        let (status, result) = ops.copyMatching(query)
+        guard status == Int32(errSecSuccess), let data = result as? Data else {
             return nil
         }
         return try? JSONDecoder().decode(OGSSession.self, from: data)
@@ -469,7 +604,11 @@ public final class OGSKeychainSessionStore: OGSSessionStore, @unchecked Sendable
         #endif
     }
 
-    private static func deleteFromKeychain(service: String, account: String) {
+    private static func deleteFromKeychain(
+        service: String,
+        account: String,
+        ops: OGSKeychainOperations
+    ) throws {
         #if canImport(Security)
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -477,7 +616,12 @@ public final class OGSKeychainSessionStore: OGSSessionStore, @unchecked Sendable
             kSecAttrAccount as String: account,
             kSecAttrSynchronizable as String: kCFBooleanFalse as Any
         ]
-        _ = SecItemDelete(query as CFDictionary)
+        let status = ops.delete(query)
+        guard status == Int32(errSecSuccess) || status == Int32(errSecItemNotFound) else {
+            throw OGSSdkError.validation(
+                "KEYCHAIN_DELETE_FAILED: SecItemDelete failed with OSStatus \(status)."
+            )
+        }
         #endif
     }
 }
@@ -523,11 +667,22 @@ public final class OGSTrustedDeviceCrypto: @unchecked Sendable {
     private let lock = NSLock()
     public let useKeychain: Bool
     private let keyTagPrefix: String
+    private let keychainOps: OGSKeychainOperations
     private var memoryKeys: [String: P256.Signing.PrivateKey] = [:]
+    private var _lastKeychainStatus: Int32 = 0
 
-    public init(useKeychain: Bool = true, keyTagPrefix: String = "com.ogsstudio.ogsdk.trusted_device.") {
+    public var lastKeychainStatus: Int32 {
+        lock.withLock { _lastKeychainStatus }
+    }
+
+    public init(
+        useKeychain: Bool = true,
+        keyTagPrefix: String = "com.ogsstudio.ogsdk.trusted_device.",
+        keychainOps: OGSKeychainOperations = .live
+    ) {
         self.useKeychain = useKeychain
         self.keyTagPrefix = keyTagPrefix
+        self.keychainOps = keychainOps
     }
 
     public static func canonicalDeviceProofMessage(
@@ -543,16 +698,25 @@ public final class OGSTrustedDeviceCrypto: @unchecked Sendable {
         guard (8...128).contains(deviceId.count) else {
             throw OGSSdkError.validation("device_id must be between 8 and 128 characters.")
         }
-        #if canImport(Security)
-        if useKeychain, let secKey = try? loadOrCreateSecKey(deviceId: deviceId),
-           let pubKey = SecKeyCopyPublicKey(secKey),
-           let external = SecKeyCopyExternalRepresentation(pubKey, nil) as Data?,
-           external.count == 65, external[0] == 0x04 {
+        if useKeychain {
+            #if canImport(Security)
+            let secKey = try loadOrCreateSecKey(deviceId: deviceId)
+            guard let pubKey = SecKeyCopyPublicKey(secKey),
+                  let external = SecKeyCopyExternalRepresentation(pubKey, nil) as Data?,
+                  external.count == 65, external[0] == 0x04 else {
+                throw OGSSdkError.validation(
+                    "DEVICE_KEYCHAIN_UNAVAILABLE: Failed to export P-256 public key from Keychain."
+                )
+            }
             let x = Self.base64UrlEncode(external.subdata(in: 1..<33))
             let y = Self.base64UrlEncode(external.subdata(in: 33..<65))
             return OGSEcP256PublicKeyJwk(x: x, y: y)
+            #else
+            throw OGSSdkError.validation(
+                "DEVICE_KEYCHAIN_UNAVAILABLE: Apple Security framework unavailable on this platform."
+            )
+            #endif
         }
-        #endif
         let priv = getOrCreateMemoryKey(deviceId: deviceId)
         let raw = priv.publicKey.x963Representation
         guard raw.count == 65, raw[0] == 0x04 else {
@@ -585,19 +749,28 @@ public final class OGSTrustedDeviceCrypto: @unchecked Sendable {
         )
         let messageData = Data(canonical.utf8)
 
-        #if canImport(Security)
-        if useKeychain, let secKey = loadSecKey(deviceId: deviceId) {
+        if useKeychain {
+            #if canImport(Security)
+            guard let secKey = try loadSecKey(deviceId: deviceId) else {
+                throw OGSSdkError.validation("No trusted device keypair found for '\(deviceId)'. Call trustDevice() first.")
+            }
             var error: Unmanaged<CFError>?
-            if let sig = SecKeyCreateSignature(
+            guard let sig = SecKeyCreateSignature(
                 secKey,
                 .ecdsaSignatureMessageX962SHA256,
                 messageData as CFData,
                 &error
-            ) as Data? {
-                return "\(deviceId).\(timestampUnixSec).\(nonce).\(Self.base64UrlEncode(sig))"
+            ) as Data? else {
+                let reason = (error?.takeRetainedValue() as Error?)?.localizedDescription ?? "unknown error"
+                throw OGSSdkError.validation("DEVICE_KEYCHAIN_UNAVAILABLE: SecKeyCreateSignature failed: \(reason)")
             }
+            return "\(deviceId).\(timestampUnixSec).\(nonce).\(Self.base64UrlEncode(sig))"
+            #else
+            throw OGSSdkError.validation(
+                "DEVICE_KEYCHAIN_UNAVAILABLE: Apple Security framework unavailable on this platform."
+            )
+            #endif
         }
-        #endif
 
         let priv: P256.Signing.PrivateKey? = lock.withLock { memoryKeys[deviceId] }
         guard let priv else {
@@ -608,6 +781,10 @@ public final class OGSTrustedDeviceCrypto: @unchecked Sendable {
     }
 
     public func deleteKey(deviceId: String) {
+        _ = try? deleteKeyThrowing(deviceId: deviceId)
+    }
+
+    public func deleteKeyThrowing(deviceId: String) throws {
         lock.lock()
         memoryKeys.removeValue(forKey: deviceId)
         lock.unlock()
@@ -619,7 +796,13 @@ public final class OGSTrustedDeviceCrypto: @unchecked Sendable {
                 kSecAttrApplicationTag as String: tag,
                 kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom
             ]
-            _ = SecItemDelete(query as CFDictionary)
+            let status = keychainOps.delete(query)
+            lock.withLock { _lastKeychainStatus = status }
+            guard status == Int32(errSecSuccess) || status == Int32(errSecItemNotFound) else {
+                throw OGSSdkError.validation(
+                    "DEVICE_KEYCHAIN_UNAVAILABLE: SecItemDelete failed with OSStatus \(status)."
+                )
+            }
         }
         #endif
     }
@@ -636,7 +819,7 @@ public final class OGSTrustedDeviceCrypto: @unchecked Sendable {
     }
 
     #if canImport(Security)
-    private func loadSecKey(deviceId: String) -> SecKey? {
+    private func loadSecKey(deviceId: String) throws -> SecKey? {
         let tag = Data("\(keyTagPrefix)\(deviceId)".utf8)
         let query: [String: Any] = [
             kSecClass as String: kSecClassKey,
@@ -644,14 +827,21 @@ public final class OGSTrustedDeviceCrypto: @unchecked Sendable {
             kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
             kSecReturnRef as String: true
         ]
-        var item: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &item)
-        guard status == errSecSuccess else { return nil }
+        let (status, item) = keychainOps.copyMatching(query)
+        lock.withLock { _lastKeychainStatus = status }
+        if status == Int32(errSecItemNotFound) {
+            return nil
+        }
+        guard status == Int32(errSecSuccess), let item else {
+            throw OGSSdkError.validation(
+                "DEVICE_KEYCHAIN_UNAVAILABLE: SecItemCopyMatching failed with OSStatus \(status)."
+            )
+        }
         return (item as! SecKey)
     }
 
     private func loadOrCreateSecKey(deviceId: String) throws -> SecKey {
-        if let existing = loadSecKey(deviceId: deviceId) {
+        if let existing = try loadSecKey(deviceId: deviceId) {
             return existing
         }
         let tag = Data("\(keyTagPrefix)\(deviceId)".utf8)
@@ -667,7 +857,10 @@ public final class OGSTrustedDeviceCrypto: @unchecked Sendable {
         ]
         var error: Unmanaged<CFError>?
         guard let key = SecKeyCreateRandomKey(attrs as CFDictionary, &error) else {
-            throw OGSSdkError.validation("SecKeyCreateRandomKey failed for trusted device.")
+            let reason = (error?.takeRetainedValue() as Error?)?.localizedDescription ?? "unknown error"
+            throw OGSSdkError.validation(
+                "DEVICE_KEYCHAIN_UNAVAILABLE: SecKeyCreateRandomKey failed for trusted device: \(reason)"
+            )
         }
         return key
     }
@@ -776,11 +969,45 @@ public final class OGSUserDefaultsConfigCacheStore: OGSConfigCacheStore, @unchec
 // MARK: - Lightweight Zero-PII Telemetry & Error Hook
 
 public struct OGSTelemetryEvent: Sendable, Codable, Equatable {
+    internal let queueId: UUID
     public let event: String
     public let timestampMs: Int64
     public let appId: String
     public let buildProfile: String
     public let props: [String: OGSJSONValue]
+
+    public init(
+        event: String,
+        timestampMs: Int64,
+        appId: String,
+        buildProfile: String,
+        props: [String: OGSJSONValue]
+    ) {
+        self.queueId = UUID()
+        self.event = event
+        self.timestampMs = timestampMs
+        self.appId = appId
+        self.buildProfile = buildProfile
+        self.props = props
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.queueId = UUID()
+        self.event = try container.decode(String.self, forKey: .event)
+        self.timestampMs = try container.decode(Int64.self, forKey: .timestampMs)
+        self.appId = try container.decode(String.self, forKey: .appId)
+        self.buildProfile = try container.decode(String.self, forKey: .buildProfile)
+        self.props = try container.decode([String: OGSJSONValue].self, forKey: .props)
+    }
+
+    public static func == (lhs: OGSTelemetryEvent, rhs: OGSTelemetryEvent) -> Bool {
+        lhs.event == rhs.event
+            && lhs.timestampMs == rhs.timestampMs
+            && lhs.appId == rhs.appId
+            && lhs.buildProfile == rhs.buildProfile
+            && lhs.props == rhs.props
+    }
 
     enum CodingKeys: String, CodingKey {
         case event
@@ -830,12 +1057,21 @@ public final class OGSTelemetryClient: @unchecked Sendable {
 
     @discardableResult
     public func track(_ event: String, props: [String: OGSJSONValue] = [:]) -> OGSTelemetryEvent? {
+        guard !event.unicodeScalars.contains(where: { $0.value == 0 }) else {
+            return nil
+        }
         let cleanName = event.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanName.isEmpty,
               cleanName.range(of: Self.eventNamePattern, options: .regularExpression) != nil else {
             return nil
         }
+        if Self.containsNulByte(props) {
+            return nil
+        }
         let redacted = Self.redactDictionary(props)
+        if Self.containsNulByte(redacted) {
+            return nil
+        }
         let entry = OGSTelemetryEvent(
             event: cleanName,
             timestampMs: Int64(Date().timeIntervalSince1970 * 1000),
@@ -850,6 +1086,30 @@ public final class OGSTelemetryClient: @unchecked Sendable {
         queue.append(entry)
         lock.unlock()
         return entry
+    }
+
+    private static func containsNulByte(_ dict: [String: OGSJSONValue], depth: Int = 0) -> Bool {
+        guard depth <= 8 else { return false }
+        for (k, v) in dict {
+            if k.unicodeScalars.contains(where: { $0.value == 0 }) || containsNulByte(v, depth: depth + 1) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func containsNulByte(_ value: OGSJSONValue, depth: Int = 0) -> Bool {
+        guard depth <= 8 else { return false }
+        switch value {
+        case .string(let s):
+            return s.unicodeScalars.contains(where: { $0.value == 0 })
+        case .array(let arr):
+            return arr.contains { containsNulByte($0, depth: depth + 1) }
+        case .object(let obj):
+            return containsNulByte(obj, depth: depth + 1)
+        case .bool, .int, .double, .null:
+            return false
+        }
     }
 
     public func pendingCount() -> Int {

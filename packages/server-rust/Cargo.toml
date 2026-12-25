@@ -1,6 +1,6 @@
 [package]
 name = "ogs-server-sdk"
-version = "1.1.0"
+version = "1.2.1"
 edition = "2024"
 license = "Apache-2.0"
 description = "Lightweight OGS Server Helper SDK for Rust: EdDSA JWKS Verifier with sv revocation, S2S Webhook Verifier (Ed25519 + HMAC-SHA256), and Managed Wallet Client."

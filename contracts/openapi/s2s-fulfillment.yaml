@@ -133,13 +133,13 @@ components:
       name: X-OGS-Key-Id
       in: header
       required: true
-      description: Public key ID matching OGS /.well-known/jwks.json
+      description: Public key ID matching GET /.well-known/ogs-outbox-jwks.json (dedicated outbox Ed25519 JWKS, strictly separate from identity /.well-known/jwks.json)
       schema: { type: string }
     SignatureHMAC:
       name: X-OGS-Signature
       in: header
       required: true
-      description: 'Compatibility HMAC-SHA256 over the same canonical "<timestamp>.<event_id>.<sha256_hex_raw_body>": sha256=<hex>'
+      description: 'Compatibility HMAC-SHA256 over the same canonical "<timestamp>.<event_id>.<sha256_hex_raw_body>": sha256=<hex>. Receivers configuring OGS_OUTBOX_HMAC_SECRET_B64 MUST base64-decode it to raw bytes before computing HMAC-SHA256.'
       schema: { type: string, pattern: '^sha256=[a-f0-9]{64}$' }
     Timestamp:
       name: X-OGS-Timestamp

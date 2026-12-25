@@ -513,3 +513,213 @@ fn transport_accepts_https_urls_and_events_include_full_fields() {
     assert_eq!(refund.currency_exponent, Some(2));
     assert_eq!(refund.refund_amount_minor_str.as_deref(), Some("999"));
 }
+
+struct RotatingExclusiveJwksTransport {
+    k1_x: String,
+    k2_x: String,
+    rotated_out: Arc<AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl HttpTransport for RotatingExclusiveJwksTransport {
+    async fn send(&self, _req: HttpRequest) -> Result<HttpResponse, TransportError> {
+        let keys = if !self.rotated_out.load(Ordering::SeqCst) {
+            vec![json!({
+                "kty": "OKP", "crv": "Ed25519", "alg": "EdDSA", "use": "sig", "kid": "k1", "x": self.k1_x
+            })]
+        } else {
+            vec![json!({
+                "kty": "OKP", "crv": "Ed25519", "alg": "EdDSA", "use": "sig", "kid": "k2", "x": self.k2_x
+            })]
+        };
+        Ok(HttpResponse {
+            status: 200,
+            headers: HashMap::new(),
+            body: serde_json::to_vec(&json!({"keys": keys})).unwrap(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn jwks_verifier_evicts_removed_keys_and_preserves_static_keys() {
+    let sk1 = SigningKey::from_bytes(&[0x41u8; 32]);
+    let sk2 = SigningKey::from_bytes(&[0x42u8; 32]);
+    let sk_static = SigningKey::from_bytes(&[0x43u8; 32]);
+    let rotated_out = Arc::new(AtomicBool::new(false));
+    let now_val = Arc::new(std::sync::atomic::AtomicI64::new(1_766_500_000));
+    let now_clone = now_val.clone();
+
+    let mut static_keys = HashMap::new();
+    static_keys.insert("k-static".to_string(), sk_static.verifying_key());
+
+    let verifier = JwksVerifier::new(JwksVerifierConfig {
+        jwks_url: Some("https://ogs.example.test/.well-known/jwks.json".to_string()),
+        expected_aud: Some("ogs-games".to_string()),
+        expected_tenant: Some("tnt_demo".to_string()),
+        refetch_cooldown_secs: 0,
+        static_keys,
+        transport: Some(Arc::new(RotatingExclusiveJwksTransport {
+            k1_x: URL_SAFE_NO_PAD.encode(sk1.verifying_key().to_bytes()),
+            k2_x: URL_SAFE_NO_PAD.encode(sk2.verifying_key().to_bytes()),
+            rotated_out: rotated_out.clone(),
+        })),
+        now_secs: Some(Arc::new(move || now_clone.load(Ordering::SeqCst))),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let make_tok = |sk: &SigningKey, kid: &str| {
+        sign_test_jwt(
+            sk,
+            kid,
+            "at+jwt",
+            json!({
+                "iss": DEFAULT_ISSUER,
+                "aud": ["ogs-games"],
+                "sub": "ogs_evict_rs",
+                "tenant_id": "tnt_demo",
+                "app_id": "demo",
+                "role": "PLAYER",
+                "sv": 1,
+                "iat": 1_766_500_000,
+                "exp": 1_766_500_900
+            }),
+        )
+    };
+
+    let tok1 = make_tok(&sk1, "k1");
+    let tok2 = make_tok(&sk2, "k2");
+    let tok_static = make_tok(&sk_static, "k-static");
+
+    assert!(verifier.verify_access_token(&tok1).await.is_ok());
+    assert!(verifier.verify_access_token(&tok_static).await.is_ok());
+
+    // Rotate JWKS to {k2} only (evicting k1) and refresh
+    rotated_out.store(true, Ordering::SeqCst);
+    now_val.fetch_add(2, Ordering::SeqCst);
+    verifier.refresh_jwks().await.unwrap();
+
+    // k1 MUST be rejected even with valid exp
+    assert!(matches!(
+        verifier.verify_access_token(&tok1).await,
+        Err(JwksError::UnknownKid(_))
+    ));
+    // k2 and static key MUST succeed
+    assert!(verifier.verify_access_token(&tok2).await.is_ok());
+    assert!(verifier.verify_access_token(&tok_static).await.is_ok());
+}
+
+#[tokio::test]
+async fn jwks_verifier_rejects_multibyte_utf8_tokens_without_panicking() {
+    let sk = SigningKey::from_bytes(&[0x55u8; 32]);
+    let mut static_keys = HashMap::new();
+    static_keys.insert("k1".to_string(), sk.verifying_key());
+
+    let verifier = JwksVerifier::new(JwksVerifierConfig {
+        static_keys,
+        ..Default::default()
+    })
+    .unwrap();
+
+    for bad in ["🚀abc", "đăng nhập", "Bearer 🚀", "🚀🚀", "éééé"] {
+        let res = verifier.verify_access_token(bad).await;
+        assert!(
+            matches!(res, Err(JwksError::InvalidToken(_))),
+            "expected InvalidToken for {bad:?}, got {res:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn webhook_verifier_require_hmac_fail_closed_and_tenant_binding() {
+    let sk = SigningKey::from_bytes(&[0x66u8; 32]);
+    let mut keys = HashMap::new();
+    keys.insert("k1".to_string(), sk.verifying_key());
+
+    // require_hmac=true without hmac_secret MUST fail closed
+    assert!(matches!(
+        WebhookVerifier::new(WebhookVerifierConfig {
+            public_keys: keys.clone(),
+            require_hmac: true,
+            hmac_secret: None,
+            ..Default::default()
+        }),
+        Err(WebhookError::Config(_))
+    ));
+    assert!(matches!(
+        WebhookVerifier::new(WebhookVerifierConfig {
+            public_keys: keys.clone(),
+            require_hmac: true,
+            hmac_secret: Some(Vec::new()),
+            ..Default::default()
+        }),
+        Err(WebhookError::Config(_))
+    ));
+    // Whitespace-only expected_tenant_id / expected_app_id MUST fail closed as Config error
+    assert!(matches!(
+        WebhookVerifier::new(WebhookVerifierConfig {
+            public_keys: keys.clone(),
+            expected_tenant_id: Some("   ".to_string()),
+            ..Default::default()
+        }),
+        Err(WebhookError::Config(_))
+    ));
+    assert!(matches!(
+        WebhookVerifier::new(WebhookVerifierConfig {
+            public_keys: keys.clone(),
+            expected_app_id: Some("\t ".to_string()),
+            ..Default::default()
+        }),
+        Err(WebhookError::Config(_))
+    ));
+
+    let verifier = WebhookVerifier::new(WebhookVerifierConfig {
+        public_keys: keys,
+        expected_tenant_id: Some("tnt_alpha".to_string()),
+        expected_app_id: Some("app_alpha".to_string()),
+        now_secs: Some(Arc::new(|| 1_766_470_100)),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let sign_headers = |event_id: &str, body: &[u8]| {
+        let ts = "1766470090";
+        let msg = canonical_webhook_message(ts, event_id, body);
+        let sig = sk.sign(msg.as_bytes());
+        let mut h = HashMap::new();
+        h.insert("X-OGS-Timestamp".to_string(), ts.to_string());
+        h.insert("X-OGS-Event-Id".to_string(), event_id.to_string());
+        h.insert("X-OGS-Key-Id".to_string(), "k1".to_string());
+        h.insert(
+            "X-OGS-Signature-Ed25519".to_string(),
+            URL_SAFE_NO_PAD.encode(sig.to_bytes()),
+        );
+        h
+    };
+
+    let ok_body = br#"{"event_id":"evt_rs_ok","event_type":"SESSION_REVOKED","tenant_id":"tnt_alpha","app_id":"app_alpha","openid":"ogs_1","session_version":2,"reason":"logout","revoked_at":"2026-12-25T00:00:00Z"}"#;
+    let parsed = verifier
+        .verify_session_revoked(&sign_headers("evt_rs_ok", ok_body), ok_body)
+        .await
+        .unwrap();
+    assert_eq!(parsed.tenant_id, "tnt_alpha");
+
+    let cross_tenant_body = br#"{"event_id":"evt_rs_ot","event_type":"SESSION_REVOKED","tenant_id":"tnt_beta","app_id":"app_alpha","openid":"ogs_1","session_version":2,"reason":"logout","revoked_at":"2026-12-25T00:00:00Z"}"#;
+    assert!(matches!(
+        verifier
+            .verify_session_revoked(
+                &sign_headers("evt_rs_ot", cross_tenant_body),
+                cross_tenant_body
+            )
+            .await,
+        Err(WebhookError::TenantMismatch)
+    ));
+
+    let cross_app_body = br#"{"event_id":"evt_rs_oa","event_type":"SESSION_REVOKED","tenant_id":"tnt_alpha","app_id":"app_beta","openid":"ogs_1","session_version":2,"reason":"logout","revoked_at":"2026-12-25T00:00:00Z"}"#;
+    assert!(matches!(
+        verifier
+            .verify_session_revoked(&sign_headers("evt_rs_oa", cross_app_body), cross_app_body)
+            .await,
+        Err(WebhookError::TenantMismatch)
+    ));
+}

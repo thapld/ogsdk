@@ -466,3 +466,169 @@ test("server-ts WebhookVerifier: round-trip FulfillmentEvent & RefundNoticeEvent
   assert.equal(refund.currency_exponent, 2);
   assert.equal(refund.refund_amount_minor_str, "999");
 });
+
+test("server-ts JWKSVerifier: evicts signing keys removed from JWKS while preserving explicit staticKeys", async () => {
+  const kp1 = crypto.generateKeyPairSync("ed25519");
+  const kp2 = crypto.generateKeyPairSync("ed25519");
+  const kpStatic = crypto.generateKeyPairSync("ed25519");
+  let rotatedOut = false;
+
+  const mockFetch: typeof fetch = async () => {
+    const keys = rotatedOut
+      ? [{ kty: "OKP", crv: "Ed25519", alg: "EdDSA", use: "sig", kid: "k2", x: rawEd25519Pub(kp2.publicKey).toString("base64url") }]
+      : [{ kty: "OKP", crv: "Ed25519", alg: "EdDSA", use: "sig", kid: "k1", x: rawEd25519Pub(kp1.publicKey).toString("base64url") }];
+    return new Response(JSON.stringify({ keys }), { status: 200 });
+  };
+
+  let nowMs = 1766500000_000;
+  const verifier = new JWKSVerifier({
+    jwksUrl: "https://ogs.example.test/.well-known/jwks.json",
+    expectedAud: "ogs-games",
+    expectedTenant: "tnt_demo",
+    refetchCooldownMs: 1,
+    staticKeys: { "k-static": kpStatic.publicKey },
+    fetchImpl: mockFetch,
+    nowMs: () => nowMs,
+  });
+
+  const makeTok = (priv: crypto.KeyObject, kid: string) =>
+    signJwt(priv, kid, "at+jwt", {
+      iss: DEFAULT_ISSUER,
+      aud: ["ogs-games"],
+      sub: "ogs_evict_ts",
+      tenant_id: "tnt_demo",
+      app_id: "demo",
+      role: "PLAYER",
+      sv: 1,
+      iat: 1766500000,
+      exp: 1766500900,
+    });
+
+  const tok1 = makeTok(kp1.privateKey, "k1");
+  const tok2 = makeTok(kp2.privateKey, "k2");
+  const tokStatic = makeTok(kpStatic.privateKey, "k-static");
+
+  assert.equal((await verifier.verifyAccessToken(tok1)).sub, "ogs_evict_ts");
+  assert.equal((await verifier.verifyAccessToken(tokStatic)).sub, "ogs_evict_ts");
+
+  // Rotate JWKS to {k2} only and refresh
+  rotatedOut = true;
+  nowMs += 1000;
+  await verifier.refreshJwks();
+
+  // k1 MUST be rejected even though exp is still valid
+  await assert.rejects(
+    () => verifier.verifyAccessToken(tok1),
+    (err: unknown) => err instanceof OgsServerAuthError && err.code === "UNKNOWN_KID",
+  );
+  // k2 and explicit static key MUST succeed
+  assert.equal((await verifier.verifyAccessToken(tok2)).sub, "ogs_evict_ts");
+  assert.equal((await verifier.verifyAccessToken(tokStatic)).sub, "ogs_evict_ts");
+});
+
+test("server-ts WebhookVerifier: requireHmac fails closed without secret and expectedTenantId/expectedAppId rejects cross-tenant events", async () => {
+  const kp = crypto.generateKeyPairSync("ed25519");
+
+  assert.throws(
+    () => new WebhookVerifier({ publicKeys: { k1: kp.publicKey }, requireHmac: true }),
+    (err: unknown) => err instanceof OgsServerAuthError && err.code === "CONFIG_ERROR",
+  );
+  assert.throws(
+    () => new WebhookVerifier({ publicKeys: { k1: kp.publicKey }, requireHmac: true, hmacSecret: "" }),
+    (err: unknown) => err instanceof OgsServerAuthError && err.code === "CONFIG_ERROR",
+  );
+  assert.throws(
+    () => new WebhookVerifier({ publicKeys: { k1: kp.publicKey }, expectedTenantId: "   " }),
+    (err: unknown) => err instanceof OgsServerAuthError && err.code === "CONFIG_ERROR",
+  );
+  assert.throws(
+    () => new WebhookVerifier({ publicKeys: { k1: kp.publicKey }, expectedAppId: "\t " }),
+    (err: unknown) => err instanceof OgsServerAuthError && err.code === "CONFIG_ERROR",
+  );
+
+  const verifier = new WebhookVerifier({
+    publicKeys: { k1: kp.publicKey },
+    expectedTenantId: "tnt_alpha",
+    expectedAppId: "app_alpha",
+    nowMs: () => 1766470100_000,
+  });
+
+  const signHeaders = (eventId: string, rawBody: string) => {
+    const ts = "1766470090";
+    const msg = canonicalWebhookMessage(ts, eventId, rawBody);
+    const sig = crypto.sign(null, Buffer.from(msg, "utf8"), kp.privateKey).toString("base64url");
+    return {
+      "X-OGS-Timestamp": ts,
+      "X-OGS-Event-Id": eventId,
+      "X-OGS-Key-Id": "k1",
+      "X-OGS-Signature-Ed25519": sig,
+    };
+  };
+
+  const okBody = JSON.stringify({
+    event_id: "evt_ts_ok",
+    event_type: "SESSION_REVOKED",
+    tenant_id: "tnt_alpha",
+    app_id: "app_alpha",
+    openid: "ogs_1",
+    session_version: 2,
+    reason: "logout",
+    revoked_at: "2026-12-25T00:00:00Z",
+  });
+  const okEvt = await verifier.verifySessionRevoked(signHeaders("evt_ts_ok", okBody), okBody);
+  assert.equal(okEvt.tenant_id, "tnt_alpha");
+
+  const crossTenantBody = JSON.stringify({
+    event_id: "evt_ts_other_t",
+    event_type: "SESSION_REVOKED",
+    tenant_id: "tnt_beta",
+    app_id: "app_alpha",
+    openid: "ogs_1",
+    session_version: 2,
+    reason: "logout",
+    revoked_at: "2026-12-25T00:00:00Z",
+  });
+  await assert.rejects(
+    () => verifier.verifySessionRevoked(signHeaders("evt_ts_other_t", crossTenantBody), crossTenantBody),
+    (err: unknown) => err instanceof OgsServerAuthError && err.code === "WEBHOOK_TENANT_MISMATCH",
+  );
+
+  const crossAppBody = JSON.stringify({
+    event_id: "evt_ts_other_a",
+    event_type: "SESSION_REVOKED",
+    tenant_id: "tnt_alpha",
+    app_id: "app_beta",
+    openid: "ogs_1",
+    session_version: 2,
+    reason: "logout",
+    revoked_at: "2026-12-25T00:00:00Z",
+  });
+  await assert.rejects(
+    () => verifier.verifySessionRevoked(signHeaders("evt_ts_other_a", crossAppBody), crossAppBody),
+    (err: unknown) => err instanceof OgsServerAuthError && err.code === "WEBHOOK_TENANT_MISMATCH",
+  );
+
+  // Signed JSON literal `null` or array MUST throw OgsServerAuthError (never raw TypeError)
+  await assert.rejects(
+    () => verifier.verify(signHeaders("evt_ts_null", "null"), "null"),
+    (err: unknown) => err instanceof OgsServerAuthError && err.code === "WEBHOOK_INVALID_PAYLOAD",
+  );
+  await assert.rejects(
+    () => verifier.verify(signHeaders("evt_ts_arr", "[]"), "[]"),
+    (err: unknown) => err instanceof OgsServerAuthError && err.code === "WEBHOOK_INVALID_PAYLOAD",
+  );
+
+  // Wave 8B R2 Sev-3 #4: verifyJson with malformed JSON MUST throw OgsServerAuthError even when tenant/app binding is unset
+  const unboundVerifier = new WebhookVerifier({
+    publicKeys: { k1: kp.publicKey },
+    nowMs: () => 1766470100_000,
+  });
+  await assert.rejects(
+    () => unboundVerifier.verifyJson(signHeaders("evt_ts_badjson", "{not-json"), "{not-json"),
+    (err: unknown) => err instanceof OgsServerAuthError && err.code === "WEBHOOK_INVALID_PAYLOAD",
+  );
+  await assert.rejects(
+    () => unboundVerifier.verifySessionRevoked(signHeaders("evt_ts_badjson2", "{not-json"), "{not-json"),
+    (err: unknown) => err instanceof OgsServerAuthError && err.code === "WEBHOOK_INVALID_PAYLOAD",
+  );
+});

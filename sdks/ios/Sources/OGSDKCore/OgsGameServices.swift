@@ -1007,9 +1007,11 @@ private enum OGSGameServicesValidator {
     }
 }
 
-@objc public final class OGSAnalyticsClient: NSObject, Sendable {
+@objc public final class OGSAnalyticsClient: NSObject, @unchecked Sendable {
     private let telemetry: OGSTelemetryClient
     private let http: OGSHttpClient
+    private let retryLock = NSLock()
+    private var consecutive500ByEventId: [UUID: Int] = [:]
 
     public init(telemetry: OGSTelemetryClient, http: OGSHttpClient) {
         self.telemetry = telemetry
@@ -1033,7 +1035,20 @@ private enum OGSGameServicesValidator {
         let events: [AnalyticsEventPayload]
     }
 
+    private final class FlushState: @unchecked Sendable {
+        var anyChunkSucceeded = false
+        var countedInFlush: Set<UUID> = []
+        var held500Events: [OGSTelemetryEvent] = []
+        var last500Error: Error?
+    }
+
     private static let maxAnalyticsBatchBytes = 56 * 1024
+    private static let max5xxRetriesBeforeBisect = 3
+
+    private static func isServer500PoisonCandidate(_ error: Error) -> Bool {
+        guard let sdkErr = error as? OGSSdkError, case .api(let payload) = sdkErr else { return false }
+        return payload.httpStatus == 500
+    }
 
     private static func isTransientFlushError(_ error: Error) -> Bool {
         guard let sdkErr = error as? OGSSdkError else { return true }
@@ -1061,6 +1076,10 @@ private enum OGSGameServicesValidator {
                 session_id: sessionId
             )
             guard let encoded = try? encoder.encode(payload) else { continue }
+            if let encodedStr = String(data: encoded, encoding: .utf8),
+               encodedStr.unicodeScalars.contains(where: { $0.value == 0 }) || encodedStr.contains("\\u0000") {
+                continue
+            }
             let evBytes = encoded.count
             if 13 + evBytes > Self.maxAnalyticsBatchBytes {
                 continue
@@ -1084,7 +1103,8 @@ private enum OGSGameServicesValidator {
     private func sendAnalyticsChunk(
         _ chunk: [OGSTelemetryEvent],
         remaining: [[OGSTelemetryEvent]],
-        sessionId: String?
+        sessionId: String?,
+        state: FlushState
     ) async throws -> Int {
         let payloads = chunk.map { ev in
             AnalyticsEventPayload(
@@ -1102,10 +1122,60 @@ private enum OGSGameServicesValidator {
                 bodyData: body,
                 authenticated: true
             )
+            state.anyChunkSucceeded = true
+            retryLock.withLock {
+                for ev in chunk {
+                    consecutive500ByEventId.removeValue(forKey: ev.queueId)
+                }
+            }
             return resp.accepted
         } catch {
+            // NEVER bisect on 502/503/504 (gateway/outage statuses): requeue immediately with 1 request per flush.
+            if Self.isServer500PoisonCandidate(error) {
+                state.last500Error = error
+                let maxAttempts: Int = retryLock.withLock {
+                    var highest = 0
+                    for ev in chunk {
+                        var count = consecutive500ByEventId[ev.queueId] ?? 0
+                        // Count at most ONE attempt per flush per event (never per bisect recursion level).
+                        if state.countedInFlush.insert(ev.queueId).inserted {
+                            count += 1
+                            consecutive500ByEventId[ev.queueId] = count
+                        }
+                        if count > highest { highest = count }
+                    }
+                    return highest
+                }
+                if maxAttempts < Self.max5xxRetriesBeforeBisect {
+                    var toRequeue = state.held500Events
+                    toRequeue.append(contentsOf: chunk)
+                    for rem in remaining {
+                        toRequeue.append(contentsOf: rem)
+                    }
+                    telemetry.requeueFront(toRequeue)
+                    throw error
+                }
+                if chunk.count > 1 {
+                    let mid = chunk.count / 2
+                    let left = Array(chunk[..<mid])
+                    let right = Array(chunk[mid...])
+                    let leftAccepted = try await sendAnalyticsChunk(left, remaining: [right] + remaining, sessionId: sessionId, state: state)
+                    let rightAccepted = try await sendAnalyticsChunk(right, remaining: remaining, sessionId: sessionId, state: state)
+                    return leftAccepted + rightAccepted
+                }
+                // Single 500-failing event: drop only if another chunk succeeded in this flush; otherwise hold.
+                if let only = chunk.first {
+                    if state.anyChunkSucceeded {
+                        retryLock.withLock { _ = consecutive500ByEventId.removeValue(forKey: only.queueId) }
+                    } else {
+                        state.held500Events.append(only)
+                    }
+                }
+                return 0
+            }
             if Self.isTransientFlushError(error) {
-                var toRequeue = chunk
+                var toRequeue: [OGSTelemetryEvent] = state.anyChunkSucceeded ? [] : state.held500Events
+                toRequeue.append(contentsOf: chunk)
                 for rem in remaining {
                     toRequeue.append(contentsOf: rem)
                 }
@@ -1121,8 +1191,8 @@ private enum OGSGameServicesValidator {
                 let mid = chunk.count / 2
                 let left = Array(chunk[..<mid])
                 let right = Array(chunk[mid...])
-                let leftAccepted = try await sendAnalyticsChunk(left, remaining: [right] + remaining, sessionId: sessionId)
-                let rightAccepted = try await sendAnalyticsChunk(right, remaining: remaining, sessionId: sessionId)
+                let leftAccepted = try await sendAnalyticsChunk(left, remaining: [right] + remaining, sessionId: sessionId, state: state)
+                let rightAccepted = try await sendAnalyticsChunk(right, remaining: remaining, sessionId: sessionId, state: state)
                 return leftAccepted + rightAccepted
             }
             return 0
@@ -1131,13 +1201,58 @@ private enum OGSGameServicesValidator {
 
     public func flush(sessionId: String? = nil) async throws -> OGSAnalyticsIngestResponse {
         var totalAccepted = 0
+        let state = FlushState()
         while telemetry.pendingCount() > 0 {
             let taken = telemetry.takeBatch(maxCount: 50)
             if taken.isEmpty { break }
             let chunks = splitAnalyticsBySize(taken, sessionId: sessionId)
             for idx in chunks.indices {
                 let rem = idx + 1 < chunks.count ? Array(chunks[(idx + 1)...]) : []
-                totalAccepted += try await sendAnalyticsChunk(chunks[idx], remaining: rem, sessionId: sessionId)
+                totalAccepted += try await sendAnalyticsChunk(chunks[idx], remaining: rem, sessionId: sessionId, state: state)
+            }
+        }
+        if !state.held500Events.isEmpty {
+            if state.anyChunkSucceeded {
+                // Mid-bisect recovery guard: retry each earlier held single event ONCE while the server is healthy.
+                // Deliver it if it succeeds; drop ONLY if it still returns 500 on this single-event retry.
+                for idx in state.held500Events.indices {
+                    let ev = state.held500Events[idx]
+                    let payload = AnalyticsEventPayload(
+                        name: ev.event,
+                        props: ev.props,
+                        client_ts: ev.timestampMs / 1000,
+                        session_id: sessionId
+                    )
+                    guard let body = try? JSONEncoder().encode(AnalyticsIngestBody(events: [payload])) else {
+                        retryLock.withLock { _ = consecutive500ByEventId.removeValue(forKey: ev.queueId) }
+                        continue
+                    }
+                    do {
+                        let resp: OGSAnalyticsIngestResponse = try await http.requestJSON(
+                            method: "POST",
+                            path: "/v1/analytics/events",
+                            bodyData: body,
+                            authenticated: true
+                        )
+                        retryLock.withLock { _ = consecutive500ByEventId.removeValue(forKey: ev.queueId) }
+                        totalAccepted += resp.accepted
+                    } catch {
+                        if Self.isServer500PoisonCandidate(error) {
+                            retryLock.withLock { _ = consecutive500ByEventId.removeValue(forKey: ev.queueId) }
+                        } else if Self.isTransientFlushError(error) {
+                            telemetry.requeueFront(Array(state.held500Events[idx...]))
+                            throw error
+                        } else {
+                            retryLock.withLock { _ = consecutive500ByEventId.removeValue(forKey: ev.queueId) }
+                        }
+                    }
+                }
+            } else {
+                // Full 500 outage (zero chunks succeeded): requeue ALL held events without dropping any and throw.
+                telemetry.requeueFront(state.held500Events)
+                if let err = state.last500Error {
+                    throw err
+                }
             }
         }
         return OGSAnalyticsIngestResponse(accepted: totalAccepted)

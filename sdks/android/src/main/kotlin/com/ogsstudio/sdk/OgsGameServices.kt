@@ -1100,6 +1100,9 @@ class OgsAnalyticsClient(
     private val telemetry: OgsTelemetryClient,
     private val http: OgsHttpClient
 ) {
+    private val retryLock = Any()
+    private val consecutive5xxByEvent = java.util.IdentityHashMap<OgsTelemetryEvent, Int>()
+
     @JvmOverloads
     fun track(eventName: String, props: Map<String, Any?> = emptyMap()): OgsTelemetryEvent? =
         telemetry.track(eventName, props)
@@ -1107,18 +1110,23 @@ class OgsAnalyticsClient(
     @JvmOverloads
     fun flush(sessionId: String? = null): OgsAnalyticsIngestResponse {
         val maxBatchBytes = 56 * 1024
+        val max5xxRetriesBeforeBisect = 3
 
-        fun serializeEvent(ev: OgsTelemetryEvent): Pair<JSONObject, Int>? = try {
-            val evObj = JSONObject().apply {
-                put("name", ev.event)
-                put("props", OgsGameServicesParser.toJsonValue(ev.props))
-                put("client_ts", ev.timestampMs / 1000L)
-                if (!sessionId.isNullOrBlank()) put("session_id", sessionId)
+        fun serializeEvent(ev: OgsTelemetryEvent): Pair<JSONObject, Int>? {
+            return try {
+                val evObj = JSONObject().apply {
+                    put("name", ev.event)
+                    put("props", OgsGameServicesParser.toJsonValue(ev.props))
+                    put("client_ts", ev.timestampMs / 1000L)
+                    if (!sessionId.isNullOrBlank()) put("session_id", sessionId)
+                }
+                val rawStr = evObj.toString()
+                if (rawStr.indexOf('\u0000') >= 0 || rawStr.contains("\\u0000")) return null
+                val bytes = rawStr.toByteArray(Charsets.UTF_8).size
+                if (13 + bytes > maxBatchBytes) null else (evObj to bytes)
+            } catch (_: Exception) {
+                null
             }
-            val bytes = evObj.toString().toByteArray(Charsets.UTF_8).size
-            if (13 + bytes > maxBatchBytes) null else (evObj to bytes)
-        } catch (_: Exception) {
-            null
         }
 
         fun splitBySize(items: List<OgsTelemetryEvent>): List<List<OgsTelemetryEvent>> {
@@ -1144,6 +1152,9 @@ class OgsAnalyticsClient(
             return chunks
         }
 
+        fun isServer500PoisonCandidate(e: Throwable): Boolean =
+            e is OgsException && e.httpStatus == 500
+
         fun isTransientError(e: Throwable): Boolean = when (e) {
             is OgsNetworkException -> true
             is OgsException -> e.httpStatus == 0 || e.httpStatus == 401 || e.httpStatus == 408 || e.httpStatus == 429 || e.httpStatus >= 500
@@ -1151,6 +1162,11 @@ class OgsAnalyticsClient(
         }
 
         var totalAccepted = 0
+        var anyChunkSucceeded = false
+        val countedInFlush = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<OgsTelemetryEvent, Boolean>())
+        val held500Events = ArrayList<OgsTelemetryEvent>()
+        var last500Error: Exception? = null
+
         fun sendChunk(chunk: List<OgsTelemetryEvent>, remaining: List<List<OgsTelemetryEvent>>) {
             val eventsArr = JSONArray()
             for (ev in chunk) {
@@ -1165,10 +1181,57 @@ class OgsAnalyticsClient(
                     body = JSONObject().put("events", eventsArr),
                     authenticated = true
                 )
+                anyChunkSucceeded = true
+                synchronized(retryLock) {
+                    for (ev in chunk) consecutive5xxByEvent.remove(ev)
+                }
                 totalAccepted += resp.optInt("accepted", eventsArr.length())
             } catch (e: Exception) {
+                // NEVER bisect on 502/503/504 (gateway/outage statuses): requeue immediately with 1 request per flush.
+                if (isServer500PoisonCandidate(e)) {
+                    last500Error = e
+                    var maxAttempts = 0
+                    synchronized(retryLock) {
+                        for (ev in chunk) {
+                            var count = consecutive5xxByEvent[ev] ?: 0
+                            // Count at most ONE attempt per flush per event (never per bisect recursion level).
+                            if (countedInFlush.add(ev)) {
+                                count += 1
+                                consecutive5xxByEvent[ev] = count
+                            }
+                            if (count > maxAttempts) maxAttempts = count
+                        }
+                    }
+                    if (maxAttempts < max5xxRetriesBeforeBisect) {
+                        val toRequeue = ArrayList<OgsTelemetryEvent>(held500Events.size + chunk.size)
+                        toRequeue.addAll(held500Events)
+                        toRequeue.addAll(chunk)
+                        for (rem in remaining) toRequeue.addAll(rem)
+                        telemetry.requeueFront(toRequeue)
+                        throw e
+                    }
+                    if (chunk.size > 1) {
+                        val mid = chunk.size / 2
+                        val left = chunk.subList(0, mid)
+                        val right = chunk.subList(mid, chunk.size)
+                        val nextRem = ArrayList<List<OgsTelemetryEvent>>(remaining.size + 1)
+                        nextRem.add(right)
+                        nextRem.addAll(remaining)
+                        sendChunk(left, nextRem)
+                        sendChunk(right, remaining)
+                        return
+                    }
+                    // Single 500-failing event: drop only if another chunk succeeded in this flush; otherwise hold.
+                    if (anyChunkSucceeded) {
+                        synchronized(retryLock) { consecutive5xxByEvent.remove(chunk[0]) }
+                    } else {
+                        held500Events.add(chunk[0])
+                    }
+                    return
+                }
                 if (isTransientError(e)) {
                     val toRequeue = ArrayList<OgsTelemetryEvent>(chunk.size)
+                    if (!anyChunkSucceeded) toRequeue.addAll(held500Events)
                     toRequeue.addAll(chunk)
                     for (rem in remaining) toRequeue.addAll(rem)
                     telemetry.requeueFront(toRequeue)
@@ -1196,6 +1259,40 @@ class OgsAnalyticsClient(
             for (i in chunks.indices) {
                 val rem = if (i + 1 < chunks.size) chunks.subList(i + 1, chunks.size) else emptyList()
                 sendChunk(chunks[i], rem)
+            }
+        }
+        if (held500Events.isNotEmpty()) {
+            if (anyChunkSucceeded) {
+                // Mid-bisect recovery guard: retry each earlier held single event ONCE while the server is healthy.
+                // Deliver it if it succeeds; drop ONLY if it still returns 500 on this single-event retry.
+                for (idx in held500Events.indices) {
+                    val ev = held500Events[idx]
+                    val ser = serializeEvent(ev) ?: continue
+                    val singleArr = JSONArray().put(ser.first)
+                    try {
+                        val resp = http.requestJson(
+                            method = "POST",
+                            path = "/v1/analytics/events",
+                            body = JSONObject().put("events", singleArr),
+                            authenticated = true
+                        )
+                        synchronized(retryLock) { consecutive5xxByEvent.remove(ev) }
+                        totalAccepted += resp.optInt("accepted", 1)
+                    } catch (retryErr: Exception) {
+                        if (isServer500PoisonCandidate(retryErr)) {
+                            synchronized(retryLock) { consecutive5xxByEvent.remove(ev) }
+                        } else if (isTransientError(retryErr)) {
+                            telemetry.requeueFront(held500Events.subList(idx, held500Events.size))
+                            throw retryErr
+                        } else {
+                            synchronized(retryLock) { consecutive5xxByEvent.remove(ev) }
+                        }
+                    }
+                }
+            } else {
+                // Full 500 outage (zero chunks succeeded): requeue ALL held events without dropping any and throw.
+                telemetry.requeueFront(held500Events)
+                throw last500Error!!
             }
         }
         return OgsAnalyticsIngestResponse(totalAccepted)

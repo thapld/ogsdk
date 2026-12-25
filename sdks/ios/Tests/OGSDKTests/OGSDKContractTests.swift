@@ -914,64 +914,68 @@ private enum OGSDKContractTestRunner {
         }
 
         // Unity C-ABI init + fail-closed invoke_profile_method smoke test
-        OGSUnityBridgeRuntime.shared.reset()
-        defer { OGSUnityBridgeRuntime.shared.reset() }
-        let initPtr = #"{"base_url":"https://api.ogs.example.com","app_id":"demo_app","tenant_id":"tnt_1","version":"1.0.0","build_profile":"STORE_SAFE"}"#.withCString {
-            ogsdk_ios_initialize($0)
-        }
-        guard let initPtr else { throw OGSSdkError.validation("nil initPtr") }
-        let initStr = String(cString: initPtr)
-        ogsdk_ios_free_string(initPtr)
-        guard initStr.contains(#""ok":true"#) else {
-            throw OGSSdkError.validation("Expected Unity bridge initialize ok:true, got \(initStr)")
+        try OGSUnityBridgeTestLock.withLock {
+            OGSUnityBridgeRuntime.shared.reset()
+            defer { OGSUnityBridgeRuntime.shared.reset() }
+            let initPtr = #"{"base_url":"https://api.ogs.example.com","app_id":"demo_app","tenant_id":"tnt_1","version":"1.0.0","build_profile":"STORE_SAFE"}"#.withCString {
+                ogsdk_ios_initialize($0)
+            }
+            guard let initPtr else { throw OGSSdkError.validation("nil initPtr") }
+            let initStr = String(cString: initPtr)
+            ogsdk_ios_free_string(initPtr)
+            guard initStr.contains(#""ok":true"#) else {
+                throw OGSSdkError.validation("Expected Unity bridge initialize ok:true, got \(initStr)")
+            }
         }
     }
 
     public static func verifyNonStoreUnityBridgeRegistration() throws {
-        OGSUnityBridgeRuntime.shared.reset()
-        defer { OGSUnityBridgeRuntime.shared.reset() }
+        try OGSUnityBridgeTestLock.withLock {
+            OGSUnityBridgeRuntime.shared.reset()
+            defer { OGSUnityBridgeRuntime.shared.reset() }
 
-        let transport = MockTransport { req in
-            switch req.url.path {
-            case "/v1/auth/telegram/miniapp":
-                return OGSHttpResponse(
-                    statusCode: 200,
-                    body: Data(#"{"access_token":"jwt.tg.1","refresh_token":"refresh_tg_12345678","token_type":"Bearer","expires_in":900,"openid":"ogs_tg_1"}"#.utf8)
-                )
-            case "/v1/billing/orders":
-                return OGSHttpResponse(
-                    statusCode: 201,
-                    body: Data(#"{"external_order_id":"ord_ns_1","status":"PENDING","sku_id":"sku_1","currency":"USD","gross_fiat_dec":"9.99","wallet_ownership_mode":"APP_OWNED_LEDGER"}"#.utf8)
-                )
-            case "/v1/messaging/telegram/otp":
-                return OGSHttpResponse(
-                    statusCode: 200,
-                    body: Data(#"{"dispatch_id":"dsp_tg_1","cooldown_sec":60}"#.utf8)
-                )
-            default:
-                return OGSHttpResponse(statusCode: 404)
+            let transport = MockTransport { req in
+                switch req.url.path {
+                case "/v1/auth/telegram/miniapp":
+                    return OGSHttpResponse(
+                        statusCode: 200,
+                        body: Data(#"{"access_token":"jwt.tg.1","refresh_token":"refresh_tg_12345678","token_type":"Bearer","expires_in":900,"openid":"ogs_tg_1"}"#.utf8)
+                    )
+                case "/v1/billing/orders":
+                    return OGSHttpResponse(
+                        statusCode: 201,
+                        body: Data(#"{"external_order_id":"ord_ns_1","status":"PENDING","sku_id":"sku_1","currency":"USD","gross_fiat_dec":"9.99","wallet_ownership_mode":"APP_OWNED_LEDGER"}"#.utf8)
+                    )
+                case "/v1/messaging/telegram/otp":
+                    return OGSHttpResponse(
+                        statusCode: 200,
+                        body: Data(#"{"dispatch_id":"dsp_tg_1","cooldown_sec":60}"#.utf8)
+                    )
+                default:
+                    return OGSHttpResponse(statusCode: 404)
+                }
             }
-        }
-        OGSUnityBridgeRuntime.shared.setTransportOverride(transport)
-        OGSUnityBridgeRuntime.shared.setSessionStoreOverride(OGSInMemorySessionStore())
+            OGSUnityBridgeRuntime.shared.setTransportOverride(transport)
+            OGSUnityBridgeRuntime.shared.setSessionStoreOverride(OGSInMemorySessionStore())
 
-        func invoke(_ fn: (UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?, _ json: String) throws -> String {
-            let ptr = json.withCString { fn($0) }
-            guard let ptr else { throw OGSSdkError.validation("nil bridge response") }
-            defer { ogsdk_ios_free_string(ptr) }
-            return String(cString: ptr)
-        }
+            func invoke(_ fn: (UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?, _ json: String) throws -> String {
+                let ptr = json.withCString { fn($0) }
+                guard let ptr else { throw OGSSdkError.validation("nil bridge response") }
+                defer { ogsdk_ios_free_string(ptr) }
+                return String(cString: ptr)
+            }
 
-        // 1. WEB_PORTAL_MINIAPP registration + loginTelegramMiniApp + createOrder
-        OGSWebPortalMiniAppSDK.registerWithUnityBridge()
-        let wpInit = try invoke(ogsdk_ios_initialize, #"{"base_url":"https://api.ogs.example.com","app_id":"portal","tenant_id":"tnt_1","version":"1.0.0","build_profile":"WEB_PORTAL_MINIAPP"}"#)
-        guard wpInit.contains(#""ok":true"#) else { throw OGSSdkError.validation("WEB_PORTAL_MINIAPP init failed: \(wpInit)") }
-        let tgRes = try invoke(ogsdk_ios_invoke_profile_method, #"{"method_name":"loginTelegramMiniApp","payload":{"init_data":"query_id=1&hash=abc"}}"#)
-        guard tgRes.contains(#""ok":true"#) && tgRes.contains("ogs_tg_1") else { throw OGSSdkError.validation("loginTelegramMiniApp failed: \(tgRes)") }
-        let wpOrd = try invoke(ogsdk_ios_create_order, #"{"sku_id":"sku_1","provider":"STRIPE","idempotency_key":"idem_wp_12345678"}"#)
-        guard wpOrd.contains(#""ok":true"#) && wpOrd.contains("ord_ns_1") else { throw OGSSdkError.validation("WEB_PORTAL_MINIAPP createOrder failed: \(wpOrd)") }
-        let tgOtp = try invoke(ogsdk_ios_invoke_profile_method, #"{"method_name":"sendTelegramOtp","payload":{"telegram_user_id":"123456789","purpose":"LOGIN"},"idempotency_key":"idem_tgotp_001"}"#)
-        guard tgOtp.contains(#""ok":true"#) && tgOtp.contains("dsp_tg_1") else { throw OGSSdkError.validation("WEB_PORTAL_MINIAPP sendTelegramOtp failed: \(tgOtp)") }
+            // 1. WEB_PORTAL_MINIAPP registration + loginTelegramMiniApp + createOrder
+            OGSWebPortalMiniAppSDK.registerWithUnityBridge()
+            let wpInit = try invoke(ogsdk_ios_initialize, #"{"base_url":"https://api.ogs.example.com","app_id":"portal","tenant_id":"tnt_1","version":"1.0.0","build_profile":"WEB_PORTAL_MINIAPP"}"#)
+            guard wpInit.contains(#""ok":true"#) else { throw OGSSdkError.validation("WEB_PORTAL_MINIAPP init failed: \(wpInit)") }
+            let tgRes = try invoke(ogsdk_ios_invoke_profile_method, #"{"method_name":"loginTelegramMiniApp","payload":{"init_data":"query_id=1&hash=abc"}}"#)
+            guard tgRes.contains(#""ok":true"#) && tgRes.contains("ogs_tg_1") else { throw OGSSdkError.validation("loginTelegramMiniApp failed: \(tgRes)") }
+            let wpOrd = try invoke(ogsdk_ios_create_order, #"{"sku_id":"sku_1","provider":"STRIPE","idempotency_key":"idem_wp_12345678"}"#)
+            guard wpOrd.contains(#""ok":true"#) && wpOrd.contains("ord_ns_1") else { throw OGSSdkError.validation("WEB_PORTAL_MINIAPP createOrder failed: \(wpOrd)") }
+            let tgOtp = try invoke(ogsdk_ios_invoke_profile_method, #"{"method_name":"sendTelegramOtp","payload":{"telegram_user_id":"123456789","purpose":"LOGIN"},"idempotency_key":"idem_tgotp_001"}"#)
+            guard tgOtp.contains(#""ok":true"#) && tgOtp.contains("dsp_tg_1") else { throw OGSSdkError.validation("WEB_PORTAL_MINIAPP sendTelegramOtp failed: \(tgOtp)") }
+        }
     }
 }
 

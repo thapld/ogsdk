@@ -79,6 +79,7 @@ const PROMO_CODE_MIN_LEN = 3;
 const PROMO_CODE_MAX_LEN = 64;
 const MAX_ANALYTICS_BATCH_SIZE = 50;
 const MAX_ANALYTICS_BATCH_BYTES = 56 * 1024;
+const MAX_ANALYTICS_5XX_RETRIES_BEFORE_BISECT = 3;
 
 function utf8ByteLength(str: string): number {
   let bytes = 0;
@@ -110,6 +111,10 @@ function isTransientAnalyticsError(err: unknown): boolean {
     return false;
   }
   return true;
+}
+
+function isServer500PoisonCandidate(err: unknown): boolean {
+  return err instanceof OgsError && err.httpStatus === 500;
 }
 
 function isBisectableAnalyticsError(err: unknown): boolean {
@@ -837,6 +842,8 @@ export function createI18nNamespace(deps: GameServicesDeps): OgsI18nNamespace {
 }
 
 export function createAnalyticsNamespace(deps: GameServicesDeps): OgsAnalyticsNamespace {
+  const consecutive5xxByEvent = new WeakMap<OgsTelemetryEvent, number>();
+
   return {
     track(eventName: string, props?: Readonly<Record<string, unknown>>): OgsTelemetryEvent | null {
       return deps.telemetry.track(eventName, props);
@@ -882,6 +889,11 @@ export function createAnalyticsNamespace(deps: GameServicesDeps): OgsAnalyticsNa
       };
 
       let totalAccepted = 0;
+      let anyChunkSucceeded = false;
+      const countedInFlush = new WeakSet<OgsTelemetryEvent>();
+      const held500Events: OgsTelemetryEvent[] = [];
+      let last500Error: unknown = null;
+
       const sendChunk = async (
         chunk: readonly OgsTelemetryEvent[],
         remainingChunks: readonly (readonly OgsTelemetryEvent[])[],
@@ -894,10 +906,58 @@ export function createAnalyticsNamespace(deps: GameServicesDeps): OgsAnalyticsNa
             auth: true,
             body: { events },
           });
+          anyChunkSucceeded = true;
+          for (let i = 0; i < chunk.length; i++) {
+            consecutive5xxByEvent.delete(chunk[i]);
+          }
           totalAccepted += typeof resp.accepted === "number" ? resp.accepted : chunk.length;
         } catch (err) {
+          // NEVER bisect on 502/503/504 (gateway/outage statuses): requeue immediately with 1 request per flush.
+          if (isServer500PoisonCandidate(err)) {
+            last500Error = err;
+            let maxAttempts = 0;
+            for (let i = 0; i < chunk.length; i++) {
+              const ev = chunk[i];
+              let count = consecutive5xxByEvent.get(ev) ?? 0;
+              // Count at most ONE attempt per flush per event (never per bisect recursion level).
+              if (!countedInFlush.has(ev)) {
+                countedInFlush.add(ev);
+                count += 1;
+                consecutive5xxByEvent.set(ev, count);
+              }
+              if (count > maxAttempts) {
+                maxAttempts = count;
+              }
+            }
+            if (maxAttempts < MAX_ANALYTICS_5XX_RETRIES_BEFORE_BISECT) {
+              const toRequeue: OgsTelemetryEvent[] = [...held500Events, ...chunk];
+              for (let j = 0; j < remainingChunks.length; j++) {
+                toRequeue.push(...remainingChunks[j]);
+              }
+              deps.telemetry.requeueFront(toRequeue);
+              throw err;
+            }
+            if (chunk.length > 1) {
+              const mid = Math.floor(chunk.length / 2);
+              const left = chunk.slice(0, mid);
+              const right = chunk.slice(mid);
+              await sendChunk(left, [right, ...remainingChunks]);
+              await sendChunk(right, remainingChunks);
+              return;
+            }
+            // Single 500-failing event: hold until flush proves server is healthy (anyChunkSucceeded == true).
+            if (anyChunkSucceeded) {
+              consecutive5xxByEvent.delete(chunk[0]);
+            } else {
+              held500Events.push(chunk[0]);
+            }
+            return;
+          }
           if (isTransientAnalyticsError(err)) {
-            const toRequeue: OgsTelemetryEvent[] = [...chunk];
+            const toRequeue: OgsTelemetryEvent[] = [
+              ...(anyChunkSucceeded ? [] : held500Events),
+              ...chunk,
+            ];
             for (let j = 0; j < remainingChunks.length; j++) {
               toRequeue.push(...remainingChunks[j]);
             }
@@ -923,6 +983,38 @@ export function createAnalyticsNamespace(deps: GameServicesDeps): OgsAnalyticsNa
         const chunks = splitBySize(taken);
         for (let i = 0; i < chunks.length; i++) {
           await sendChunk(chunks[i], chunks.slice(i + 1));
+        }
+      }
+      if (held500Events.length > 0) {
+        if (anyChunkSucceeded) {
+          // Mid-bisect recovery guard: retry each earlier held single event ONCE while the server is healthy.
+          // Deliver it if it succeeds; drop ONLY if it still returns 500 on this single-event retry.
+          for (let i = 0; i < held500Events.length; i++) {
+            const ev = held500Events[i];
+            try {
+              const resp = await deps.transport.requestJson<AnalyticsIngestResponse>({
+                method: "POST",
+                path: "/v1/analytics/events",
+                auth: true,
+                body: { events: [toInput(ev)] },
+              });
+              consecutive5xxByEvent.delete(ev);
+              totalAccepted += typeof resp.accepted === "number" ? resp.accepted : 1;
+            } catch (retryErr) {
+              if (isServer500PoisonCandidate(retryErr)) {
+                consecutive5xxByEvent.delete(ev);
+              } else if (isTransientAnalyticsError(retryErr)) {
+                deps.telemetry.requeueFront(held500Events.slice(i));
+                throw retryErr;
+              } else {
+                consecutive5xxByEvent.delete(ev);
+              }
+            }
+          }
+        } else {
+          // Full 500 outage (zero chunks succeeded): requeue ALL held events without dropping any and throw.
+          deps.telemetry.requeueFront(held500Events);
+          throw last500Error;
         }
       }
       return { accepted: totalAccepted };
