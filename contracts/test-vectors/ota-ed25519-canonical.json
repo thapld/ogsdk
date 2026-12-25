@@ -2,7 +2,9 @@
   "vector_version": "2.0.0",
   "description": "Shared OGS OTA Ed25519 canonical signing (v1 legacy + v2 hardened), stable SHA-256 canary bucketing, and Legacy Mobile camelCase compatibility golden test vectors for Go, Rust, Kotlin, Swift, Unity C#, and pure-JS Web SDKs (Chrome 83 compatible).",
   "canonical_format": "v1|<tenant_id>|<app_id>|<platform>|<channel>|<bundle_type>|<version>|<min_native_version>|<sha256>|<size_bytes>",
+  "canonical_format_per_game": "v1g|<game_slug>|<tenant_id>|<app_id>|<platform>|<channel>|<bundle_type>|<version>|<min_native_version>|<sha256>|<size_bytes>",
   "canonical_format_v2": "v2|<tenant_id>|<app_id>|<platform>|<channel>|<bundle_type>|<version>|<min_native_version>|<sha256>|<size_bytes>|<force_store_update>|<store_url>|<files_sha256>|<pointer_version>",
+  "canonical_format_v2_per_game": "v2g|<game_slug>|<tenant_id>|<app_id>|<platform>|<channel>|<bundle_type>|<version>|<min_native_version>|<sha256>|<size_bytes>|<force_store_update>|<store_url>|<files_sha256>|<pointer_version>",
   "files_sha256_formula": "SHA-256(join(sort_by_path_asc(files).map(f => f.path + '\\u0000' + f.sha256 + '\\u0000' + f.size_bytes + '\\n')))",
   "empty_files_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "canary_hash_formula": "uint32_be(SHA-256('v1|<tenant_id>|<app_id>|<channel>|<bundle_type>|<version>|<subject>')[0:4]) % 100 < rollout_percent",
@@ -15,6 +17,11 @@
     "key_id": "ogs-ota-test-ed25519-v2",
     "public_key_b64": "9sDfLlLgaAer0/bFZ7c6wEPVXCPwB4dn7d32ooUnpGg=",
     "public_key_hex": "f6c0df2e52e06807abd3f6c567b73ac043d55c23f0078767edddf6a28527a468"
+  },
+  "test_signing_key_per_game_v2": {
+    "key_id": "ogs-ota-test-ed25519-per-game-v2",
+    "public_key_b64": "fWcbEDnVzxh/Phwt8fHPsD6ZV9m7Hr3A+E2BNuAKDQo=",
+    "public_key_hex": "7d671b1039d5cf187f3e1c2df1f1cfb03e9957d9bb1ebdc0f84d8136e00a0d0a"
   },
   "signature_vectors": [
     {
@@ -381,5 +388,45 @@
       "ed25519KeyId": "ogs-ota-test-ed25519-v2",
       "publishedAt": "2026-12-23T09:00:00.000Z"
     }
-  }
+  },
+  "per_game_signature_v2_vectors": [
+    {
+      "name": "portal_per_game_card_demo_v2",
+      "tenant_id": "tnt_portal",
+      "app_id": "portal-global",
+      "game_slug": "card-demo",
+      "platform": "android",
+      "channel": "prod",
+      "bundle_type": "WEB_BUNDLE_ZIP",
+      "version": "1.2.0",
+      "min_native_version": "1.0.0",
+      "sha256": "bb244e3c81a8f20f431131f71c6d6d5bfc25e825c2659fb42ec9325f6c8bb9fd",
+      "size_bytes": 4096000,
+      "force_store_update": false,
+      "store_url": "",
+      "files": [],
+      "pointer_version": 3,
+      "expected_files_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "expected_canonical_string_v1": "v1g|card-demo|tnt_portal|portal-global|android|prod|WEB_BUNDLE_ZIP|1.2.0|1.0.0|bb244e3c81a8f20f431131f71c6d6d5bfc25e825c2659fb42ec9325f6c8bb9fd|4096000",
+      "expected_ed25519_sig_v1_b64": "FOJsXL4P05U3BuNbCcHRk+gVhYYwxbmk4dczuSFcVqQcxybazy3c8hzC/5G0y1jglHj2cGCXKkvt4Gv3NPm2CQ==",
+      "expected_canonical_string": "v2g|card-demo|tnt_portal|portal-global|android|prod|WEB_BUNDLE_ZIP|1.2.0|1.0.0|bb244e3c81a8f20f431131f71c6d6d5bfc25e825c2659fb42ec9325f6c8bb9fd|4096000|false||e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855|3",
+      "expected_ed25519_sig_b64": "ONHxbXfORnFZGJix+PvSxwqB5o9TuYNMFXr16KDmhzndpIZ2IFVrDU5iRZ3YZPBPPczD5t1a3hL5DjqQ3YCZBA=="
+    }
+  ],
+  "per_game_tamper_v2_vectors": [
+    {
+      "name": "cross_game_slug_replay_blocked",
+      "source_vector": "portal_per_game_card_demo_v2",
+      "tampered_canonical_string": "v2g|other-game|tnt_portal|portal-global|android|prod|WEB_BUNDLE_ZIP|1.2.0|1.0.0|bb244e3c81a8f20f431131f71c6d6d5bfc25e825c2659fb42ec9325f6c8bb9fd|4096000|false||e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855|3",
+      "ed25519_sig_b64": "ONHxbXfORnFZGJix+PvSxwqB5o9TuYNMFXr16KDmhzndpIZ2IFVrDU5iRZ3YZPBPPczD5t1a3hL5DjqQ3YCZBA==",
+      "expected_valid": false
+    },
+    {
+      "name": "per_game_to_app_level_replay_blocked",
+      "source_vector": "portal_per_game_card_demo_v2",
+      "tampered_canonical_string": "v2|tnt_portal|portal-global|android|prod|WEB_BUNDLE_ZIP|1.2.0|1.0.0|bb244e3c81a8f20f431131f71c6d6d5bfc25e825c2659fb42ec9325f6c8bb9fd|4096000|false||e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855|3",
+      "ed25519_sig_b64": "ONHxbXfORnFZGJix+PvSxwqB5o9TuYNMFXr16KDmhzndpIZ2IFVrDU5iRZ3YZPBPPczD5t1a3hL5DjqQ3YCZBA==",
+      "expected_valid": false
+    }
+  ]
 }

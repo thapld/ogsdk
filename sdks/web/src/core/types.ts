@@ -1,4 +1,5 @@
 import type { OtaNativeCryptoBridge } from "./ed25519.ts";
+import type { OgsLobbyCacheStore } from "./lobby.ts";
 import type {
   OtaRollbackEvent,
   OtaStateStorage,
@@ -32,7 +33,6 @@ export type OgsAuthMethod =
 
 export type CoreWalletOwnershipMode =
   | "APP_OWNED_LEDGER"
-  | "OGS_MANAGED_WALLET"
   | (string & {});
 
 export type StoreIapProvider = "APPLE_IAP" | "GOOGLE_IAP";
@@ -187,6 +187,7 @@ export interface OgsInitConfig {
   readonly otaInitialBundleVersion?: string;
   readonly otaMaxInflatedBytes?: number;
   readonly otaOnBootRollback?: (event: OtaRollbackEvent) => Promise<void> | void;
+  readonly lobbyCacheStore?: OgsLobbyCacheStore;
 }
 
 export interface TargetScope {
@@ -304,6 +305,21 @@ export interface OAuthTokenRequest extends CaptchaTokenOptions {
   readonly display_name?: string;
   readonly device_id?: string;
   readonly platform?: string;
+  readonly use_cookie?: boolean;
+}
+
+export interface PartnerLoginParams extends CaptchaTokenOptions {
+  readonly token?: string;
+  readonly partnerUid?: string;
+  readonly partner_uid?: string;
+  readonly timestamp?: number;
+  readonly nonce?: string;
+  readonly signature?: string;
+  readonly deviceIdHash?: string;
+  readonly device_id_hash?: string;
+  readonly displayName?: string;
+  readonly display_name?: string;
+  readonly device_id?: string;
   readonly use_cookie?: boolean;
 }
 

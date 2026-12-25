@@ -125,6 +125,7 @@ object OgsOtaCanonical {
     }
 
     @JvmStatic
+    @JvmOverloads
     fun buildCanonicalString(
         tenantId: String,
         appId: String,
@@ -134,7 +135,8 @@ object OgsOtaCanonical {
         version: String,
         minNativeVersion: String,
         sha256: String,
-        sizeBytes: Long
+        sizeBytes: Long,
+        gameSlug: String? = null
     ): String {
         validateCanonicalComponent("tenant_id", tenantId)
         validateCanonicalComponent("app_id", appId)
@@ -148,6 +150,23 @@ object OgsOtaCanonical {
         }
         if (sizeBytes < 1L) {
             throw OgsValidationException("Invalid canonical v1 size_bytes '$sizeBytes'.")
+        }
+        val slug = gameSlug?.trim().orEmpty()
+        if (slug.isNotEmpty()) {
+            validateCanonicalComponent("game_slug", slug)
+            return listOf(
+                "v1g",
+                slug,
+                tenantId,
+                appId,
+                platform,
+                channel,
+                bundleType,
+                version,
+                minNativeVersion,
+                sha256,
+                sizeBytes.toString()
+            ).joinToString("|")
         }
         return listOf(
             "v1",
@@ -213,7 +232,8 @@ object OgsOtaCanonical {
         storeUrl: String,
         files: List<OgsOtaDeltaFile> = emptyList(),
         pointerVersion: Long = 0L,
-        filesSha256Override: String? = null
+        filesSha256Override: String? = null,
+        gameSlug: String? = null
     ): String {
         validateCanonicalComponent("tenant_id", tenantId)
         validateCanonicalComponent("app_id", appId)
@@ -259,6 +279,28 @@ object OgsOtaCanonical {
             } else {
                 computeFilesSha256(files)
             }
+        }
+
+        val slug = gameSlug?.trim().orEmpty()
+        if (slug.isNotEmpty()) {
+            validateCanonicalComponent("game_slug", slug)
+            return listOf(
+                "v2g",
+                slug,
+                tenantId,
+                appId,
+                platform,
+                channel,
+                bundleType,
+                version,
+                minNativeVersion,
+                sha256,
+                sizeBytes.toString(),
+                if (forceStoreUpdate) "true" else "false",
+                storeUrl,
+                filesHash,
+                pointerVersion.toString()
+            ).joinToString("|")
         }
 
         return listOf(

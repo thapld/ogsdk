@@ -349,6 +349,54 @@ class OgsAuthClient @JvmOverloads constructor(
     }
 
     @JvmOverloads
+    fun loginWithPartner(
+        partnerSlug: String,
+        token: String? = null,
+        partnerUid: String? = null,
+        timestamp: Long? = null,
+        nonce: String? = null,
+        signature: String? = null,
+        deviceIdHash: String? = null,
+        displayName: String? = null,
+        captchaProvider: String? = null,
+        captchaToken: String? = null,
+        deviceProof: String? = null,
+        deviceId: String? = null
+    ): OgsSession {
+        val slug = partnerSlug.trim()
+        if (!Regex("^[a-z0-9_-]{2,48}$").matches(slug)) {
+            throw OgsValidationException("partnerSlug must match ^[a-z0-9_-]{2,48}$.")
+        }
+        val boundDeviceId = deviceId?.takeIf { it.isNotBlank() }
+            ?: extractDeviceIdFromProof(deviceProof)
+            ?: config.deviceId
+        val body = JSONObject().apply {
+            put("partner_slug", slug)
+            token?.let { put("token", it) }
+            partnerUid?.let { put("partner_uid", it) }
+            timestamp?.let { put("timestamp", it) }
+            nonce?.let { put("nonce", it) }
+            signature?.let { put("signature", it) }
+            deviceIdHash?.let { put("device_id_hash", it) }
+            displayName?.let { put("display_name", it) }
+        }
+        val session = OgsContractValidator.parseSession(
+            http.requestJson(
+                method = "POST",
+                path = "/v1/auth/partner/exchange",
+                body = body,
+                includeAppKey = true,
+                extraHeaders = securityHeaders(
+                    captchaProvider = captchaProvider,
+                    captchaToken = captchaToken,
+                    deviceProof = deviceProof
+                )
+            )
+        )
+        return persistSession(session, boundDeviceId)
+    }
+
+    @JvmOverloads
     fun refreshToken(
         refreshTokenOverride: String? = null,
         deviceIdOverride: String? = null
@@ -998,6 +1046,18 @@ class OgsSdk @JvmOverloads constructor(
         )
     }
 
+    // Wave 9B: Namespace #15 — Multi-Release Lobby & Per-Game OTA
+    val lobby: OgsLobbyClient = OgsLobbyClient(
+        config = initConfig,
+        billingBridge = billingBridge,
+        http = http,
+        ota = ota,
+        sessionStore = this.sessionStore,
+        cacheStore = initConfig.lobbyCacheStore ?: OgsFileLobbyCacheStore(
+            java.io.File(initConfig.otaCacheDir ?: context?.cacheDir ?: java.io.File(System.getProperty("java.io.tmpdir") ?: "/tmp"), "ogs-lobby-cache")
+        )
+    )
+
     fun buildProfile(): String = billingBridge.buildProfile()
     fun allowedProviders(): List<String> = billingBridge.allowedStoreProviders()
     fun allowedOtaBundleTypes(): List<String> = billingBridge.allowedOtaBundleTypes()
@@ -1094,6 +1154,30 @@ class OgsSdk @JvmOverloads constructor(
         @JvmStatic
         fun loginOidcJson(provider: String, idToken: String, nonce: String): String =
             OgsUnityBridge.loginOidcJson(provider, idToken, nonce)
+
+        @JvmStatic
+        fun loginWithPartnerJson(requestJson: String): String =
+            OgsUnityBridge.loginWithPartnerJson(requestJson)
+
+        @JvmStatic
+        fun lobbyGetCatalogJson(requestJson: String): String =
+            OgsUnityBridge.lobbyGetCatalogJson(requestJson)
+
+        @JvmStatic
+        fun lobbyGetLaunchSpecJson(requestJson: String): String =
+            OgsUnityBridge.lobbyGetLaunchSpecJson(requestJson)
+
+        @JvmStatic
+        fun lobbyPrepareGameJson(requestJson: String): String =
+            OgsUnityBridge.lobbyPrepareGameJson(requestJson)
+
+        @JvmStatic
+        fun lobbyGetInstalledGamesJson(requestJson: String): String =
+            OgsUnityBridge.lobbyGetInstalledGamesJson(requestJson)
+
+        @JvmStatic
+        fun lobbyClearGameCacheJson(requestJson: String): String =
+            OgsUnityBridge.lobbyClearGameCacheJson(requestJson)
 
         @JvmStatic
         fun refreshTokenJson(requestJson: String): String =

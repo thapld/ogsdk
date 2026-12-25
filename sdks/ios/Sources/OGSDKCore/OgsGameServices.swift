@@ -1174,7 +1174,7 @@ private enum OGSGameServicesValidator {
                 return 0
             }
             if Self.isTransientFlushError(error) {
-                var toRequeue: [OGSTelemetryEvent] = state.anyChunkSucceeded ? [] : state.held500Events
+                var toRequeue: [OGSTelemetryEvent] = state.held500Events
                 toRequeue.append(contentsOf: chunk)
                 for rem in remaining {
                     toRequeue.append(contentsOf: rem)

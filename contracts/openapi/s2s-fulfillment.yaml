@@ -182,7 +182,7 @@ components:
 
     WalletOwnershipMode:
       type: string
-      enum: [APP_OWNED_LEDGER, OGS_MANAGED_WALLET, EXTERNAL_SEAMLESS]
+      enum: [APP_OWNED_LEDGER, EXTERNAL_SEAMLESS]
 
     TargetScope:
       type: object
@@ -269,7 +269,7 @@ components:
         idempotency_key: { type: string }
         source:
           type: string
-          enum: [IAP, SUBSCRIPTION, WEB_TOPUP, REWARDED_AD, PLATFORM_COIN]
+          enum: [IAP, SUBSCRIPTION, WEB_TOPUP, REWARDED_AD, PLATFORM_COIN, LIVEOPS_CHECKIN, LIVEOPS_PROMO, MAIL_CLAIM]
         provider: { type: string, description: 'apple | google | stripe | paypal | momo | vnpay | admob_ssv | ...' }
         provider_ref: { type: string }
         provider_payment_ref: { type: string }
@@ -282,7 +282,7 @@ components:
           enum: [CONSUMABLE_CURRENCY, SUBSCRIPTION, ENTITLEMENT, AD_REWARD]
         grant_payload: { $ref: '#/components/schemas/GrantPayload' }
         subscription: { $ref: '#/components/schemas/SubscriptionLifecycle' }
-        currency: { type: string, description: 'ISO-4217 or settlement code e.g. VND, USD, USDT (required when source != REWARDED_AD)' }
+        currency: { type: string, description: 'ISO-4217 or settlement code e.g. VND, USD, USDT (required for monetary sources; optional for non-fiat sources REWARDED_AD, LIVEOPS_CHECKIN, LIVEOPS_PROMO, MAIL_CLAIM)' }
         currency_exponent: { type: integer, minimum: 0, maximum: 8 }
         gross_fiat_dec: { $ref: '#/components/schemas/DecimalAmount' }
         amount_minor_str: { $ref: '#/components/schemas/MinorUnitsString' }

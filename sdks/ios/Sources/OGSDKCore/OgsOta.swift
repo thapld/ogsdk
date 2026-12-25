@@ -87,9 +87,26 @@ public enum OGSOTACanonical {
         version: String,
         minNativeVersion: String,
         sha256: String,
-        sizeBytes: Int64
+        sizeBytes: Int64,
+        gameSlug: String? = nil
     ) -> String {
-        [
+        let slug = (gameSlug ?? "").trimmingCharacters(in: .whitespaces)
+        if !slug.isEmpty {
+            return [
+                "v1g",
+                slug,
+                tenantId,
+                appId,
+                platform,
+                channel,
+                bundleType,
+                version,
+                minNativeVersion,
+                sha256,
+                String(sizeBytes)
+            ].joined(separator: "|")
+        }
+        return [
             "v1",
             tenantId,
             appId,
@@ -136,13 +153,34 @@ public enum OGSOTACanonical {
         storeUrl: String,
         files: [OGSOTADeltaFile]? = nil,
         filesSha256: String? = nil,
-        pointerVersion: Int64
+        pointerVersion: Int64,
+        gameSlug: String? = nil
     ) -> String {
         let effectiveSha = forceStoreUpdate ? "" : sha256
         let effectiveSize: Int64 = forceStoreUpdate ? 0 : sizeBytes
         let effectiveFilesHash: String = forceStoreUpdate
             ? emptyFilesSha256
             : (filesSha256 ?? computeFilesSha256(files))
+        let slug = (gameSlug ?? "").trimmingCharacters(in: .whitespaces)
+        if !slug.isEmpty {
+            return [
+                "v2g",
+                slug,
+                tenantId,
+                appId,
+                platform,
+                channel,
+                bundleType,
+                version,
+                minNativeVersion,
+                effectiveSha,
+                String(effectiveSize),
+                forceStoreUpdate ? "true" : "false",
+                storeUrl,
+                effectiveFilesHash,
+                String(pointerVersion)
+            ].joined(separator: "|")
+        }
         return [
             "v2",
             tenantId,
@@ -804,6 +842,7 @@ public struct OGSOTADeltaFile: Sendable, Codable, Equatable {
     @objc public let releaseId: String
     @objc public let tenantId: String
     @objc public let appId: String
+    @objc public let gameSlug: String?
     @objc public let platform: String
     @objc public let channel: String
     @objc public let bundleType: String
@@ -833,6 +872,7 @@ public struct OGSOTADeltaFile: Sendable, Codable, Equatable {
         case releaseId = "release_id"
         case tenantId = "tenant_id"
         case appId = "app_id"
+        case gameSlug = "game_slug"
         case bundleType = "bundle_type"
         case buildProfile = "build_profile"
         case minNativeVersion = "min_native_version"
@@ -873,11 +913,13 @@ public struct OGSOTADeltaFile: Sendable, Codable, Equatable {
         ed25519SigV2B64: String? = nil,
         ed25519KeyId: String? = nil,
         files: [OGSOTADeltaFile]? = nil,
-        publishedAt: String
+        publishedAt: String,
+        gameSlug: String? = nil
     ) {
         self.releaseId = releaseId
         self.tenantId = tenantId
         self.appId = appId
+        self.gameSlug = gameSlug
         self.platform = platform
         self.channel = channel
         self.bundleType = bundleType
@@ -912,7 +954,8 @@ public struct OGSOTADeltaFile: Sendable, Codable, Equatable {
             version: version,
             minNativeVersion: minNativeVersion,
             sha256: sha256 ?? "",
-            sizeBytes: sizeBytes ?? 0
+            sizeBytes: sizeBytes ?? 0,
+            gameSlug: gameSlug
         )
     }
 
@@ -930,7 +973,8 @@ public struct OGSOTADeltaFile: Sendable, Codable, Equatable {
             forceStoreUpdate: forceStoreUpdate,
             storeUrl: storeUrl,
             files: files,
-            pointerVersion: pointerVersion ?? 0
+            pointerVersion: pointerVersion ?? 0,
+            gameSlug: gameSlug
         )
     }
 }
@@ -1071,6 +1115,7 @@ public struct OGSOTACheckRequest: Sendable {
     public let compatLegacyMobile: Bool
     public let requireSignature: Bool
     public let keyIdFallback: String?
+    public let gameSlug: String?
 
     public init(
         platform: String = "ios",
@@ -1083,7 +1128,8 @@ public struct OGSOTACheckRequest: Sendable {
         deviceIdHash: String? = nil,
         compatLegacyMobile: Bool = false,
         requireSignature: Bool = false,
-        keyIdFallback: String? = nil
+        keyIdFallback: String? = nil,
+        gameSlug: String? = nil
     ) {
         self.platform = platform
         self.channel = channel
@@ -1096,6 +1142,7 @@ public struct OGSOTACheckRequest: Sendable {
         self.compatLegacyMobile = compatLegacyMobile
         self.requireSignature = requireSignature
         self.keyIdFallback = keyIdFallback
+        self.gameSlug = gameSlug
     }
 }
 
@@ -1683,6 +1730,7 @@ private struct ParsedContentRange {
             : [
                 "tenant_id": config.tenantId,
                 "app_id": config.appId,
+                "game_slug": (request.gameSlug?.isEmpty == false ? request.gameSlug : nil),
                 "platform": request.platform,
                 "channel": request.channel,
                 "bundle_type": request.bundleType,
@@ -1949,10 +1997,15 @@ private struct ParsedContentRange {
         maxRetries: Int = 3,
         retryBaseDelaySeconds: TimeInterval = 0.05,
         requireSignature: Bool = false,
+        commitPointerVersion: Bool = true,
         onProgress: (@Sendable (Int64, Int64) -> Void)? = nil
     ) async throws -> OGSOTADownloadResult {
         // Re-verify full scope binding, policy, bundle URL, and Ed25519 signature before downloading.
-        try reverifyManifestForExecution(manifest, requireSignature: requireSignature)
+        try reverifyManifestForExecution(
+            manifest,
+            requireSignature: requireSignature,
+            commitPointerVersion: commitPointerVersion
+        )
         let (bundleUrlString, expectedSha, expectedSize) = try validateManifest(manifest)
         guard let downloadURL = URL(string: bundleUrlString) else {
             throw OGSSdkError.validation("Invalid OTA download URL '\(bundleUrlString)'.")
@@ -2442,7 +2495,85 @@ private struct ParsedContentRange {
             || !(manifest.ed25519SigV2B64 ?? "").isEmpty
     }
 
-    private func reverifyManifestForExecution(_ manifest: OGSOTAManifest, requireSignature: Bool) throws {
+    internal func verifyExternalManifest(
+        _ manifest: OGSOTAManifest,
+        expectedGameSlug: String,
+        expectedPlatform: String,
+        expectedChannel: String,
+        expectedBundleType: String,
+        requireSignature: Bool = true
+    ) throws -> (verified: Bool, signatureVersion: Int) {
+        try assertBundleTypeAllowed(manifest.bundleType)
+        guard manifest.buildProfile == adapter.buildProfile else {
+            throw OGSSdkError.policyDenied(
+                "Manifest build_profile '\(manifest.buildProfile)' does not match '\(adapter.buildProfile)'."
+            )
+        }
+        if !config.tenantId.isEmpty && manifest.tenantId != config.tenantId {
+            throw OGSSdkError.validation(
+                "Manifest tenant_id '\(manifest.tenantId)' does not match configured '\(config.tenantId)'."
+            )
+        }
+        guard manifest.appId == config.appId else {
+            throw OGSSdkError.validation(
+                "Manifest app_id '\(manifest.appId)' does not match configured '\(config.appId)'."
+            )
+        }
+        let actualSlug = (manifest.gameSlug ?? "").trimmingCharacters(in: .whitespaces)
+        guard actualSlug == expectedGameSlug else {
+            throw OGSSdkError.validation(
+                "Manifest game_slug '\(actualSlug)' does not match expected '\(expectedGameSlug)'."
+            )
+        }
+        guard manifest.channel == expectedChannel else {
+            throw OGSSdkError.validation(
+                "Manifest channel '\(manifest.channel)' does not match expected '\(expectedChannel)'."
+            )
+        }
+        guard manifest.bundleType == expectedBundleType else {
+            throw OGSSdkError.validation(
+                "Manifest bundle_type '\(manifest.bundleType)' does not match expected '\(expectedBundleType)'."
+            )
+        }
+        guard manifest.platform == expectedPlatform || manifest.platform == "all" else {
+            throw OGSSdkError.validation(
+                "Manifest platform '\(manifest.platform)' does not match expected '\(expectedPlatform)'."
+            )
+        }
+        _ = try OGSOTACanonical.parseSemver(manifest.version)
+        _ = try OGSOTACanonical.parseSemver(manifest.minNativeVersion)
+        try assertPointerVersionNotReplayed(manifest)
+        _ = try validateManifest(manifest)
+        if shouldRequireSignature(manifest, forceRequire: requireSignature) {
+            let detail = verifyManifestSignatureDetailed(manifest)
+            guard detail.verified else {
+                emitVerifyFailedNonBlocking(manifest: manifest, errorCode: "OTA_ED25519_INVALID")
+                throw OGSSdkError.validation(
+                    "OTA_ED25519_INVALID: Ed25519 signature verification failed for release '\(manifest.releaseId)'."
+                )
+            }
+            return (true, detail.signatureVersion)
+        }
+        return (false, isV2Manifest(manifest) ? 2 : 1)
+    }
+
+    internal func commitVerifiedPointerVersion(
+        _ manifest: OGSOTAManifest,
+        signatureVerified: Bool,
+        signatureVersion: Int
+    ) {
+        recordVerifiedV2PointerVersion(
+            manifest,
+            signatureVerified: signatureVerified,
+            signatureVersion: signatureVersion
+        )
+    }
+
+    private func reverifyManifestForExecution(
+        _ manifest: OGSOTAManifest,
+        requireSignature: Bool,
+        commitPointerVersion: Bool = true
+    ) throws {
         try assertBundleTypeAllowed(manifest.bundleType)
         guard manifest.buildProfile == adapter.buildProfile else {
             throw OGSSdkError.policyDenied(
@@ -2483,15 +2614,21 @@ private struct ParsedContentRange {
                 )
             }
         }
-        recordVerifiedV2PointerVersion(
-            manifest,
-            signatureVerified: sigVerified,
-            signatureVersion: sigVersion
-        )
+        if commitPointerVersion {
+            recordVerifiedV2PointerVersion(
+                manifest,
+                signatureVerified: sigVerified,
+                signatureVersion: sigVersion
+            )
+        }
     }
 
     private func pointerVersionKey(_ manifest: OGSOTAManifest) -> String {
-        "ogs_ota_pointer_ver_\(manifest.tenantId)_\(manifest.appId)_\(manifest.channel)_\(manifest.bundleType)"
+        let slug = (manifest.gameSlug ?? "").trimmingCharacters(in: .whitespaces)
+        if !slug.isEmpty {
+            return "ogs_ota_pointer_ver_\(manifest.tenantId)_\(manifest.appId)_g_\(slug)_\(manifest.channel)_\(manifest.bundleType)"
+        }
+        return "ogs_ota_pointer_ver_\(manifest.tenantId)_\(manifest.appId)_\(manifest.channel)_\(manifest.bundleType)"
     }
 
     private func assertPointerVersionNotReplayed(_ manifest: OGSOTAManifest) throws {
@@ -2550,6 +2687,13 @@ private struct ParsedContentRange {
         guard manifest.appId == config.appId else {
             throw OGSSdkError.validation(
                 "Manifest app_id '\(manifest.appId)' does not match requested '\(config.appId)'."
+            )
+        }
+        let expectedSlug = (request.gameSlug ?? "").trimmingCharacters(in: .whitespaces)
+        let actualSlug = (manifest.gameSlug ?? "").trimmingCharacters(in: .whitespaces)
+        guard actualSlug == expectedSlug else {
+            throw OGSSdkError.validation(
+                "Manifest game_slug '\(actualSlug)' does not match requested '\(expectedSlug)'."
             )
         }
         guard manifest.channel == request.channel else {

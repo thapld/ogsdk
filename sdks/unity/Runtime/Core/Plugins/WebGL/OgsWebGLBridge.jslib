@@ -14,6 +14,7 @@ mergeInto(LibraryManager.library, {
     fetchManifest: true,
     loginGuest: true,
     loginOidc: true,
+    loginWithPartner: true,
     refreshToken: true,
     upsertRole: true,
     getCheckoutSheet: true,
@@ -64,7 +65,12 @@ mergeInto(LibraryManager.library, {
     fontsGetLocaleFont: true,
     i18nLoadBundle: true,
     analyticsFlush: true,
-    configGetPublicFlags: true
+    configGetPublicFlags: true,
+    lobbyGetCatalog: true,
+    lobbyGetLaunchSpec: true,
+    lobbyPrepareGame: true,
+    lobbyGetInstalledGames: true,
+    lobbyClearGameCache: true
   },
 
   $OgsWebGL_ReservedNames: {
@@ -94,6 +100,9 @@ mergeInto(LibraryManager.library, {
     }
     if (src.app_id !== undefined || src.appId !== undefined) {
       out.appId = src.appId !== undefined ? src.appId : src.app_id;
+    }
+    if (src.game_slug !== undefined || src.gameSlug !== undefined) {
+      out.gameSlug = src.gameSlug !== undefined ? src.gameSlug : src.game_slug;
     }
     if (src.platform !== undefined) {
       out.platform = src.platform;
@@ -578,6 +587,23 @@ mergeInto(LibraryManager.library, {
           })
         );
 
+      case "loginWithPartner":
+        return Promise.resolve(
+          sdk.auth.loginWithPartner(p.partner_slug || p.partnerSlug || "", {
+            token: p.token || undefined,
+            partnerUid: p.partner_uid || p.partnerUid || undefined,
+            timestamp: p.timestamp !== undefined ? p.timestamp : undefined,
+            nonce: p.nonce || undefined,
+            signature: p.signature || undefined,
+            deviceIdHash: p.device_id_hash || p.deviceIdHash || undefined,
+            displayName: p.display_name || p.displayName || undefined,
+            deviceId: p.device_id || p.deviceId || undefined,
+            captchaProvider: p.captcha_provider || p.captchaProvider || undefined,
+            captchaToken: p.captcha_token || p.captchaToken || undefined,
+            deviceProof: p.device_proof || p.deviceProof || undefined
+          })
+        );
+
       case "refreshToken":
         return Promise.resolve(sdk.refreshToken(p.refresh_token || undefined, p.device_id || p.deviceId || undefined));
 
@@ -770,6 +796,48 @@ mergeInto(LibraryManager.library, {
 
       case "configGetPublicFlags":
         return Promise.resolve({ flags: sdk.config.getPublicFlags() });
+
+      case "lobbyGetCatalog":
+        return Promise.resolve(
+          sdk.lobby.getCatalog({
+            platform: p.platform || "WEB",
+            locale: p.locale || undefined,
+            cachedETag: p.cached_etag || p.cachedETag || undefined
+          })
+        );
+
+      case "lobbyGetLaunchSpec":
+        return Promise.resolve(
+          sdk.lobby.getLaunchSpec(p.game_slug || p.gameSlug || "", {
+            platform: p.platform || "WEB",
+            locale: p.locale || undefined,
+            channel: p.channel || undefined,
+            bundleType: p.bundle_type || p.bundleType || undefined,
+            bundleVersion: p.bundle_version || p.bundleVersion || undefined,
+            nativeVersion: p.native_version || p.nativeVersion || undefined
+          })
+        );
+
+      case "lobbyPrepareGame":
+        return Promise.resolve(
+          sdk.lobby.prepareGame(p.game_slug || p.gameSlug || "", {
+            platform: p.platform || "WEB",
+            channel: p.channel || undefined,
+            bundleType: p.bundle_type || p.bundleType || undefined,
+            nativeVersion: p.native_version || p.nativeVersion || undefined,
+            locale: p.locale || undefined
+          })
+        );
+
+      case "lobbyGetInstalledGames":
+        return Promise.resolve(sdk.lobby.getInstalledGames()).then(function (games) {
+          return { games: games || [] };
+        });
+
+      case "lobbyClearGameCache":
+        return Promise.resolve(sdk.lobby.clearGameCache(p.game_slug || p.gameSlug || "")).then(function () {
+          return { cleared: true };
+        });
 
       case "upsertRole":
         return Promise.resolve(sdk.upsertPlayerRole(p));

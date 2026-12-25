@@ -121,6 +121,7 @@ namespace OgsStudio.Sdk
             "fetchManifest",
             "loginGuest",
             "loginOidc",
+            "loginWithPartner",
             "refreshToken",
             "upsertRole",
             "getCheckoutSheet",
@@ -171,7 +172,12 @@ namespace OgsStudio.Sdk
             "fontsGetLocaleFont",
             "i18nLoadBundle",
             "analyticsFlush",
-            "configGetPublicFlags"
+            "configGetPublicFlags",
+            "lobbyGetCatalog",
+            "lobbyGetLaunchSpec",
+            "lobbyPrepareGame",
+            "lobbyGetInstalledGames",
+            "lobbyClearGameCache"
         };
 
         private static readonly HashSet<string> ForbiddenReservedMethodNames = new HashSet<string>(StringComparer.Ordinal)
@@ -211,11 +217,12 @@ namespace OgsStudio.Sdk
     }
 
 #if UNITY_IOS && !UNITY_EDITOR
-    internal sealed class OgsIosNativeBridge : IOgsNativeBridge, IOgsSecurityNativeBridge, IOgsGameServicesNativeBridge
+    internal sealed class OgsIosNativeBridge : IOgsNativeBridge, IOgsSecurityNativeBridge, IOgsGameServicesNativeBridge, IOgsLobbyNativeBridge
     {
         [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_initialize(string requestJson);
         [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_login_guest(string requestJson);
         [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_login_oidc(string requestJson);
+        [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_login_with_partner(string requestJson);
         [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_refresh_token(string requestJson);
         [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_fetch_manifest(string requestJson);
         [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_fetch_runtime_config(string requestJson);
@@ -271,6 +278,11 @@ namespace OgsStudio.Sdk
         [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_i18n_load_bundle(string requestJson);
         [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_analytics_flush(string requestJson);
         [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_config_get_public_flags(string requestJson);
+        [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_lobby_get_catalog(string requestJson);
+        [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_lobby_get_launch_spec(string requestJson);
+        [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_lobby_prepare_game(string requestJson);
+        [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_lobby_get_installed_games(string requestJson);
+        [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_lobby_clear_game_cache(string requestJson);
         [DllImport("__Internal")] private static extern void ogsdk_ios_free_string(IntPtr ptr);
 
         private static string ConsumeOwnedUtf8String(IntPtr ptr)
@@ -303,6 +315,7 @@ namespace OgsStudio.Sdk
         public string InitializeJson(string requestJson) => ConsumeOwnedUtf8String(ogsdk_ios_initialize(requestJson ?? "{}"));
         public string LoginGuestJson(string requestJson) => ConsumeOwnedUtf8String(ogsdk_ios_login_guest(requestJson ?? "{}"));
         public string LoginOidcJson(string requestJson) => ConsumeOwnedUtf8String(ogsdk_ios_login_oidc(requestJson ?? "{}"));
+        public string LoginWithPartnerJson(string requestJson) => ConsumeOwnedUtf8String(ogsdk_ios_login_with_partner(requestJson ?? "{}"));
         public string RefreshTokenJson(string requestJson) => ConsumeOwnedUtf8String(ogsdk_ios_refresh_token(requestJson ?? "{}"));
         public string FetchManifestJson(string requestJson) => ConsumeOwnedUtf8String(ogsdk_ios_fetch_manifest(requestJson ?? "{}"));
         public string FetchRuntimeConfigJson(string requestJson) => ConsumeOwnedUtf8String(ogsdk_ios_fetch_runtime_config(requestJson ?? "{}"));
@@ -358,11 +371,16 @@ namespace OgsStudio.Sdk
         public string I18nLoadBundleJson(string requestJson) => ConsumeOwnedUtf8String(ogsdk_ios_i18n_load_bundle(requestJson ?? "{}"));
         public string AnalyticsFlushJson(string requestJson) => ConsumeOwnedUtf8String(ogsdk_ios_analytics_flush(requestJson ?? "{}"));
         public string ConfigGetPublicFlagsJson(string requestJson) => ConsumeOwnedUtf8String(ogsdk_ios_config_get_public_flags(requestJson ?? "{}"));
+        public string LobbyGetCatalogJson(string requestJson) => ConsumeOwnedUtf8String(ogsdk_ios_lobby_get_catalog(requestJson ?? "{}"));
+        public string LobbyGetLaunchSpecJson(string requestJson) => ConsumeOwnedUtf8String(ogsdk_ios_lobby_get_launch_spec(requestJson ?? "{}"));
+        public string LobbyPrepareGameJson(string requestJson) => ConsumeOwnedUtf8String(ogsdk_ios_lobby_prepare_game(requestJson ?? "{}"));
+        public string LobbyGetInstalledGamesJson(string requestJson) => ConsumeOwnedUtf8String(ogsdk_ios_lobby_get_installed_games(requestJson ?? "{}"));
+        public string LobbyClearGameCacheJson(string requestJson) => ConsumeOwnedUtf8String(ogsdk_ios_lobby_clear_game_cache(requestJson ?? "{}"));
     }
 #endif
 
 #if UNITY_ANDROID && !UNITY_EDITOR
-    internal sealed class OgsAndroidNativeBridge : IOgsNativeBridge, IOgsSecurityNativeBridge, IOgsGameServicesNativeBridge
+    internal sealed class OgsAndroidNativeBridge : IOgsNativeBridge, IOgsSecurityNativeBridge, IOgsGameServicesNativeBridge, IOgsLobbyNativeBridge
     {
         private const string BridgeClassName = "com.ogsstudio.sdk.OgsUnityBridge";
 
@@ -557,6 +575,12 @@ namespace OgsStudio.Sdk
         public string I18nLoadBundleJson(string requestJson) => CallStatic("i18nLoadBundleJson", requestJson);
         public string AnalyticsFlushJson(string requestJson) => CallStatic("analyticsFlushJson", requestJson);
         public string ConfigGetPublicFlagsJson(string requestJson) => CallStatic("configGetPublicFlagsJson", requestJson);
+        public string LoginWithPartnerJson(string requestJson) => CallStatic("loginWithPartnerJson", requestJson);
+        public string LobbyGetCatalogJson(string requestJson) => CallStatic("lobbyGetCatalogJson", requestJson);
+        public string LobbyGetLaunchSpecJson(string requestJson) => CallStatic("lobbyGetLaunchSpecJson", requestJson);
+        public string LobbyPrepareGameJson(string requestJson) => CallStatic("lobbyPrepareGameJson", requestJson);
+        public string LobbyGetInstalledGamesJson(string requestJson) => CallStatic("lobbyGetInstalledGamesJson", requestJson);
+        public string LobbyClearGameCacheJson(string requestJson) => CallStatic("lobbyClearGameCacheJson", requestJson);
     }
 #endif
 
@@ -758,7 +782,7 @@ namespace OgsStudio.Sdk
     /// Deterministic Play Mode Editor mock bridge so Unity Editor sessions work smoothly
     /// without throwing PlatformNotSupportedException. Keeps all tokens strictly in memory.
     /// </summary>
-    public sealed class OgsEditorMockBridge : IOgsNativeBridge, IOgsSecurityNativeBridge, IOgsGameServicesNativeBridge
+    public sealed class OgsEditorMockBridge : IOgsNativeBridge, IOgsSecurityNativeBridge, IOgsGameServicesNativeBridge, IOgsLobbyNativeBridge
     {
         private string _buildProfile = "STORE_SAFE";
         private string _appId = "editor_demo_app";
@@ -769,6 +793,8 @@ namespace OgsStudio.Sdk
         private string _locale = "en";
         private readonly Dictionary<string, (long rev, Dictionary<string, object> payload)> _saves =
             new Dictionary<string, (long, Dictionary<string, object>)>(StringComparer.Ordinal);
+        private readonly Dictionary<string, Dictionary<string, object>> _installedGames =
+            new Dictionary<string, Dictionary<string, object>>(StringComparer.Ordinal);
         private long _bestScore = 0;
         private int _trackedCount = 0;
 
@@ -1354,6 +1380,155 @@ namespace OgsStudio.Sdk
         {
             ["flags"] = new Dictionary<string, object>(StringComparer.Ordinal) { ["editor_mock"] = true }
         });
+
+        public string LoginWithPartnerJson(string requestJson)
+        {
+            var req = OgsMiniJson.DeserializeObject(requestJson ?? "{}");
+            string partnerSlug = OgsJsonHelpers.GetString(req, "partner_slug", "partner");
+            var session = NextSession();
+            session["openid"] = $"ogs_partner_{partnerSlug}_001";
+            return Ok(session);
+        }
+
+        public string LobbyGetCatalogJson(string requestJson)
+        {
+            var req = OgsMiniJson.DeserializeObject(requestJson ?? "{}");
+            string platform = OgsJsonHelpers.GetString(req, "platform", "WEB");
+            string locale = OgsJsonHelpers.GetString(req, "locale", _locale);
+            return Ok(new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["tenant_id"] = _tenantId,
+                ["app_id"] = _appId,
+                ["platform"] = platform,
+                ["build_profile"] = _buildProfile,
+                ["locale"] = locale,
+                ["release_type"] = "MULTI_GAME_PORTAL",
+                ["display_name"] = "Editor Portal",
+                ["portal_endpoints"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["api_url"] = "https://api.example.net"
+                },
+                ["portal_theme"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["primary"] = "#1E88E5"
+                },
+                ["banners"] = new List<object>(),
+                ["auth_methods"] = new List<object> { "GUEST", "PARTNER_SSO" },
+                ["config_hash"] = "0123456789abcdef0123456789abcdef",
+                ["etag"] = "\"lobby-editor-1\"",
+                ["not_modified"] = false,
+                ["games"] = new List<object>
+                {
+                    new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["game_slug"] = "puzzle-quest",
+                        ["title"] = "Puzzle Quest",
+                        ["subtitle"] = "Editor Demo",
+                        ["description"] = "Match tiles in Editor Play Mode",
+                        ["cover_url"] = "https://cdn.example.net/games/puzzle-quest/cover.webp",
+                        ["icon_url"] = "https://cdn.example.net/games/puzzle-quest/icon.webp",
+                        ["category"] = "puzzle",
+                        ["tags"] = new List<object> { "featured" },
+                        ["badges"] = new List<object> { "NEW" },
+                        ["sort_order"] = 1,
+                        ["maintenance"] = false,
+                        ["min_native_version"] = "1.0.0",
+                        ["launch_mode"] = "WEB_BUNDLE",
+                        ["asset_variant"] = "default",
+                        ["asset_version"] = "1.0.0",
+                        ["config_hash"] = "abcdef0123456789abcdef0123456789"
+                    }
+                }
+            });
+        }
+
+        public string LobbyGetLaunchSpecJson(string requestJson)
+        {
+            var req = OgsMiniJson.DeserializeObject(requestJson ?? "{}");
+            string slug = OgsJsonHelpers.GetString(req, "game_slug", "puzzle-quest");
+            string platform = OgsJsonHelpers.GetString(req, "platform", "WEB");
+            string locale = OgsJsonHelpers.GetString(req, "locale", _locale);
+            return Ok(new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["tenant_id"] = _tenantId,
+                ["app_id"] = _appId,
+                ["game_slug"] = slug,
+                ["platform"] = platform,
+                ["build_profile"] = _buildProfile,
+                ["locale"] = locale,
+                ["metadata"] = new Dictionary<string, object>(StringComparer.Ordinal) { ["title"] = "Puzzle Quest" },
+                ["assets"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["cdn_base_url"] = "https://cdn.example.net",
+                    ["asset_variant"] = "default",
+                    ["art"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["bg"] = "https://cdn.example.net/games/" + slug + "/bg.webp"
+                    }
+                },
+                ["endpoints"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["api_url"] = "https://game.example.net/api",
+                    ["ws_url"] = "wss://game.example.net/ws"
+                },
+                ["custom_meta"] = new Dictionary<string, object>(StringComparer.Ordinal),
+                ["launch_mode"] = "WEB_BUNDLE",
+                ["maintenance"] = false,
+                ["min_native_version"] = "1.0.0",
+                ["asset_variant"] = "default",
+                ["asset_version"] = "1.0.0",
+                ["config_hash"] = "abcdef0123456789abcdef0123456789"
+            });
+        }
+
+        public string LobbyPrepareGameJson(string requestJson)
+        {
+            var req = OgsMiniJson.DeserializeObject(requestJson ?? "{}");
+            string slug = OgsJsonHelpers.GetString(req, "game_slug", "puzzle-quest");
+            bool fromCache = _installedGames.ContainsKey(slug);
+            if (!fromCache)
+            {
+                _installedGames[slug] = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["game_slug"] = slug,
+                    ["app_id"] = _appId,
+                    ["version"] = "1.0.0",
+                    ["pointer_version"] = 1L,
+                    ["sha256"] = new string('a', 64),
+                    ["size_bytes"] = 1024L,
+                    ["local_bundle_path"] = $"ogs-cache://{_appId}/{slug}/1.0.0",
+                    ["installed_at"] = "2026-12-25T10:00:00Z"
+                };
+            }
+            var specEnv = OgsMiniJson.DeserializeObject(LobbyGetLaunchSpecJson(requestJson));
+            var spec = OgsJsonHelpers.GetObject(specEnv, "data");
+            return Ok(new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["game_slug"] = slug,
+                ["launch_spec"] = spec,
+                ["assets"] = OgsJsonHelpers.GetObject(spec, "assets"),
+                ["endpoints"] = OgsJsonHelpers.GetObject(spec, "endpoints"),
+                ["access_token"] = "editor_at_1",
+                ["local_bundle_path"] = $"ogs-cache://{_appId}/{slug}/1.0.0",
+                ["installed_version"] = "1.0.0",
+                ["from_cache"] = fromCache,
+                ["maintenance"] = false
+            });
+        }
+
+        public string LobbyGetInstalledGamesJson(string requestJson)
+        {
+            var list = new List<object>(_installedGames.Values);
+            return Ok(new Dictionary<string, object>(StringComparer.Ordinal) { ["games"] = list });
+        }
+
+        public string LobbyClearGameCacheJson(string requestJson)
+        {
+            var req = OgsMiniJson.DeserializeObject(requestJson ?? "{}");
+            string slug = OgsJsonHelpers.GetString(req, "game_slug", "");
+            if (!string.IsNullOrEmpty(slug)) _installedGames.Remove(slug);
+            return Ok(new Dictionary<string, object>(StringComparer.Ordinal) { ["cleared"] = true });
+        }
     }
 
     public static class OgsNativeBridgeFactory

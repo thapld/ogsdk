@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -34,7 +35,79 @@ var (
 	ErrWebhookTimestampSkew    = errors.New("ogs: webhook timestamp outside allowed skew window")
 	ErrWebhookMissingHeaders   = errors.New("ogs: missing required webhook headers")
 	ErrWebhookTenantMismatch   = errors.New("ogs: webhook tenant_id or app_id mismatch")
+	ErrWebhookInvalidPayload   = errors.New("ogs: invalid webhook payload")
 )
+
+var canonicalDecimalPattern = regexp.MustCompile(`^(0|[1-9][0-9]*)(\.[0-9]{1,8})?$`)
+
+// WalletOwnershipMode enumerates supported wallet ownership modes in OGS v2.0.0+.
+type WalletOwnershipMode string
+
+const (
+	WalletOwnershipModeAppOwnedLedger   WalletOwnershipMode = "APP_OWNED_LEDGER"
+	WalletOwnershipModeExternalSeamless WalletOwnershipMode = "EXTERNAL_SEAMLESS"
+)
+
+// FulfillmentSource enumerates all valid S2S fulfillment sources in contracts/openapi/s2s-fulfillment.yaml.
+type FulfillmentSource string
+
+const (
+	FulfillmentSourceIAP            FulfillmentSource = "IAP"
+	FulfillmentSourceSubscription   FulfillmentSource = "SUBSCRIPTION"
+	FulfillmentSourceWebTopup       FulfillmentSource = "WEB_TOPUP"
+	FulfillmentSourceRewardedAd     FulfillmentSource = "REWARDED_AD"
+	FulfillmentSourcePlatformCoin   FulfillmentSource = "PLATFORM_COIN"
+	FulfillmentSourceLiveOpsCheckin FulfillmentSource = "LIVEOPS_CHECKIN"
+	FulfillmentSourceLiveOpsPromo   FulfillmentSource = "LIVEOPS_PROMO"
+	FulfillmentSourceMailClaim      FulfillmentSource = "MAIL_CLAIM"
+)
+
+// IsNonFiatFulfillmentSource reports whether a fulfillment source is exempt from fiat currency/gross_fiat_dec requirements.
+func IsNonFiatFulfillmentSource(source FulfillmentSource) bool {
+	switch source {
+	case FulfillmentSourceRewardedAd,
+		FulfillmentSourceLiveOpsCheckin,
+		FulfillmentSourceLiveOpsPromo,
+		FulfillmentSourceMailClaim:
+		return true
+	default:
+		return false
+	}
+}
+
+// ValidateFulfillmentEvent validates pure APP_OWNED_LEDGER / EXTERNAL_SEAMLESS mode,
+// fulfillment source enum membership, and fiat vs non-fiat currency/gross_fiat_dec rules.
+func ValidateFulfillmentEvent(evt FulfillmentEvent) error {
+	switch WalletOwnershipMode(evt.WalletOwnershipMode) {
+	case WalletOwnershipModeAppOwnedLedger, WalletOwnershipModeExternalSeamless:
+	default:
+		return fmt.Errorf("%w: unsupported wallet_ownership_mode %q", ErrWebhookInvalidPayload, evt.WalletOwnershipMode)
+	}
+	src := FulfillmentSource(evt.Source)
+	switch src {
+	case FulfillmentSourceIAP,
+		FulfillmentSourceSubscription,
+		FulfillmentSourceWebTopup,
+		FulfillmentSourceRewardedAd,
+		FulfillmentSourcePlatformCoin,
+		FulfillmentSourceLiveOpsCheckin,
+		FulfillmentSourceLiveOpsPromo,
+		FulfillmentSourceMailClaim:
+	default:
+		return fmt.Errorf("%w: unsupported fulfillment source %q", ErrWebhookInvalidPayload, evt.Source)
+	}
+	if !IsNonFiatFulfillmentSource(src) {
+		if strings.TrimSpace(evt.Currency) == "" {
+			return fmt.Errorf("%w: currency is required for monetary fulfillment source %q", ErrWebhookInvalidPayload, evt.Source)
+		}
+		if !canonicalDecimalPattern.MatchString(strings.TrimSpace(evt.GrossFiatDec)) {
+			return fmt.Errorf("%w: valid canonical gross_fiat_dec is required for monetary fulfillment source %q", ErrWebhookInvalidPayload, evt.Source)
+		}
+	} else if trimmed := strings.TrimSpace(evt.GrossFiatDec); trimmed != "" && !canonicalDecimalPattern.MatchString(trimmed) {
+		return fmt.Errorf("%w: gross_fiat_dec must be a canonical decimal string", ErrWebhookInvalidPayload)
+	}
+	return nil
+}
 
 // PublicKeyResolver resolves an Ed25519 public key by key ID (implemented by *JWKSVerifier).
 type PublicKeyResolver interface {
@@ -242,6 +315,9 @@ func (w *WebhookVerifier) VerifyFulfillment(ctx context.Context, headers http.He
 	var evt FulfillmentEvent
 	if err := json.Unmarshal(rawBody, &evt); err != nil {
 		return FulfillmentEvent{}, fmt.Errorf("ogs: invalid fulfillment json: %w", err)
+	}
+	if err := ValidateFulfillmentEvent(evt); err != nil {
+		return FulfillmentEvent{}, err
 	}
 	return evt, nil
 }

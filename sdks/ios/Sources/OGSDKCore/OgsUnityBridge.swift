@@ -848,7 +848,8 @@ public func ogsdk_ios_ota_check_for_update(_ requestJson: UnsafePointer<CChar>?)
             deviceIdHash: stringField(req, "device_id_hash", "deviceIdHash"),
             compatLegacyMobile: boolField(req, "compat_legacy_mobile", "compatLegacyMobile") ?? false,
             requireSignature: boolField(req, "require_signature", "requireSignature") ?? false,
-            keyIdFallback: stringField(req, "key_id_fallback", "keyIdFallback")
+            keyIdFallback: stringField(req, "key_id_fallback", "keyIdFallback"),
+            gameSlug: stringField(req, "game_slug", "gameSlug")
         )
         let res = try await sdk.ota.checkForUpdate(checkReq)
         switch res {
@@ -1478,5 +1479,104 @@ public func ogsdk_ios_config_get_public_flags(_ requestJson: UnsafePointer<CChar
     bridgeSyncCall(requestJson) { _ in
         let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
         return OGSJSONValue.object(["flags": .object(sdk.config.getPublicFlags())])
+    }
+}
+
+@_cdecl("ogsdk_ios_login_with_partner")
+public func ogsdk_ios_login_with_partner(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeCall(requestJson) { req in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        guard let partnerSlug = stringField(req, "partner_slug", "partnerSlug"), !partnerSlug.isEmpty else {
+            throw OGSSdkError.validation("partner_slug is required.")
+        }
+        let ts = intField(req, "timestamp").map { Int64($0) }
+        return try await sdk.auth.loginWithPartner(
+            partnerSlug: partnerSlug,
+            token: stringField(req, "token"),
+            partnerUid: stringField(req, "partner_uid", "partnerUid"),
+            timestamp: ts,
+            nonce: stringField(req, "nonce"),
+            signature: stringField(req, "signature"),
+            deviceIdHash: stringField(req, "device_id_hash", "deviceIdHash"),
+            displayName: stringField(req, "display_name", "displayName"),
+            captchaProvider: stringField(req, "captcha_provider", "captchaProvider"),
+            captchaToken: stringField(req, "captcha_token", "captchaToken"),
+            deviceProof: stringField(req, "device_proof", "deviceProof"),
+            deviceId: stringField(req, "device_id", "deviceId")
+        )
+    }
+}
+
+@_cdecl("ogsdk_ios_lobby_get_catalog")
+public func ogsdk_ios_lobby_get_catalog(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeCall(requestJson) { req in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        return try await sdk.lobby.getCatalog(
+            platform: stringField(req, "platform") ?? "UNITY_IOS",
+            locale: stringField(req, "locale"),
+            cachedETag: stringField(req, "cached_etag", "cachedETag")
+        )
+    }
+}
+
+@_cdecl("ogsdk_ios_lobby_get_launch_spec")
+public func ogsdk_ios_lobby_get_launch_spec(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeCall(requestJson) { req in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        guard let gameSlug = stringField(req, "game_slug", "gameSlug"), !gameSlug.isEmpty else {
+            throw OGSSdkError.validation("game_slug is required.")
+        }
+        return try await sdk.lobby.getLaunchSpec(
+            gameSlug: gameSlug,
+            platform: stringField(req, "platform") ?? "UNITY_IOS",
+            locale: stringField(req, "locale"),
+            channel: stringField(req, "channel"),
+            bundleType: stringField(req, "bundle_type", "bundleType"),
+            bundleVersion: stringField(req, "bundle_version", "bundleVersion"),
+            nativeVersion: stringField(req, "native_version", "nativeVersion")
+        )
+    }
+}
+
+@_cdecl("ogsdk_ios_lobby_prepare_game")
+public func ogsdk_ios_lobby_prepare_game(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeCall(requestJson) { req in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        guard let gameSlug = stringField(req, "game_slug", "gameSlug"), !gameSlug.isEmpty else {
+            throw OGSSdkError.validation("game_slug is required.")
+        }
+        return try await sdk.lobby.prepareGame(
+            gameSlug: gameSlug,
+            platform: stringField(req, "platform") ?? "UNITY_IOS",
+            channel: stringField(req, "channel") ?? "prod",
+            bundleType: stringField(req, "bundle_type", "bundleType") ?? "WEB_BUNDLE_ZIP",
+            nativeVersion: stringField(req, "native_version", "nativeVersion"),
+            locale: stringField(req, "locale"),
+            requireSignature: boolField(req, "require_signature", "requireSignature") ?? true
+        )
+    }
+}
+
+private struct OGSInstalledGamesEnvelope: Encodable, Sendable {
+    let games: [OGSInstalledGameRecord]
+}
+
+@_cdecl("ogsdk_ios_lobby_get_installed_games")
+public func ogsdk_ios_lobby_get_installed_games(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeSyncCall(requestJson) { _ in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        return OGSInstalledGamesEnvelope(games: sdk.lobby.getInstalledGames())
+    }
+}
+
+@_cdecl("ogsdk_ios_lobby_clear_game_cache")
+public func ogsdk_ios_lobby_clear_game_cache(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeSyncCall(requestJson) { req in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        guard let gameSlug = stringField(req, "game_slug", "gameSlug"), !gameSlug.isEmpty else {
+            throw OGSSdkError.validation("game_slug is required.")
+        }
+        try sdk.lobby.clearGameCache(gameSlug: gameSlug)
+        return OGSJSONValue.object(["cleared": .bool(true), "game_slug": .string(gameSlug)])
     }
 }

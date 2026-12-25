@@ -245,7 +245,10 @@ impl WebhookVerifier {
         raw_body: &[u8],
     ) -> Result<FulfillmentEvent, WebhookError> {
         self.verify(headers, raw_body).await?;
-        serde_json::from_slice(raw_body).map_err(|e| WebhookError::InvalidPayload(e.to_string()))
+        let evt: FulfillmentEvent = serde_json::from_slice(raw_body)
+            .map_err(|e| WebhookError::InvalidPayload(e.to_string()))?;
+        validate_fulfillment_event(&evt)?;
+        Ok(evt)
     }
 
     pub async fn verify_refund_notice(
@@ -368,6 +371,98 @@ pub struct SubscriptionLifecycle {
     pub auto_renew: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum WalletOwnershipMode {
+    AppOwnedLedger,
+    ExternalSeamless,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum FulfillmentSource {
+    Iap,
+    Subscription,
+    WebTopup,
+    RewardedAd,
+    PlatformCoin,
+    LiveopsCheckin,
+    LiveopsPromo,
+    MailClaim,
+}
+
+impl FulfillmentSource {
+    pub fn is_non_fiat(self) -> bool {
+        matches!(
+            self,
+            Self::RewardedAd | Self::LiveopsCheckin | Self::LiveopsPromo | Self::MailClaim
+        )
+    }
+}
+
+pub fn is_non_fiat_fulfillment_source(source: FulfillmentSource) -> bool {
+    source.is_non_fiat()
+}
+
+fn is_canonical_decimal(s: &str) -> bool {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut parts = trimmed.split('.');
+    let Some(int_part) = parts.next() else {
+        return false;
+    };
+    let frac_part = parts.next();
+    if parts.next().is_some() {
+        return false;
+    }
+    if int_part.is_empty() || !int_part.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    if int_part.len() > 1 && int_part.starts_with('0') {
+        return false;
+    }
+    if let Some(frac) = frac_part
+        && (frac.is_empty() || frac.len() > 8 || !frac.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    true
+}
+
+pub fn validate_fulfillment_event(evt: &FulfillmentEvent) -> Result<(), WebhookError> {
+    if !evt.source.is_non_fiat() {
+        if evt
+            .currency
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
+        {
+            return Err(WebhookError::InvalidPayload(format!(
+                "currency is required for monetary fulfillment source {:?}",
+                evt.source
+            )));
+        }
+        let gross = evt.gross_fiat_dec.as_deref().unwrap_or("");
+        if !is_canonical_decimal(gross) {
+            return Err(WebhookError::InvalidPayload(format!(
+                "valid canonical gross_fiat_dec is required for monetary fulfillment source {:?}",
+                evt.source
+            )));
+        }
+    } else if let Some(gross) = evt.gross_fiat_dec.as_deref()
+        && !gross.trim().is_empty()
+        && !is_canonical_decimal(gross)
+    {
+        return Err(WebhookError::InvalidPayload(
+            "gross_fiat_dec must be a canonical decimal string".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct FulfillmentEvent {
     pub event_id: String,
@@ -376,10 +471,10 @@ pub struct FulfillmentEvent {
     pub app_id: String,
     pub openid: String,
     pub legacy_uid: Option<String>,
-    pub wallet_ownership_mode: String,
+    pub wallet_ownership_mode: WalletOwnershipMode,
     pub target_scope: Option<TargetScope>,
     pub idempotency_key: String,
-    pub source: String,
+    pub source: FulfillmentSource,
     pub provider: String,
     pub provider_ref: Option<String>,
     pub provider_payment_ref: Option<String>,

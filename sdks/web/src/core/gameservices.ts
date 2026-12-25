@@ -48,6 +48,7 @@ import type {
   OgsRuntimePlatform,
   OgsSession,
   OgsTelemetryEvent,
+  PartnerLoginParams,
   PasskeyBeginResponse,
   PasskeyFinishRequest,
   PasskeySummary,
@@ -184,6 +185,7 @@ export interface OgsAuthNamespace {
   fetchJwks(): Promise<JwksDocument>;
   loginGuest(request: GuestLoginRequest): Promise<AuthTokenPairResponse>;
   loginOidc(provider: "apple" | "google", request: OAuthTokenRequest): Promise<AuthTokenPairResponse>;
+  loginWithPartner(partnerSlug: string, params: PartnerLoginParams): Promise<AuthTokenPairResponse>;
   passkeyRegisterBegin(label?: string, stepUpToken?: string): Promise<PasskeyBeginResponse>;
   passkeyRegisterFinish(request: PasskeyFinishRequest, stepUpToken?: string): Promise<PasskeySummary>;
   registerPasskeyNative(options?: {
@@ -955,7 +957,7 @@ export function createAnalyticsNamespace(deps: GameServicesDeps): OgsAnalyticsNa
           }
           if (isTransientAnalyticsError(err)) {
             const toRequeue: OgsTelemetryEvent[] = [
-              ...(anyChunkSucceeded ? [] : held500Events),
+              ...held500Events,
               ...chunk,
             ];
             for (let j = 0; j < remainingChunks.length; j++) {

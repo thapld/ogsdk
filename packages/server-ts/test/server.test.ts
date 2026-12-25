@@ -5,11 +5,12 @@ import { test } from "node:test";
 import {
   DEFAULT_ISSUER,
   JWKSVerifier,
-  ManagedWalletClient,
   OgsServerAuthError,
   WebhookVerifier,
   canonicalWebhookMessage,
   computeWebhookHmac,
+  isNonFiatFulfillmentSource,
+  type FulfillmentSource,
 } from "../src/index.ts";
 
 function signJwt(
@@ -163,130 +164,108 @@ test("server-ts WebhookVerifier: golden canonical vector parity + Ed25519 + HMAC
   );
 });
 
-test("server-ts ManagedWalletClient: Balance, Debit retry with Idempotency-Key, Credit, Refund & decimal guard", async () => {
-  let debitAttempts = 0;
-  const mockFetch: typeof fetch = async (input, init) => {
-    const url = new URL(String(input));
-    const hdrs = (init?.headers ?? {}) as Record<string, string>;
-    assert.equal(hdrs["X-OGS-Service-Key"], "svc_ts_key");
-    if (url.pathname === "/internal/ogs/v1/wallet/balance") {
-      return new Response(
-        JSON.stringify({
-          tenant_id: "tnt_demo",
-          app_id: "demo",
-          openid: "ogs_1",
-          account_id: "USER_MAIN:ogs_1",
-          currency: "COIN",
-          balance_dec: "100.00",
-        }),
-        { status: 200 },
-      );
-    }
-    if (url.pathname === "/internal/ogs/v1/wallet/debit") {
-      debitAttempts += 1;
-      if (debitAttempts === 1) {
-        return new Response(JSON.stringify({ code: "INTERNAL", detail: "retry" }), { status: 503 });
-      }
-      assert.equal(hdrs["Idempotency-Key"], "idem_ts_debit_1");
-      return new Response(
-        JSON.stringify({
-          ledger_tx_id: "tx_1",
-          idempotent_replay: false,
-          tenant_id: "tnt_demo",
-          app_id: "demo",
-          openid: "ogs_1",
-          currency: "COIN",
-          amount_dec: "20.50",
-          balance_dec: "79.50",
-          committed_at: "2026-12-25T00:00:00Z",
-        }),
-        { status: 200 },
-      );
-    }
-    return new Response(
-      JSON.stringify({
-        ledger_tx_id: "tx_2",
-        idempotent_replay: false,
-        tenant_id: "tnt_demo",
-        app_id: "demo",
-        openid: "ogs_1",
-        currency: "COIN",
-        amount_dec: "10.00",
-        balance_dec: "89.50",
-        committed_at: "2026-12-25T00:00:00Z",
-      }),
-      { status: 200 },
-    );
-  };
-
-  const client = new ManagedWalletClient({
-    baseUrl: "https://ogs-internal.example.test",
-    serviceKey: "svc_ts_key",
-    maxRetries: 2,
-    retryBaseDelayMs: 1,
-    fetchImpl: mockFetch,
+test("server-ts WebhookVerifier: LiveOps sources exempt from fiat fields & pure APP_OWNED_LEDGER enforced", async () => {
+  const kp = crypto.generateKeyPairSync("ed25519");
+  const hmacSecret = Buffer.from("liveops_ts_hmac_v2", "utf8");
+  const verifier = new WebhookVerifier({
+    publicKeys: { "k-lo": kp.publicKey },
+    hmacSecret,
+    requireHmac: true,
+    expectedTenantId: "tnt_portal",
+    expectedAppId: "portal-global",
+    nowMs: () => 1766500100_000,
   });
 
-  const bal = await client.getBalance({ tenant_id: "tnt_demo", app_id: "demo", openid: "ogs_1", currency: "COIN" });
-  assert.equal(bal.balance_dec, "100.00");
+  const sign = (eventId: string, rawBody: string) => {
+    const ts = "1766500090";
+    const canonical = canonicalWebhookMessage(ts, eventId, rawBody);
+    const sig = crypto.sign(null, Buffer.from(canonical, "utf8"), kp.privateKey).toString("base64url");
+    return {
+      "X-OGS-Timestamp": ts,
+      "X-OGS-Event-Id": eventId,
+      "X-OGS-Key-Id": "k-lo",
+      "X-OGS-Signature-Ed25519": sig,
+      "X-OGS-Signature": computeWebhookHmac(hmacSecret, canonical),
+    };
+  };
 
-  await assert.rejects(() =>
-    client.debit(
-      {
-        tenant_id: "tnt_demo",
-        app_id: "demo",
-        openid: "ogs_1",
-        currency: "COIN",
-        amount_dec: "0",
-        reason_code: "SPEND",
-        reference_id: "ref_0",
-      },
-      "idem_ts_bad_01",
-    ),
+  const liveopsSources: readonly FulfillmentSource[] = [
+    "LIVEOPS_CHECKIN",
+    "LIVEOPS_PROMO",
+    "MAIL_CLAIM",
+    "REWARDED_AD",
+  ];
+  for (const source of liveopsSources) {
+    assert.equal(isNonFiatFulfillmentSource(source), true);
+    const eventId = `evt_${source.toLowerCase()}`;
+    const raw = JSON.stringify({
+      event_id: eventId,
+      event_type: "FULFILLMENT_GRANTED",
+      tenant_id: "tnt_portal",
+      app_id: "portal-global",
+      openid: "ogs_p1",
+      wallet_ownership_mode: "APP_OWNED_LEDGER",
+      target_scope: { tenant_id: "tnt_portal", openid: "ogs_p1" },
+      idempotency_key: `idem_${source.toLowerCase()}`,
+      source,
+      provider: "ogs_liveops",
+      environment: "production",
+      sku_id: "reward_pack_1",
+      product_type: "CONSUMABLE_CURRENCY",
+      grant_payload: { currency_code: "GEM", amount: "25" },
+      external_order_id: `ord_${source.toLowerCase()}`,
+      issued_at: "2026-12-25T00:00:00Z",
+    });
+    const evt = await verifier.verifyFulfillment(sign(eventId, raw), raw);
+    assert.equal(evt.source, source);
+    assert.equal(evt.wallet_ownership_mode, "APP_OWNED_LEDGER");
+  }
+
+  // Monetary IAP missing currency/gross_fiat_dec must fail closed
+  const badIap = JSON.stringify({
+    event_id: "evt_iap_missing_fiat",
+    event_type: "FULFILLMENT_GRANTED",
+    tenant_id: "tnt_portal",
+    app_id: "portal-global",
+    openid: "ogs_p1",
+    wallet_ownership_mode: "APP_OWNED_LEDGER",
+    idempotency_key: "idem_iap_missing_fiat",
+    source: "IAP",
+    provider: "apple",
+    environment: "production",
+    sku_id: "gem_100",
+    product_type: "CONSUMABLE_CURRENCY",
+    grant_payload: { currency_code: "GEM", amount: "100" },
+    external_order_id: "ord_iap_bad",
+    issued_at: "2026-12-25T00:00:00Z",
+  });
+  await assert.rejects(
+    () => verifier.verifyFulfillment(sign("evt_iap_missing_fiat", badIap), badIap),
+    (err: unknown) => err instanceof OgsServerAuthError && err.code === "WEBHOOK_INVALID_PAYLOAD",
   );
 
-  const deb = await client.debit(
-    {
-      tenant_id: "tnt_demo",
-      app_id: "demo",
-      openid: "ogs_1",
-      currency: "COIN",
-      amount_dec: "20.50",
-      reason_code: "TABLE_BUYIN",
-      reference_id: "ref_1",
-    },
-    "idem_ts_debit_1",
+  // Unsupported wallet_ownership_mode must fail closed
+  const badWalletMode = JSON.stringify({
+    event_id: "evt_bad_wallet_mode",
+    event_type: "FULFILLMENT_GRANTED",
+    tenant_id: "tnt_portal",
+    app_id: "portal-global",
+    openid: "ogs_p1",
+    wallet_ownership_mode: "LEGACY_MANAGED_MODE",
+    idempotency_key: "idem_bad_wallet_mode",
+    source: "LIVEOPS_CHECKIN",
+    provider: "ogs_liveops",
+    environment: "production",
+    sku_id: "daily_1",
+    product_type: "CONSUMABLE_CURRENCY",
+    grant_payload: { currency_code: "GEM", amount: "10" },
+    external_order_id: "ord_bad_mode",
+    issued_at: "2026-12-25T00:00:00Z",
+  });
+  await assert.rejects(
+    () => verifier.verifyFulfillment(sign("evt_bad_wallet_mode", badWalletMode), badWalletMode),
+    (err: unknown) => err instanceof OgsServerAuthError && err.code === "WEBHOOK_INVALID_PAYLOAD",
   );
-  assert.equal(deb.balance_dec, "79.50");
-  assert.equal(debitAttempts, 2);
-
-  const cred = await client.credit(
-    {
-      tenant_id: "tnt_demo",
-      app_id: "demo",
-      openid: "ogs_1",
-      currency: "COIN",
-      amount_dec: "10.00",
-      reason_code: "TABLE_CASHOUT",
-      reference_id: "ref_2",
-    },
-    "idem_ts_credit_1",
-  );
-  assert.equal(cred.balance_dec, "89.50");
-
-  const ref = await client.refund(
-    {
-      tenant_id: "tnt_demo",
-      app_id: "demo",
-      openid: "ogs_1",
-      currency: "COIN",
-      original_reference_id: "ref_1",
-      amount_dec: "10.00",
-      reason_code: "TABLE_CRASH_REFUND",
-    },
-    "idem_ts_refund_1",
-  );
-  assert.equal(ref.balance_dec, "89.50");
 });
 
 test("server-ts JWKSVerifier: single-flight cold verify, outage cooldown, and 5s timeout signal", async () => {

@@ -3,6 +3,81 @@ import { importEd25519PublicKey, OgsServerAuthError, type JWKSVerifier } from ".
 
 export const DEFAULT_WEBHOOK_MAX_SKEW_SEC = 300;
 
+export type WalletOwnershipMode = "APP_OWNED_LEDGER" | "EXTERNAL_SEAMLESS";
+
+export type FulfillmentSource =
+  | "IAP"
+  | "SUBSCRIPTION"
+  | "WEB_TOPUP"
+  | "REWARDED_AD"
+  | "PLATFORM_COIN"
+  | "LIVEOPS_CHECKIN"
+  | "LIVEOPS_PROMO"
+  | "MAIL_CLAIM";
+
+export const VALID_WALLET_OWNERSHIP_MODES: readonly WalletOwnershipMode[] = [
+  "APP_OWNED_LEDGER",
+  "EXTERNAL_SEAMLESS",
+];
+
+export const VALID_FULFILLMENT_SOURCES: readonly FulfillmentSource[] = [
+  "IAP",
+  "SUBSCRIPTION",
+  "WEB_TOPUP",
+  "REWARDED_AD",
+  "PLATFORM_COIN",
+  "LIVEOPS_CHECKIN",
+  "LIVEOPS_PROMO",
+  "MAIL_CLAIM",
+];
+
+export const NON_FIAT_FULFILLMENT_SOURCES: ReadonlySet<FulfillmentSource> = new Set<FulfillmentSource>([
+  "REWARDED_AD",
+  "LIVEOPS_CHECKIN",
+  "LIVEOPS_PROMO",
+  "MAIL_CLAIM",
+]);
+
+const CANONICAL_DECIMAL_RE = /^(0|[1-9][0-9]*)(\.[0-9]{1,8})?$/;
+
+export function isNonFiatFulfillmentSource(source: string): boolean {
+  return NON_FIAT_FULFILLMENT_SOURCES.has(source as FulfillmentSource);
+}
+
+export function validateFulfillmentEvent(evt: FulfillmentEvent): void {
+  if (!VALID_WALLET_OWNERSHIP_MODES.includes(evt.wallet_ownership_mode as WalletOwnershipMode)) {
+    throw new OgsServerAuthError(
+      "WEBHOOK_INVALID_PAYLOAD",
+      `Unsupported wallet_ownership_mode '${String(evt.wallet_ownership_mode)}'.`,
+    );
+  }
+  if (!VALID_FULFILLMENT_SOURCES.includes(evt.source as FulfillmentSource)) {
+    throw new OgsServerAuthError(
+      "WEBHOOK_INVALID_PAYLOAD",
+      `Unsupported fulfillment source '${String(evt.source)}'.`,
+    );
+  }
+  if (!isNonFiatFulfillmentSource(evt.source)) {
+    if (!evt.currency || evt.currency.trim().length === 0) {
+      throw new OgsServerAuthError(
+        "WEBHOOK_INVALID_PAYLOAD",
+        `currency is required for monetary fulfillment source '${evt.source}'.`,
+      );
+    }
+    if (!evt.gross_fiat_dec || !CANONICAL_DECIMAL_RE.test(evt.gross_fiat_dec.trim())) {
+      throw new OgsServerAuthError(
+        "WEBHOOK_INVALID_PAYLOAD",
+        `Valid canonical gross_fiat_dec is required for monetary fulfillment source '${evt.source}'.`,
+      );
+    }
+  } else if (evt.gross_fiat_dec !== undefined && evt.gross_fiat_dec !== "" && !CANONICAL_DECIMAL_RE.test(evt.gross_fiat_dec.trim())) {
+    throw new OgsServerAuthError(
+      "WEBHOOK_INVALID_PAYLOAD",
+      "gross_fiat_dec must be a canonical decimal string.",
+    );
+  }
+}
+
 export interface WebhookVerifierConfig {
   readonly publicKeys?: Readonly<Record<string, crypto.KeyObject | Uint8Array>>;
   readonly keyResolver?: Pick<JWKSVerifier, "getPublicKey">;
@@ -74,10 +149,10 @@ export interface FulfillmentEvent {
   readonly app_id: string;
   readonly openid: string;
   readonly legacy_uid?: string;
-  readonly wallet_ownership_mode: string;
+  readonly wallet_ownership_mode: WalletOwnershipMode;
   readonly target_scope?: TargetScope;
   readonly idempotency_key: string;
-  readonly source: string;
+  readonly source: FulfillmentSource;
   readonly provider: string;
   readonly provider_ref?: string;
   readonly provider_payment_ref?: string;
@@ -322,11 +397,13 @@ export class WebhookVerifier {
     return this.verifyJson<SessionRevokedEvent>(headers, rawBody);
   }
 
-  verifyFulfillment(
+  async verifyFulfillment(
     headers: Headers | Readonly<Record<string, string | string[] | undefined>>,
     rawBody: string | Uint8Array,
   ): Promise<FulfillmentEvent> {
-    return this.verifyJson<FulfillmentEvent>(headers, rawBody);
+    const evt = await this.verifyJson<FulfillmentEvent>(headers, rawBody);
+    validateFulfillmentEvent(evt);
+    return evt;
   }
 
   verifyRefundNotice(

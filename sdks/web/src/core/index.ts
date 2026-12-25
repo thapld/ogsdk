@@ -10,4 +10,5 @@ export * from "./security.ts";
 export * from "./telemetry.ts";
 export * from "./http.ts";
 export * from "./gameservices.ts";
+export * from "./lobby.ts";
 export * from "./client.ts";

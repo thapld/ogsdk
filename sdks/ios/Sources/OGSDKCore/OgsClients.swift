@@ -382,6 +382,63 @@ import Foundation
         )
     }
 
+    public func loginWithPartner(
+        partnerSlug: String,
+        token: String? = nil,
+        partnerUid: String? = nil,
+        timestamp: Int64? = nil,
+        nonce: String? = nil,
+        signature: String? = nil,
+        deviceIdHash: String? = nil,
+        displayName: String? = nil,
+        captchaProvider: String? = nil,
+        captchaToken: String? = nil,
+        deviceProof: String? = nil,
+        deviceId: String? = nil
+    ) async throws -> OGSSession {
+        let slug = partnerSlug.trimmingCharacters(in: .whitespaces)
+        guard slug.range(of: "^[a-z0-9_-]{2,48}$", options: .regularExpression) != nil else {
+            throw OGSSdkError.validation("partnerSlug must match ^[a-z0-9_-]{2,48}$.")
+        }
+        let resolvedDeviceId = (deviceId?.isEmpty == false ? deviceId : nil)
+            ?? extractDeviceIdFromProof(deviceProof)
+            ?? config.deviceId
+        struct Payload: Encodable {
+            let partner_slug: String
+            let token: String?
+            let partner_uid: String?
+            let timestamp: Int64?
+            let nonce: String?
+            let signature: String?
+            let device_id_hash: String?
+            let display_name: String?
+        }
+        let body = try JSONEncoder().encode(
+            Payload(
+                partner_slug: slug,
+                token: token,
+                partner_uid: partnerUid,
+                timestamp: timestamp,
+                nonce: nonce,
+                signature: signature,
+                device_id_hash: deviceIdHash,
+                display_name: displayName
+            )
+        )
+        let session: OGSSession = try await http.requestJSON(
+            method: "POST",
+            path: "/v1/auth/partner/exchange",
+            bodyData: body,
+            includeAppKey: true,
+            extraHeaders: securityHeaders(
+                captchaProvider: captchaProvider,
+                captchaToken: captchaToken,
+                deviceProof: deviceProof
+            )
+        )
+        return persistSession(session, boundDeviceId: resolvedDeviceId)
+    }
+
     private func loginOidc(
         providerPath: String,
         idToken: String,
@@ -1121,6 +1178,8 @@ private struct OGSObjCBillingAdapterBridge: OgsBillingAdapter {
     @objc public let fonts: OGSFontsClient
     @objc public let i18n: OGSI18nClient
     @objc public let analytics: OGSAnalyticsClient
+    // Wave 9B: Namespace #15 — Multi-Release Lobby & Per-Game OTA
+    @objc public let lobby: OGSLobbyClient
 
     @objc public var buildProfile: String { adapter.buildProfile }
     @objc public var allowedProviders: [String] { adapter.allowedProviders }
@@ -1221,12 +1280,21 @@ private struct OGSObjCBillingAdapterBridge: OgsBillingAdapter {
         self.fonts = OGSFontsClient(config: config, manifest: manifestClient)
         self.i18n = OGSI18nClient(config: config, manifest: manifestClient, http: httpClient)
         self.analytics = OGSAnalyticsClient(telemetry: telemetryClient, http: httpClient)
-        self.ota = OGSOTAClient(
+        let otaClient = OGSOTAClient(
             config: config,
             adapter: adapter,
             http: httpClient,
             stateStore: otaStateStore ?? config.otaStateStore,
             onBootRollback: onBootRollback
+        )
+        self.ota = otaClient
+        self.lobby = OGSLobbyClient(
+            config: config,
+            adapter: adapter,
+            http: httpClient,
+            ota: otaClient,
+            sessionStore: resolvedSessionStore,
+            cacheStore: config.lobbyCacheStore
         )
         super.init()
     }

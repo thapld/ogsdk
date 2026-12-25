@@ -90,6 +90,7 @@ export interface OtaManifestResponse {
   readonly release_id: string;
   readonly tenant_id: string;
   readonly app_id: string;
+  readonly game_slug?: string;
   readonly platform: OtaPlatform;
   readonly channel: OtaChannel;
   readonly bundle_type: OtaBundleType;
@@ -167,6 +168,7 @@ export interface OtaTelemetryRequest {
 export interface OtaCanonicalInput {
   readonly tenant_id: string;
   readonly app_id: string;
+  readonly game_slug?: string;
   readonly platform: string;
   readonly channel: string;
   readonly bundle_type: string;
@@ -179,6 +181,7 @@ export interface OtaCanonicalInput {
 export interface OtaCanonicalV2Input {
   readonly tenant_id: string;
   readonly app_id: string;
+  readonly game_slug?: string;
   readonly platform: string;
   readonly channel: string;
   readonly bundle_type: string;
@@ -205,6 +208,7 @@ export interface OtaCanaryInput {
 export interface OtaCheckRequest {
   readonly tenantId?: string;
   readonly appId?: string;
+  readonly gameSlug?: string;
   readonly platform: OtaPlatform;
   readonly channel: OtaChannel;
   readonly bundleType: OtaBundleType;
@@ -249,6 +253,7 @@ export interface OtaDownloadOptions {
   readonly expectedPlatform?: OtaPlatform;
   readonly expectedChannel?: OtaChannel;
   readonly expectedBundleType?: OtaBundleType;
+  readonly expectedGameSlug?: string;
 }
 
 export interface OtaDownloadedBundle {
@@ -472,6 +477,23 @@ function validateCanonicalComponent(name: string, value: string): void {
  * v1|<tenant_id>|<app_id>|<platform>|<channel>|<bundle_type>|<version>|<min_native_version>|<sha256>|<size_bytes>
  */
 export function buildOtaCanonicalString(input: OtaCanonicalInput): string {
+  const slug = input.game_slug ? input.game_slug.trim() : "";
+  if (slug.length > 0) {
+    validateCanonicalComponent("game_slug", slug);
+    return [
+      "v1g",
+      slug,
+      input.tenant_id,
+      input.app_id,
+      input.platform,
+      input.channel,
+      input.bundle_type,
+      input.version,
+      input.min_native_version,
+      input.sha256,
+      String(input.size_bytes),
+    ].join("|");
+  }
   return [
     "v1",
     input.tenant_id,
@@ -580,6 +602,28 @@ export function buildOtaCanonicalStringV2(input: OtaCanonicalV2Input): string {
     } else {
       filesHash = computeOtaFilesSha256(input.files);
     }
+  }
+
+  const slug = input.game_slug ? input.game_slug.trim() : "";
+  if (slug.length > 0) {
+    validateCanonicalComponent("game_slug", slug);
+    return [
+      "v2g",
+      slug,
+      input.tenant_id,
+      input.app_id,
+      input.platform,
+      input.channel,
+      input.bundle_type,
+      input.version,
+      input.min_native_version,
+      sha,
+      String(sizeBytes),
+      input.force_store_update ? "true" : "false",
+      input.store_url,
+      filesHash,
+      String(input.pointer_version),
+    ].join("|");
   }
 
   return [
@@ -1225,6 +1269,7 @@ interface DeferredOtaUpdate {
   readonly expectedPlatform?: OtaPlatform;
   readonly expectedChannel?: OtaChannel;
   readonly expectedBundleType?: OtaBundleType;
+  readonly expectedGameSlug?: string;
 }
 
 interface VerifiedBundleCacheEntry {
@@ -1329,6 +1374,7 @@ export class OgsOtaClient {
       : {
           tenant_id: tenantId,
           app_id: appId,
+          ...(request.gameSlug ? { game_slug: request.gameSlug } : {}),
           platform: request.platform,
           channel: request.channel,
           bundle_type: request.bundleType,
@@ -1390,6 +1436,7 @@ export class OgsOtaClient {
     this.validateManifestScopeBinding(manifest, {
       tenantId,
       appId,
+      gameSlug: request.gameSlug,
       platform: request.platform,
       channel: request.channel,
       bundleType: request.bundleType,
@@ -1609,6 +1656,7 @@ export class OgsOtaClient {
         canonicalV2 = buildOtaCanonicalStringV2({
           tenant_id: manifest.tenant_id,
           app_id: manifest.app_id,
+          game_slug: manifest.game_slug,
           platform: manifest.platform,
           channel: manifest.channel,
           bundle_type: manifest.bundle_type,
@@ -1648,6 +1696,7 @@ export class OgsOtaClient {
     const canonical = buildOtaCanonicalString({
       tenant_id: manifest.tenant_id,
       app_id: manifest.app_id,
+      game_slug: manifest.game_slug,
       platform: manifest.platform,
       channel: manifest.channel,
       bundle_type: manifest.bundle_type,
@@ -1693,6 +1742,7 @@ export class OgsOtaClient {
       expectedPlatform: options?.expectedPlatform,
       expectedChannel: options?.expectedChannel,
       expectedBundleType: options?.expectedBundleType,
+      expectedGameSlug: options?.expectedGameSlug,
     });
     const { url: bundleUrl, sha256: expectedSha, sizeBytes } =
       this.validateBundleManifestFields(manifest);
@@ -2312,6 +2362,74 @@ export class OgsOtaClient {
     );
   }
 
+  /**
+   * Verifies an externally fetched OTA manifest (e.g., embedded inside LobbyGameLaunchResponse)
+   * enforcing profile hygiene, scope + game_slug binding, pointer_version anti-rollback, and Ed25519 signature.
+   */
+  async verifyExternalManifest(
+    manifest: OtaManifestResponse,
+    options: {
+      readonly tenantId: string;
+      readonly appId: string;
+      readonly gameSlug?: string;
+      readonly platform: OtaPlatform;
+      readonly channel: OtaChannel;
+      readonly bundleType: OtaBundleType;
+      readonly requireSignature?: boolean;
+    },
+  ): Promise<{ readonly signatureVerified: boolean; readonly signatureVersion: 1 | 2 }> {
+    this.validateManifestEnvelope(manifest);
+    this.assertBundleTypeAllowed(manifest.bundle_type);
+    if (manifest.build_profile !== this.config.buildProfile) {
+      throw new OgsPolicyError(
+        `Manifest build_profile '${manifest.build_profile}' does not match client profile '${this.config.buildProfile}'.`,
+      );
+    }
+    this.validateManifestScopeBinding(manifest, {
+      tenantId: options.tenantId,
+      appId: options.appId,
+      gameSlug: options.gameSlug,
+      platform: options.platform,
+      channel: options.channel,
+      bundleType: options.bundleType,
+    });
+    this.assertPointerVersionNotReplayed(manifest);
+    if (
+      this.shouldVerifyManifestSignature(manifest, {
+        channel: options.channel,
+        requireSignature: options.requireSignature,
+      })
+    ) {
+      const sigResult = await this.verifyManifestSignatureDetailed(manifest);
+      if (!sigResult.verified) {
+        throw new OgsOtaVerificationError(
+          "OTA_ED25519_INVALID",
+          `Ed25519 signature verification failed for release '${manifest.release_id}'.`,
+        );
+      }
+      return {
+        signatureVerified: true,
+        signatureVersion: sigResult.signatureVersion,
+      };
+    }
+    return {
+      signatureVerified: false,
+      signatureVersion: this.isV2Manifest(manifest) ? 2 : 1,
+    };
+  }
+
+  /**
+   * Persists the monotonic verified v2 pointer_version after a bundle has been downloaded,
+   * SHA-256 verified, and committed to cache.
+   */
+  commitVerifiedPointerVersion(
+    manifest: OtaManifestResponse,
+    signatureVerified: boolean,
+    signatureVersion: 1 | 2,
+  ): void {
+    this.recordVerifiedV2PointerVersion(manifest, signatureVerified, signatureVersion);
+  }
+
   private async verifyManifestForDirectUse(
     manifest: OtaManifestResponse,
     options?: {
@@ -2319,6 +2437,7 @@ export class OgsOtaClient {
       readonly expectedPlatform?: OtaPlatform;
       readonly expectedChannel?: OtaChannel;
       readonly expectedBundleType?: OtaBundleType;
+      readonly expectedGameSlug?: string;
     },
   ): Promise<{ readonly signatureVerified: boolean; readonly signatureVersion: 1 | 2 }> {
     this.validateManifestEnvelope(manifest);
@@ -2341,6 +2460,15 @@ export class OgsOtaClient {
         "OTA_SCOPE_MISMATCH",
         `Manifest app_id '${manifest.app_id}' does not match client appId '${this.config.appId}'.`,
       );
+    }
+    if (options?.expectedGameSlug !== undefined) {
+      const actualSlug = manifest.game_slug ?? "";
+      if (actualSlug !== options.expectedGameSlug) {
+        throw new OgsOtaVerificationError(
+          "OTA_SCOPE_MISMATCH",
+          `Manifest game_slug '${actualSlug}' does not match expected '${options.expectedGameSlug}'.`,
+        );
+      }
     }
     if (options?.expectedChannel && manifest.channel !== options.expectedChannel) {
       throw new OgsOtaVerificationError(
@@ -2425,6 +2553,10 @@ export class OgsOtaClient {
   }
 
   private pointerVersionStorageKey(manifest: OtaManifestResponse): string {
+    const slug = manifest.game_slug ? manifest.game_slug.trim() : "";
+    if (slug.length > 0) {
+      return `${POINTER_VERSION_STORAGE_PREFIX}${manifest.tenant_id}|${manifest.app_id}|g:${slug}|${manifest.channel}|${manifest.bundle_type}`;
+    }
     return `${POINTER_VERSION_STORAGE_PREFIX}${manifest.tenant_id}|${manifest.app_id}|${manifest.channel}|${manifest.bundle_type}`;
   }
 
@@ -2509,6 +2641,7 @@ export class OgsOtaClient {
     expected: {
       readonly tenantId: string;
       readonly appId: string;
+      readonly gameSlug?: string;
       readonly platform: OtaPlatform;
       readonly channel: OtaChannel;
       readonly bundleType: OtaBundleType;
@@ -2524,6 +2657,14 @@ export class OgsOtaClient {
       throw new OgsOtaVerificationError(
         "OTA_SCOPE_MISMATCH",
         `Manifest app_id '${manifest.app_id}' does not match requested '${expected.appId}'.`,
+      );
+    }
+    const expectedSlug = expected.gameSlug ? expected.gameSlug.trim() : "";
+    const actualSlug = manifest.game_slug ? manifest.game_slug.trim() : "";
+    if (actualSlug !== expectedSlug) {
+      throw new OgsOtaVerificationError(
+        "OTA_SCOPE_MISMATCH",
+        `Manifest game_slug '${actualSlug}' does not match requested '${expectedSlug}'.`,
       );
     }
     if (manifest.channel !== expected.channel) {

@@ -36,10 +36,13 @@ namespace OgsStudio.Sdk
         public OgsI18nNamespace I18n { get; }
         public OgsAnalyticsNamespace Analytics { get; }
         public OgsConfigNamespace Config { get; }
+        // Wave 9B: Namespace #15 Multi-Release Lobby & Per-Game OTA
+        public OgsLobbyNamespace Lobby { get; }
         protected IOgsNativeBridge Bridge { get; }
         protected IOgsAsyncNativeBridge AsyncBridge { get; }
         protected IOgsSecurityNativeBridge SecurityBridge { get; }
         protected IOgsGameServicesNativeBridge GameServicesBridge { get; }
+        protected IOgsLobbyNativeBridge LobbyBridge { get; }
 
         private readonly IOgsConfigCacheStore _configCacheStore;
         private readonly string _configCacheKey;
@@ -70,6 +73,7 @@ namespace OgsStudio.Sdk
             AsyncBridge = Bridge as IOgsAsyncNativeBridge;
             SecurityBridge = Bridge as IOgsSecurityNativeBridge;
             GameServicesBridge = Bridge as IOgsGameServicesNativeBridge;
+            LobbyBridge = Bridge as IOgsLobbyNativeBridge;
             SecureStorage = options.SecureStorage ?? new OgsInMemorySecureStorage();
             SessionClock = new OgsMonotonicSessionClock();
             RefreshCoordinator = new OgsSingleFlightRefreshCoordinator();
@@ -102,6 +106,7 @@ namespace OgsStudio.Sdk
             I18n = new OgsI18nNamespace(this);
             Analytics = new OgsAnalyticsNamespace(this);
             Config = new OgsConfigNamespace(this);
+            Lobby = new OgsLobbyNamespace(this);
         }
 
         private void LoadCachedRuntimeConfig()
@@ -495,6 +500,39 @@ namespace OgsStudio.Sdk
             string resolvedDeviceId = !string.IsNullOrEmpty(deviceId) ? deviceId : Options.DeviceId;
             if (!string.IsNullOrEmpty(resolvedDeviceId)) dict["device_id"] = resolvedDeviceId;
             return OgsMiniJson.Serialize(dict);
+        }
+
+        public OgsAuthTokenPair LoginWithPartner(string partnerSlug, OgsPartnerLoginParams parameters = null)
+        {
+            string payload = BuildLoginWithPartnerPayload(partnerSlug, parameters);
+            string raw = RequireLobbyBridge("loginWithPartner").LoginWithPartnerJson(payload);
+            var pair = OgsAuthTokenPair.FromDictionary(OgsJsonHelpers.UnwrapNativeEnvelopeObject(raw, "loginWithPartner"));
+            RecordSessionInSecureStorage(pair);
+            return pair;
+        }
+
+        public async Task<OgsAuthTokenPair> LoginWithPartnerAsync(string partnerSlug, OgsPartnerLoginParams parameters = null)
+        {
+            string payload = BuildLoginWithPartnerPayload(partnerSlug, parameters);
+            string raw = await RunLobbyAsync("loginWithPartner", payload, b => b.LoginWithPartnerJson(payload));
+            var pair = OgsAuthTokenPair.FromDictionary(OgsJsonHelpers.UnwrapNativeEnvelopeObject(raw, "loginWithPartner"));
+            RecordSessionInSecureStorage(pair);
+            return pair;
+        }
+
+        private string BuildLoginWithPartnerPayload(string partnerSlug, OgsPartnerLoginParams parameters)
+        {
+            if (string.IsNullOrWhiteSpace(partnerSlug))
+            {
+                throw new OgsValidationException("partner_slug is required.");
+            }
+            string slug = partnerSlug.Trim();
+            if (slug.Length > 64)
+            {
+                throw new OgsValidationException("partner_slug must be <= 64 characters.");
+            }
+            var p = parameters ?? new OgsPartnerLoginParams();
+            return OgsMiniJson.Serialize(p.ToDictionary(slug, Options.DeviceId ?? ""));
         }
 
         public OgsAuthTokenPair RefreshToken(string refreshToken = null)
@@ -1076,6 +1114,25 @@ namespace OgsStudio.Sdk
                 () => blocking(RequireGameServicesBridge(asyncMethodName)));
         }
 
+        internal IOgsLobbyNativeBridge RequireLobbyBridge(string methodName)
+        {
+            if (LobbyBridge == null)
+            {
+                throw new OgsValidationException($"Native bridge does not implement IOgsLobbyNativeBridge for '{methodName}'.");
+            }
+            return LobbyBridge;
+        }
+
+        internal Task<string> RunLobbyAsync(string asyncMethodName, string payloadJson, Func<IOgsLobbyNativeBridge, string> blocking)
+        {
+            OgsNativeBridgeSecurity.AssertProfileMethodAllowed(Profile.BuildProfile, asyncMethodName);
+            return OgsNativeAsyncExecutor.RunAsync(
+                AsyncBridge,
+                asyncMethodName,
+                payloadJson,
+                () => blocking(RequireLobbyBridge(asyncMethodName)));
+        }
+
         internal string ResolveCatalogBuildProfile(string requested)
         {
             string norm = string.IsNullOrWhiteSpace(requested) ? "" : requested.Trim().ToUpperInvariant();
@@ -1118,6 +1175,8 @@ namespace OgsStudio.Sdk
             _c.LoginGuestAsync(deviceIdHash, locale, captchaProvider, captchaToken, deviceProof, deviceId);
         public Task<OgsAuthTokenPair> LoginOidcAsync(string provider, string idToken, string nonce = "", string deviceProof = null, string deviceId = null) =>
             _c.LoginOidcAsync(provider, idToken, nonce, deviceProof, deviceId);
+        public Task<OgsAuthTokenPair> LoginWithPartnerAsync(string partnerSlug, OgsPartnerLoginParams parameters = null) =>
+            _c.LoginWithPartnerAsync(partnerSlug, parameters);
         public Task<OgsAuthTokenPair> RefreshTokenAsync(string refreshToken = null) => _c.RefreshTokenAsync(refreshToken);
         public Task<bool> LogoutAsync(string refreshTokenOverride = null) => _c.LogoutAsync(refreshTokenOverride);
         public Task<Dictionary<string, object>> LogoutAllAsync(string stepUpToken = null) => _c.LogoutAllAsync(stepUpToken);

@@ -1230,8 +1230,8 @@ class OgsAnalyticsClient(
                     return
                 }
                 if (isTransientError(e)) {
-                    val toRequeue = ArrayList<OgsTelemetryEvent>(chunk.size)
-                    if (!anyChunkSucceeded) toRequeue.addAll(held500Events)
+                    val toRequeue = ArrayList<OgsTelemetryEvent>(held500Events.size + chunk.size)
+                    toRequeue.addAll(held500Events)
                     toRequeue.addAll(chunk)
                     for (rem in remaining) toRequeue.addAll(rem)
                     telemetry.requeueFront(toRequeue)

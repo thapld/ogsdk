@@ -5,10 +5,9 @@ use ogs_server_sdk::transport::{
     HttpRequest, HttpResponse, HttpTransport, HyperHttpTransport, TransportError,
 };
 use ogs_server_sdk::{
-    DEFAULT_ISSUER, JwksError, JwksVerifier, JwksVerifierConfig, ManagedWalletClient,
-    ManagedWalletConfig, SessionRevokedEvent, WalletCreditRequest, WalletDebitRequest,
-    WalletRefundRequest, WebhookError, WebhookVerifier, WebhookVerifierConfig,
-    canonical_webhook_message, compute_webhook_hmac,
+    DEFAULT_ISSUER, FulfillmentSource, JwksError, JwksVerifier, JwksVerifierConfig,
+    SessionRevokedEvent, WalletOwnershipMode, WebhookError, WebhookVerifier, WebhookVerifierConfig,
+    canonical_webhook_message, compute_webhook_hmac, is_non_fiat_fulfillment_source,
 };
 use serde_json::json;
 use std::collections::HashMap;
@@ -197,169 +196,128 @@ async fn webhook_verifier_golden_canonical_and_skew() {
     ));
 }
 
-struct MockWalletTransport {
-    debit_attempts: Arc<AtomicUsize>,
-}
-
-#[async_trait::async_trait]
-impl HttpTransport for MockWalletTransport {
-    async fn send(&self, req: HttpRequest) -> Result<HttpResponse, TransportError> {
-        assert_eq!(
-            req.headers.get("X-OGS-Service-Key").map(String::as_str),
-            Some("svc_rs_key")
-        );
-        if req.url.contains("/wallet/balance") {
-            return Ok(HttpResponse {
-                status: 200,
-                headers: HashMap::new(),
-                body: serde_json::to_vec(&json!({
-                    "tenant_id": "tnt_demo", "app_id": "demo", "openid": "ogs_1",
-                    "account_id": "USER_MAIN:ogs_1", "currency": "COIN", "balance_dec": "500.00"
-                }))
-                .unwrap(),
-            });
-        }
-        if req.url.ends_with("/wallet/debit") {
-            let n = self.debit_attempts.fetch_add(1, Ordering::SeqCst);
-            if n == 0 {
-                return Ok(HttpResponse {
-                    status: 503,
-                    headers: HashMap::new(),
-                    body: br#"{"code":"INTERNAL","detail":"transient"}"#.to_vec(),
-                });
-            }
-            assert_eq!(
-                req.headers.get("Idempotency-Key").map(String::as_str),
-                Some("idem_rs_debit_1")
-            );
-            return Ok(HttpResponse {
-                status: 200,
-                headers: HashMap::new(),
-                body: serde_json::to_vec(&json!({
-                    "ledger_tx_id": "tx_rs_1", "idempotent_replay": false,
-                    "tenant_id": "tnt_demo", "app_id": "demo", "openid": "ogs_1",
-                    "currency": "COIN", "amount_dec": "100.00", "balance_dec": "400.00",
-                    "committed_at": "2026-12-25T00:00:00Z"
-                }))
-                .unwrap(),
-            });
-        }
-        Ok(HttpResponse {
-            status: 200,
-            headers: HashMap::new(),
-            body: serde_json::to_vec(&json!({
-                "ledger_tx_id": "tx_rs_2", "idempotent_replay": false,
-                "tenant_id": "tnt_demo", "app_id": "demo", "openid": "ogs_1",
-                "currency": "COIN", "amount_dec": "50.00", "balance_dec": "450.00",
-                "committed_at": "2026-12-25T00:00:00Z"
-            }))
-            .unwrap(),
-        })
-    }
-}
-
 #[tokio::test]
-async fn managed_wallet_client_retry_and_decimal_guard() {
-    let attempts = Arc::new(AtomicUsize::new(0));
-    let client = ManagedWalletClient::new(ManagedWalletConfig {
-        base_url: "https://ogs-internal.example.test".to_string(),
-        service_key: "svc_rs_key".to_string(),
-        max_retries: 2,
-        retry_base_delay: Duration::from_millis(1),
-        transport: Some(Arc::new(MockWalletTransport {
-            debit_attempts: attempts.clone(),
-        })),
+async fn fulfillment_liveops_sources_and_app_owned_ledger_validation() {
+    let sk = SigningKey::from_bytes(&[19u8; 32]);
+    let vk = sk.verifying_key();
+    let hmac_secret = b"liveops_rs_hmac_v2".to_vec();
+    let mut keys = HashMap::new();
+    keys.insert("k_lo".to_string(), vk);
+    let verifier = WebhookVerifier::new(WebhookVerifierConfig {
+        public_keys: keys,
+        hmac_secret: Some(hmac_secret.clone()),
+        require_hmac: true,
+        expected_tenant_id: Some("tnt_portal".to_string()),
+        expected_app_id: Some("portal-global".to_string()),
+        now_secs: Some(Arc::new(|| 1_766_500_100)),
+        ..Default::default()
     })
     .unwrap();
 
-    let bal = client
-        .get_balance("tnt_demo", "demo", "ogs_1", "COIN")
-        .await
-        .unwrap();
-    assert_eq!(bal.balance_dec, "500.00");
+    let sign = |event_id: &str, body: &[u8]| -> HashMap<String, String> {
+        let ts = "1766500090";
+        let canonical = canonical_webhook_message(ts, event_id, body);
+        let sig = sk.sign(canonical.as_bytes());
+        HashMap::from([
+            ("X-OGS-Timestamp".to_string(), ts.to_string()),
+            ("X-OGS-Event-Id".to_string(), event_id.to_string()),
+            ("X-OGS-Key-Id".to_string(), "k_lo".to_string()),
+            (
+                "X-OGS-Signature-Ed25519".to_string(),
+                URL_SAFE_NO_PAD.encode(sig.to_bytes()),
+            ),
+            (
+                "X-OGS-Signature".to_string(),
+                compute_webhook_hmac(&hmac_secret, &canonical),
+            ),
+        ])
+    };
 
-    // Non-positive, leading-zero, and underscore decimals rejected (Sev-3 f parity with Go & TS)
-    for bad_dec in ["0", "007.5", "1_000", "5.", ".5", "-1.00"] {
-        let bad = client
-            .debit(
-                &WalletDebitRequest {
-                    tenant_id: "tnt_demo".to_string(),
-                    app_id: "demo".to_string(),
-                    openid: "ogs_1".to_string(),
-                    currency: "COIN".to_string(),
-                    amount_dec: bad_dec.to_string(),
-                    reason_code: "SPEND".to_string(),
-                    reference_id: "ref_bad".to_string(),
-                    memo: None,
-                    metadata: None,
-                },
-                "idem_rs_bad_01",
-            )
-            .await;
-        assert!(
-            bad.is_err(),
-            "expected invalid decimal '{bad_dec}' to be rejected"
+    for (src_str, expected_src) in [
+        ("LIVEOPS_CHECKIN", FulfillmentSource::LiveopsCheckin),
+        ("LIVEOPS_PROMO", FulfillmentSource::LiveopsPromo),
+        ("MAIL_CLAIM", FulfillmentSource::MailClaim),
+        ("REWARDED_AD", FulfillmentSource::RewardedAd),
+    ] {
+        assert!(is_non_fiat_fulfillment_source(expected_src));
+        let event_id = format!("evt_{}", src_str.to_lowercase());
+        let raw = serde_json::to_vec(&json!({
+            "event_id": event_id,
+            "event_type": "FULFILLMENT_GRANTED",
+            "tenant_id": "tnt_portal",
+            "app_id": "portal-global",
+            "openid": "ogs_p1",
+            "wallet_ownership_mode": "APP_OWNED_LEDGER",
+            "target_scope": {"tenant_id": "tnt_portal", "openid": "ogs_p1"},
+            "idempotency_key": format!("idem_{}", src_str.to_lowercase()),
+            "source": src_str,
+            "provider": "ogs_liveops",
+            "environment": "production",
+            "sku_id": "reward_1",
+            "product_type": "CONSUMABLE_CURRENCY",
+            "grant_payload": {"currency_code": "GEM", "amount": "25"},
+            "external_order_id": format!("ord_{}", src_str.to_lowercase()),
+            "issued_at": "2026-12-25T00:00:00Z"
+        }))
+        .unwrap();
+        let hdrs = sign(&event_id, &raw);
+        let evt = verifier.verify_fulfillment(&hdrs, &raw).await.unwrap();
+        assert_eq!(evt.source, expected_src);
+        assert_eq!(
+            evt.wallet_ownership_mode,
+            WalletOwnershipMode::AppOwnedLedger
         );
     }
 
-    let deb = client
-        .debit(
-            &WalletDebitRequest {
-                tenant_id: "tnt_demo".to_string(),
-                app_id: "demo".to_string(),
-                openid: "ogs_1".to_string(),
-                currency: "COIN".to_string(),
-                amount_dec: "100.00".to_string(),
-                reason_code: "TABLE_BUYIN".to_string(),
-                reference_id: "ref_1".to_string(),
-                memo: None,
-                metadata: None,
-            },
-            "idem_rs_debit_1",
-        )
+    // Monetary IAP without currency/gross_fiat_dec must fail closed
+    let bad_iap = serde_json::to_vec(&json!({
+        "event_id": "evt_iap_no_fiat",
+        "event_type": "FULFILLMENT_GRANTED",
+        "tenant_id": "tnt_portal",
+        "app_id": "portal-global",
+        "openid": "ogs_p1",
+        "wallet_ownership_mode": "APP_OWNED_LEDGER",
+        "idempotency_key": "idem_iap_no_fiat",
+        "source": "IAP",
+        "provider": "apple",
+        "environment": "production",
+        "sku_id": "gem_100",
+        "product_type": "CONSUMABLE_CURRENCY",
+        "grant_payload": {"currency_code": "GEM", "amount": "100"},
+        "external_order_id": "ord_iap_no_fiat",
+        "issued_at": "2026-12-25T00:00:00Z"
+    }))
+    .unwrap();
+    let err = verifier
+        .verify_fulfillment(&sign("evt_iap_no_fiat", &bad_iap), &bad_iap)
         .await
-        .unwrap();
-    assert_eq!(deb.balance_dec, "400.00");
-    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        .unwrap_err();
+    assert!(matches!(err, WebhookError::InvalidPayload(_)));
 
-    let cred = client
-        .credit(
-            &WalletCreditRequest {
-                tenant_id: "tnt_demo".to_string(),
-                app_id: "demo".to_string(),
-                openid: "ogs_1".to_string(),
-                currency: "COIN".to_string(),
-                amount_dec: "50.00".to_string(),
-                reason_code: "TABLE_CASHOUT".to_string(),
-                reference_id: "ref_2".to_string(),
-                memo: None,
-                metadata: None,
-            },
-            "idem_rs_credit_1",
-        )
+    // Unsupported wallet_ownership_mode must fail closed
+    let bad_mode = serde_json::to_vec(&json!({
+        "event_id": "evt_bad_mode",
+        "event_type": "FULFILLMENT_GRANTED",
+        "tenant_id": "tnt_portal",
+        "app_id": "portal-global",
+        "openid": "ogs_p1",
+        "wallet_ownership_mode": "LEGACY_MANAGED_MODE",
+        "idempotency_key": "idem_bad_mode",
+        "source": "LIVEOPS_CHECKIN",
+        "provider": "ogs_liveops",
+        "environment": "production",
+        "sku_id": "daily_1",
+        "product_type": "CONSUMABLE_CURRENCY",
+        "grant_payload": {"currency_code": "GEM", "amount": "10"},
+        "external_order_id": "ord_bad_mode",
+        "issued_at": "2026-12-25T00:00:00Z"
+    }))
+    .unwrap();
+    let err2 = verifier
+        .verify_fulfillment(&sign("evt_bad_mode", &bad_mode), &bad_mode)
         .await
-        .unwrap();
-    assert_eq!(cred.balance_dec, "450.00");
-
-    let ref_res = client
-        .refund(
-            &WalletRefundRequest {
-                tenant_id: "tnt_demo".to_string(),
-                app_id: "demo".to_string(),
-                openid: "ogs_1".to_string(),
-                currency: "COIN".to_string(),
-                original_reference_id: "ref_1".to_string(),
-                reference_id: None,
-                amount_dec: "50.00".to_string(),
-                reason_code: "TABLE_CRASH_REFUND".to_string(),
-                memo: None,
-                metadata: None,
-            },
-            "idem_rs_refund_1",
-        )
-        .await
-        .unwrap();
-    assert_eq!(ref_res.balance_dec, "450.00");
+        .unwrap_err();
+    assert!(matches!(err2, WebhookError::InvalidPayload(_)));
 }
 
 struct CountingSlowJwksTransport {

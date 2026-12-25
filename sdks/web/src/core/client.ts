@@ -28,6 +28,7 @@ import {
   type OgsSavesNamespace,
 } from "./gameservices.ts";
 import { OgsHttpTransport } from "./http.ts";
+import { createLobbyNamespace, type OgsLobbyNamespace } from "./lobby.ts";
 import {
   OgsOtaClient,
   STORE_SAFE_OTA_BUNDLE_TYPES,
@@ -88,6 +89,7 @@ import type {
   OgsSession,
   OgsSessionStore,
   OgsTelemetryEvent,
+  PartnerLoginParams,
   PasskeyBeginResponse,
   PasskeyFinishRequest,
   PasskeySummary,
@@ -137,6 +139,7 @@ export class OgsCoreClient {
   readonly i18n: OgsI18nNamespace;
   readonly analytics: OgsAnalyticsNamespace;
   readonly config: OgsConfigNamespace;
+  readonly lobby: OgsLobbyNamespace;
   protected readonly initConfig: OgsInitConfig;
   protected readonly sessionStore: OgsSessionStore;
   protected readonly sessionClock: MonotonicSessionClock;
@@ -284,6 +287,19 @@ export class OgsCoreClient {
       onForceUpdate: (listener) => this.onForceUpdate(listener),
       onKillSwitch: (listener) => this.onKillSwitch(listener),
     };
+    this.lobby = createLobbyNamespace({
+      transport: this.transport,
+      ota: this.ota,
+      appId: config.appId,
+      tenantId: config.tenantId,
+      buildProfile: profile.buildProfile,
+      defaultPlatform: config.platform ?? "WEB",
+      defaultLocale: config.locale ?? "en",
+      nativeVersion: config.version,
+      getSession: () => this.getSession(),
+      cacheStore: config.lobbyCacheStore,
+      metadataStorage: config.otaStateStorage,
+    });
   }
 
   protected createBaseAuthNamespace(): OgsAuthNamespace {
@@ -293,6 +309,7 @@ export class OgsCoreClient {
       fetchJwks: () => this.fetchJwks(),
       loginGuest: (req) => this.loginGuest(req),
       loginOidc: (provider, req) => this.loginOidc(provider, req),
+      loginWithPartner: (partnerSlug, params) => this.loginWithPartner(partnerSlug, params),
       passkeyRegisterBegin: (label, stepUpToken) => this.passkeyRegisterBegin(label, stepUpToken),
       passkeyRegisterFinish: (req, stepUpToken) => this.passkeyRegisterFinish(req, stepUpToken),
       registerPasskeyNative: (opts) => this.registerPasskeyNative(opts),
@@ -736,6 +753,39 @@ export class OgsCoreClient {
           ? { platform: request.platform ?? this.initConfig.platform }
           : {}),
         ...(useCookie ? { use_cookie: true } : {}),
+      },
+    });
+    return this.persistSession(session, boundDeviceId);
+  }
+
+  async loginWithPartner(
+    partnerSlug: string,
+    params: PartnerLoginParams,
+  ): Promise<AuthTokenPairResponse> {
+    const slug = typeof partnerSlug === "string" ? partnerSlug.trim() : "";
+    if (!/^[a-z0-9_-]{2,48}$/.test(slug)) {
+      throw new OgsValidationError("partnerSlug must match ^[a-z0-9_-]{2,48}$.");
+    }
+    const useCookie = params.use_cookie ?? this.initConfig.useCookieRefresh ?? false;
+    const boundDeviceId = this.resolveBoundDeviceId(params.device_id, params.device_proof);
+    const partnerUid = params.partnerUid ?? params.partner_uid;
+    const deviceIdHash = params.deviceIdHash ?? params.device_id_hash;
+    const displayName = params.displayName ?? params.display_name;
+    const session = await this.transport.requestJson<AuthTokenPairResponse>({
+      method: "POST",
+      path: "/v1/auth/partner/exchange",
+      includeAppKey: true,
+      includeCredentials: useCookie,
+      extraHeaders: this.buildSecurityHeaders({ captcha: params }),
+      body: {
+        partner_slug: slug,
+        ...(params.token !== undefined ? { token: params.token } : {}),
+        ...(partnerUid !== undefined ? { partner_uid: partnerUid } : {}),
+        ...(params.timestamp !== undefined ? { timestamp: params.timestamp } : {}),
+        ...(params.nonce !== undefined ? { nonce: params.nonce } : {}),
+        ...(params.signature !== undefined ? { signature: params.signature } : {}),
+        ...(deviceIdHash !== undefined ? { device_id_hash: deviceIdHash } : {}),
+        ...(displayName !== undefined ? { display_name: displayName } : {}),
       },
     });
     return this.persistSession(session, boundDeviceId);
@@ -1381,6 +1431,7 @@ export function normalizeOtaCheckRequest(
   return {
     tenantId: pickField<string>(rec, ["tenantId", "tenant_id", "TenantId"]),
     appId: pickField<string>(rec, ["appId", "app_id", "AppId"]),
+    gameSlug: pickField<string>(rec, ["gameSlug", "game_slug", "GameSlug"]),
     platform,
     channel,
     bundleType,
@@ -1562,6 +1613,10 @@ export interface OgsGlobalBridge<T extends OgsCoreClient = OgsCoreClient> {
     requestOrIdToken: OAuthTokenRequest | Record<string, unknown> | string,
     nonce?: string,
   ): Promise<AuthTokenPairResponse>;
+  loginWithPartner(
+    partnerSlug: string,
+    params: PartnerLoginParams | Record<string, unknown> | string,
+  ): Promise<AuthTokenPairResponse>;
   passkeyRegisterBegin(label?: string): Promise<PasskeyBeginResponse>;
   passkeyRegisterFinish(
     request: PasskeyFinishRequest | Record<string, unknown> | string,
@@ -1622,6 +1677,7 @@ export interface OgsGlobalBridge<T extends OgsCoreClient = OgsCoreClient> {
   readonly i18n: OgsI18nNamespace;
   readonly analytics: OgsAnalyticsNamespace;
   readonly config: OgsConfigNamespace;
+  readonly lobby: OgsLobbyNamespace;
 }
 
 /**
@@ -1780,6 +1836,21 @@ export function createCoreGlobalOgsBridge<T extends OgsCoreClient>(
         id_token: pickField<string>(rec, ["id_token", "idToken"]) ?? "",
         nonce: pickField<string>(rec, ["nonce"]) ?? nonce,
         display_name: pickField<string>(rec, ["display_name", "displayName"]),
+      });
+    },
+    loginWithPartner(partnerSlug, params) {
+      const rec = parseRecordInput(params, "loginWithPartner");
+      return requireClient().loginWithPartner(partnerSlug, {
+        token: pickField<string>(rec, ["token"]),
+        partnerUid: pickField<string>(rec, ["partnerUid", "partner_uid"]),
+        timestamp: typeof rec.timestamp === "number" ? rec.timestamp : undefined,
+        nonce: pickField<string>(rec, ["nonce"]),
+        signature: pickField<string>(rec, ["signature"]),
+        deviceIdHash: pickField<string>(rec, ["deviceIdHash", "device_id_hash"]),
+        displayName: pickField<string>(rec, ["displayName", "display_name"]),
+        captcha_provider: pickField<string>(rec, ["captcha_provider", "captchaProvider"]),
+        captcha_token: pickField<string>(rec, ["captcha_token", "captchaToken"]),
+        device_proof: pickField<string>(rec, ["device_proof", "deviceProof"]),
       });
     },
     passkeyRegisterBegin(label) {
@@ -1946,6 +2017,8 @@ export function createCoreGlobalOgsBridge<T extends OgsCoreClient>(
       fetchJwks: () => requireClient().auth.fetchJwks(),
       loginGuest: (req) => requireClient().auth.loginGuest(req),
       loginOidc: (provider, req) => requireClient().auth.loginOidc(provider, req),
+      loginWithPartner: (partnerSlug, params) =>
+        requireClient().auth.loginWithPartner(partnerSlug, params),
       passkeyRegisterBegin: (label, stepUpToken) =>
         requireClient().auth.passkeyRegisterBegin(label, stepUpToken),
       passkeyRegisterFinish: (req, stepUpToken) =>
@@ -2050,6 +2123,13 @@ export function createCoreGlobalOgsBridge<T extends OgsCoreClient>(
       onMaintenance: (listener) => requireClient().config.onMaintenance(listener),
       onForceUpdate: (listener) => requireClient().config.onForceUpdate(listener),
       onKillSwitch: (listener) => requireClient().config.onKillSwitch(listener),
+    },
+    lobby: {
+      getCatalog: (opts) => requireClient().lobby.getCatalog(opts),
+      getLaunchSpec: (gameSlug, opts) => requireClient().lobby.getLaunchSpec(gameSlug, opts),
+      prepareGame: (gameSlug, opts) => requireClient().lobby.prepareGame(gameSlug, opts),
+      getInstalledGames: () => requireClient().lobby.getInstalledGames(),
+      clearGameCache: (gameSlug) => requireClient().lobby.clearGameCache(gameSlug),
     },
   };
 }

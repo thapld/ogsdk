@@ -57,7 +57,7 @@ private actor Wave7BMockTransport: OGSHttpTransport {
                 "configHash": "0123456789abcdef0123456789abcdef",
                 "buildProfile": "STORE_SAFE",
                 "authMethods": ["GUEST"],
-                "paymentPolicy": ["allowedMethods": ["APPLE_IAP"], "walletOwnershipMode": "OGS_MANAGED_WALLET"],
+                "paymentPolicy": ["allowedMethods": ["APPLE_IAP"], "walletOwnershipMode": "APP_OWNED_LEDGER"],
                 "adPlacements": [],
                 "manifestUrls": [
                     "i18n": "https://cdn.your-domain.com/i18n/en.json",

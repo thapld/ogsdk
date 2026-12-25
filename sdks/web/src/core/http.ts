@@ -183,6 +183,7 @@ export class OgsHttpTransport {
     return (
       path === "/v1/auth/refresh" ||
       path === "/v1/auth/guest" ||
+      path === "/v1/auth/partner/exchange" ||
       path.indexOf("/v1/auth/oauth/") === 0 ||
       path.indexOf("/v1/auth/passkey/login/") === 0 ||
       path.indexOf("/v1/auth/telegram/") === 0
@@ -339,11 +340,10 @@ export class OgsHttpTransport {
       return outcome.result;
     };
 
-    const hasIfNoneMatch = Object.keys(headers).some((k) => k.toLowerCase() === "if-none-match");
     const maxAttempts = this.maxSafeRetries + 1;
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       try {
-        return await sendCachedAttempt(headers, !cached && hasIfNoneMatch);
+        return await sendCachedAttempt(headers, !cached);
       } catch (err) {
         const isTimeoutErr =
           err instanceof OgsNetworkError && err.message.indexOf("timed out") !== -1;

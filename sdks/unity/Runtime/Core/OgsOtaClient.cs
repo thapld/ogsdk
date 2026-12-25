@@ -70,6 +70,7 @@ namespace OgsStudio.Sdk
         public string release_id = "";
         public string tenant_id = "";
         public string app_id = "";
+        public string game_slug = "";
         public string platform = "";
         public string signed_platform = "";
         public string channel = "prod";
@@ -108,7 +109,8 @@ namespace OgsStudio.Sdk
                 version,
                 min_native_version,
                 sha256,
-                size_bytes);
+                size_bytes,
+                game_slug);
         }
 
         public string BuildCanonicalStringV2()
@@ -126,7 +128,8 @@ namespace OgsStudio.Sdk
                 force_store_update,
                 store_url ?? "",
                 force_store_update ? Array.Empty<OgsOtaDeltaFile>() : files,
-                pointer_version);
+                pointer_version,
+                game_slug);
         }
 
         public Dictionary<string, object> ToDictionary()
@@ -167,6 +170,7 @@ namespace OgsStudio.Sdk
                 ["published_at"] = published_at ?? ""
             };
             if (!string.IsNullOrEmpty(signed_platform)) d["signed_platform"] = signed_platform;
+            if (!string.IsNullOrEmpty(game_slug)) d["game_slug"] = game_slug;
             return d;
         }
 
@@ -196,6 +200,8 @@ namespace OgsStudio.Sdk
                 release_id = OgsJsonHelpers.GetString(dict, "release_id", ""),
                 tenant_id = OgsJsonHelpers.GetString(dict, "tenant_id", ""),
                 app_id = OgsJsonHelpers.GetString(dict, "app_id", ""),
+                game_slug = OgsJsonHelpers.GetString(dict, "game_slug",
+                    OgsJsonHelpers.GetString(dict, "gameSlug", "")),
                 platform = OgsJsonHelpers.GetString(dict, "platform", ""),
                 signed_platform = OgsJsonHelpers.GetString(dict, "signed_platform",
                     OgsJsonHelpers.GetString(dict, "signedPlatform", "")),
@@ -237,6 +243,7 @@ namespace OgsStudio.Sdk
     {
         public string tenant_id = "";
         public string app_id = "";
+        public string game_slug = "";
         public string platform = "unity_ios";
         public string channel = "prod";
         public string bundle_type = OgsOtaBundleTypes.UnityAddressables;
@@ -260,6 +267,7 @@ namespace OgsStudio.Sdk
                 ["bundle_version"] = bundle_version ?? "",
                 ["current_version"] = bundle_version ?? ""
             };
+            if (!string.IsNullOrEmpty(game_slug)) d["game_slug"] = game_slug;
             if (!string.IsNullOrEmpty(device_id)) d["device_id"] = device_id;
             if (!string.IsNullOrEmpty(openid)) d["openid"] = openid;
             if (!string.IsNullOrEmpty(device_id_hash)) d["device_id_hash"] = device_id_hash;
@@ -440,8 +448,26 @@ namespace OgsStudio.Sdk
             string version,
             string minNativeVersion,
             string sha256,
-            long sizeBytes)
+            long sizeBytes,
+            string gameSlug = null)
         {
+            if (!string.IsNullOrEmpty(gameSlug))
+            {
+                return string.Join("|", new[]
+                {
+                    "v1g",
+                    gameSlug,
+                    tenantId ?? "",
+                    appId ?? "",
+                    platform ?? "",
+                    channel ?? "",
+                    bundleType ?? "",
+                    version ?? "",
+                    minNativeVersion ?? "",
+                    sha256 ?? "",
+                    sizeBytes.ToString(CultureInfo.InvariantCulture)
+                });
+            }
             return string.Join("|", new[]
             {
                 "v1",
@@ -494,7 +520,8 @@ namespace OgsStudio.Sdk
 
         /// <summary>
         /// Builds canonical OTA v2 signing string matching contracts/test-vectors/ota-ed25519-canonical.json:
-        /// v2|tenant_id|app_id|platform|channel|bundle_type|version|min_native_version|sha256|size_bytes|force_store_update|store_url|files_sha256|pointer_version
+        /// - App-level (gameSlug empty): v2|tenant_id|app_id|platform|channel|bundle_type|version|min_native_version|sha256|size_bytes|force_store_update|store_url|files_sha256|pointer_version
+        /// - Per-game (gameSlug non-empty): v2g|game_slug|tenant_id|app_id|platform|channel|bundle_type|version|min_native_version|sha256|size_bytes|force_store_update|store_url|files_sha256|pointer_version
         /// </summary>
         public static string BuildCanonicalStringV2(
             string tenantId,
@@ -509,9 +536,31 @@ namespace OgsStudio.Sdk
             bool forceStoreUpdate,
             string storeUrl,
             OgsOtaDeltaFile[] files,
-            long pointerVersion)
+            long pointerVersion,
+            string gameSlug = null)
         {
             string filesSha256 = forceStoreUpdate ? EmptyFilesSha256 : ComputeFilesSha256(files);
+            if (!string.IsNullOrEmpty(gameSlug))
+            {
+                return string.Join("|", new[]
+                {
+                    "v2g",
+                    gameSlug,
+                    tenantId ?? "",
+                    appId ?? "",
+                    platform ?? "",
+                    channel ?? "",
+                    bundleType ?? "",
+                    version ?? "",
+                    minNativeVersion ?? "",
+                    forceStoreUpdate ? "" : (sha256 ?? ""),
+                    (forceStoreUpdate ? 0L : sizeBytes).ToString(CultureInfo.InvariantCulture),
+                    forceStoreUpdate ? "true" : "false",
+                    storeUrl ?? "",
+                    filesSha256,
+                    pointerVersion.ToString(CultureInfo.InvariantCulture)
+                });
+            }
             return string.Join("|", new[]
             {
                 "v2",
@@ -905,9 +954,9 @@ namespace OgsStudio.Sdk
             _lastBootRollbackEvent = CheckBootCrashRecovery(options.OtaOnBootRollback);
         }
 
-        public long GetLastPointerVersion(string tenantId, string appId, string channel, string bundleType)
+        public long GetLastPointerVersion(string tenantId, string appId, string channel, string bundleType, string gameSlug = "")
         {
-            string key = BuildPointerVersionStorageKey(tenantId, appId, channel, bundleType);
+            string key = BuildPointerVersionStorageKey(tenantId, appId, channel, bundleType, gameSlug);
             return LoadPersistedPointerVersion(key, out long ver) ? ver : 0L;
         }
 
@@ -1472,6 +1521,13 @@ namespace OgsStudio.Sdk
                 throw new OgsValidationException(
                     $"Manifest platform '{manifest.platform}' does not match requested '{request.platform}'.");
             }
+            string reqSlug = request.game_slug ?? "";
+            string manSlug = manifest.game_slug ?? "";
+            if (!string.Equals(manSlug, reqSlug, StringComparison.Ordinal))
+            {
+                throw new OgsValidationException(
+                    $"Manifest game_slug '{manSlug}' does not match requested '{reqSlug}'.");
+            }
         }
 
         private void ValidateManifestForApply(OgsOtaManifest manifest, bool requireVerifiedProvenanceForProd)
@@ -1580,8 +1636,12 @@ namespace OgsStudio.Sdk
                 && (manifest.signature_version == 2 || !string.IsNullOrEmpty(manifest.ed25519_sig_v2_b64));
         }
 
-        private static string BuildPointerVersionStorageKey(string tenantId, string appId, string channel, string bundleType)
+        private static string BuildPointerVersionStorageKey(string tenantId, string appId, string channel, string bundleType, string gameSlug = "")
         {
+            if (!string.IsNullOrEmpty(gameSlug))
+            {
+                return $"{PointerVersionStoragePrefix}{tenantId ?? ""}|{appId ?? ""}|{gameSlug}|{channel ?? ""}|{bundleType ?? ""}";
+            }
             return $"{PointerVersionStoragePrefix}{tenantId ?? ""}|{appId ?? ""}|{channel ?? ""}|{bundleType ?? ""}";
         }
 
@@ -1629,7 +1689,8 @@ namespace OgsStudio.Sdk
                 manifest.tenant_id,
                 manifest.app_id,
                 manifest.channel,
-                manifest.bundle_type);
+                manifest.bundle_type,
+                manifest.game_slug);
             if (!LoadPersistedPointerVersion(key, out long lastVerified))
             {
                 return;
@@ -1688,7 +1749,8 @@ namespace OgsStudio.Sdk
                 manifest.tenant_id,
                 manifest.app_id,
                 manifest.channel,
-                manifest.bundle_type);
+                manifest.bundle_type,
+                manifest.game_slug);
             bool hadPrev = LoadPersistedPointerVersion(key, out long prev);
             if (hadPrev && manifest.pointer_version <= prev)
             {

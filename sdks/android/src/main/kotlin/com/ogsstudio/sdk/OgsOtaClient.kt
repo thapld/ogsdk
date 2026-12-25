@@ -53,7 +53,8 @@ data class OgsOtaManifest @JvmOverloads constructor(
     val signatureVersion: Int = 1,
     val pointerVersion: Long = 0L,
     val ed25519SigV2B64: String? = null,
-    val signedPlatform: String? = null
+    val signedPlatform: String? = null,
+    val gameSlug: String? = null
 ) {
     fun effectiveSignedPlatform(): String = signedPlatform?.ifEmpty { null } ?: platform
 
@@ -69,7 +70,8 @@ data class OgsOtaManifest @JvmOverloads constructor(
             version = version,
             minNativeVersion = minNativeVersion,
             sha256 = digest,
-            sizeBytes = size
+            sizeBytes = size,
+            gameSlug = gameSlug
         )
     }
 
@@ -87,7 +89,8 @@ data class OgsOtaManifest @JvmOverloads constructor(
             forceStoreUpdate = forceStoreUpdate,
             storeUrl = storeUrl,
             files = if (forceStoreUpdate) emptyList() else files,
-            pointerVersion = pointerVersion
+            pointerVersion = pointerVersion,
+            gameSlug = gameSlug
         )
     }
 
@@ -95,6 +98,7 @@ data class OgsOtaManifest @JvmOverloads constructor(
         put("release_id", releaseId)
         put("tenant_id", tenantId)
         put("app_id", appId)
+        gameSlug?.takeIf { it.isNotEmpty() }?.let { put("game_slug", it) }
         put("platform", platform)
         put("channel", channel)
         put("bundle_type", bundleType)
@@ -142,7 +146,8 @@ data class OgsOtaCheckRequest @JvmOverloads constructor(
     val deviceIdHash: String? = null,
     val compatLegacyMobile: Boolean = false,
     val requireSignature: Boolean = false,
-    val keyIdFallback: String? = null
+    val keyIdFallback: String? = null,
+    val gameSlug: String? = null
 )
 
 sealed class OgsOtaCheckResult {
@@ -434,6 +439,7 @@ class OgsOtaClient @JvmOverloads constructor(
             mapOf(
                 "tenant_id" to config.tenantId,
                 "app_id" to config.appId,
+                "game_slug" to request.gameSlug?.takeIf { it.isNotEmpty() },
                 "platform" to request.platform,
                 "channel" to request.channel,
                 "bundle_type" to request.bundleType,
@@ -675,7 +681,8 @@ class OgsOtaClient @JvmOverloads constructor(
     @JvmOverloads
     fun verifyManifestForExecution(
         manifest: OgsOtaManifest,
-        requireSignature: Boolean = false
+        requireSignature: Boolean = false,
+        commitPointerVersion: Boolean = true
     ): Triple<String, String, Long> {
         assertBundleTypeAllowed(manifest.bundleType)
         if (manifest.buildProfile != billingBridge.buildProfile()) {
@@ -732,8 +739,90 @@ class OgsOtaClient @JvmOverloads constructor(
                 )
             }
         }
-        recordAcceptedPointerVersion(manifest, sigVerified, sigVersion)
+        if (commitPointerVersion) {
+            recordAcceptedPointerVersion(manifest, sigVerified, sigVersion)
+        }
         return validated
+    }
+
+    internal fun verifyExternalManifest(
+        manifest: OgsOtaManifest,
+        expectedGameSlug: String,
+        expectedPlatform: String,
+        expectedChannel: String,
+        expectedBundleType: String,
+        requireSignature: Boolean = true
+    ): Pair<Boolean, Int> {
+        assertBundleTypeAllowed(manifest.bundleType)
+        if (manifest.buildProfile != billingBridge.buildProfile()) {
+            throw OgsPolicyException(
+                "Manifest build_profile '${manifest.buildProfile}' does not match '${billingBridge.buildProfile()}'."
+            )
+        }
+        if (config.tenantId.isNotEmpty() && manifest.tenantId != config.tenantId) {
+            throw OgsOtaVerificationException(
+                "OTA_SCOPE_MISMATCH",
+                "Manifest tenant_id '${manifest.tenantId}' does not match configured '${config.tenantId}'."
+            )
+        }
+        if (manifest.appId != config.appId) {
+            throw OgsOtaVerificationException(
+                "OTA_SCOPE_MISMATCH",
+                "Manifest app_id '${manifest.appId}' does not match configured '${config.appId}'."
+            )
+        }
+        val actualSlug = manifest.gameSlug?.trim().orEmpty()
+        if (actualSlug != expectedGameSlug) {
+            throw OgsOtaVerificationException(
+                "OTA_SCOPE_MISMATCH",
+                "Manifest game_slug '$actualSlug' does not match expected '$expectedGameSlug'."
+            )
+        }
+        if (manifest.channel != expectedChannel) {
+            throw OgsOtaVerificationException(
+                "OTA_SCOPE_MISMATCH",
+                "Manifest channel '${manifest.channel}' does not match expected '$expectedChannel'."
+            )
+        }
+        if (manifest.bundleType != expectedBundleType) {
+            throw OgsOtaVerificationException(
+                "OTA_SCOPE_MISMATCH",
+                "Manifest bundle_type '${manifest.bundleType}' does not match expected '$expectedBundleType'."
+            )
+        }
+        if (manifest.platform != expectedPlatform && manifest.platform != "all") {
+            throw OgsOtaVerificationException(
+                "OTA_SCOPE_MISMATCH",
+                "Manifest platform '${manifest.platform}' does not match expected '$expectedPlatform'."
+            )
+        }
+        enforcePointerVersionNotReplayed(manifest)
+        validateManifest(manifest)
+        val mustVerify = manifest.channel == "prod" ||
+            requireSignature ||
+            manifest.signatureVersion == 2 ||
+            !manifest.ed25519SigV2B64.isNullOrEmpty() ||
+            !manifest.ed25519SigB64.isNullOrEmpty()
+        if (mustVerify) {
+            val detail = verifyManifestSignatureDetailed(manifest)
+            if (!detail.verified) {
+                emitVerifyFailed(manifest, "OTA_ED25519_INVALID")
+                throw OgsOtaVerificationException(
+                    "OTA_ED25519_INVALID",
+                    "Ed25519 signature verification failed for release '${manifest.releaseId}'."
+                )
+            }
+            return Pair(true, detail.signatureVersion)
+        }
+        return Pair(false, if (isV2Manifest(manifest)) 2 else 1)
+    }
+
+    internal fun commitVerifiedPointerVersion(
+        manifest: OgsOtaManifest,
+        signatureVerified: Boolean,
+        signatureVersion: Int
+    ) {
+        recordAcceptedPointerVersion(manifest, signatureVerified, signatureVersion)
     }
 
     /**
@@ -746,9 +835,13 @@ class OgsOtaClient @JvmOverloads constructor(
         manifest: OgsOtaManifest,
         destinationFile: File,
         maxRetries: Int = 3,
-        onProgress: ((Long, Long) -> Unit)? = null
+        onProgress: ((Long, Long) -> Unit)? = null,
+        commitPointerVersion: Boolean = true
     ): OgsOtaFileDownloadResult {
-        val (bundleUrl, expectedSha, expectedSize) = verifyManifestForExecution(manifest)
+        val (bundleUrl, expectedSha, expectedSize) = verifyManifestForExecution(
+            manifest = manifest,
+            commitPointerVersion = commitPointerVersion
+        )
         destinationFile.parentFile?.mkdirs()
 
         val partFile = File(destinationFile.parentFile, "${destinationFile.name}.part")
@@ -1426,8 +1519,14 @@ class OgsOtaClient @JvmOverloads constructor(
         }
     }
 
-    private fun pointerVersionStorageKey(manifest: OgsOtaManifest): String =
-        "ogs_ota_ptr_${manifest.tenantId}_${manifest.appId}_${manifest.channel}_${manifest.bundleType}"
+    private fun pointerVersionStorageKey(manifest: OgsOtaManifest): String {
+        val slug = manifest.gameSlug?.trim().orEmpty()
+        return if (slug.isNotEmpty()) {
+            "ogs_ota_ptr_${manifest.tenantId}_${manifest.appId}_g_${slug}_${manifest.channel}_${manifest.bundleType}"
+        } else {
+            "ogs_ota_ptr_${manifest.tenantId}_${manifest.appId}_${manifest.channel}_${manifest.bundleType}"
+        }
+    }
 
     private fun enforcePointerVersionNotReplayed(manifest: OgsOtaManifest) {
         if (manifest.pointerVersion < 0L) {
@@ -1512,6 +1611,14 @@ class OgsOtaClient @JvmOverloads constructor(
             throw OgsOtaVerificationException(
                 "OTA_SCOPE_MISMATCH",
                 "Manifest app_id '${manifest.appId}' does not match requested '${config.appId}'."
+            )
+        }
+        val expectedSlug = request.gameSlug?.trim().orEmpty()
+        val actualSlug = manifest.gameSlug?.trim().orEmpty()
+        if (actualSlug != expectedSlug) {
+            throw OgsOtaVerificationException(
+                "OTA_SCOPE_MISMATCH",
+                "Manifest game_slug '$actualSlug' does not match requested '$expectedSlug'."
             )
         }
         if (manifest.channel != request.channel) {
@@ -1658,7 +1765,8 @@ class OgsOtaClient @JvmOverloads constructor(
                 signatureVersion = sigVer,
                 pointerVersion = ptrVer,
                 ed25519SigV2B64 = sigV2,
-                signedPlatform = json.optNullableString("signed_platform")
+                signedPlatform = json.optNullableString("signed_platform"),
+                gameSlug = json.optNullableString("game_slug")
             )
         }
 

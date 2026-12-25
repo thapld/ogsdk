@@ -334,6 +334,7 @@ public final class OGSHttpClient: @unchecked Sendable {
     private static func isNonReplayAuthPath(_ path: String) -> Bool {
         path == "/v1/auth/refresh" ||
             path == "/v1/auth/guest" ||
+            path == "/v1/auth/partner/exchange" ||
             path.hasPrefix("/v1/auth/oauth/") ||
             path.hasPrefix("/v1/auth/passkey/login/") ||
             path.hasPrefix("/v1/auth/telegram/")
@@ -498,8 +499,7 @@ public final class OGSHttpClient: @unchecked Sendable {
             do {
                 var response = try await transport.send(OGSHttpRequest(method: "GET", url: url, headers: headers))
                 captureServerTime(response)
-                let hasIfNoneMatch = headers.keys.contains { $0.lowercased() == "if-none-match" }
-                if response.statusCode == 304 && cached == nil && !retriedCold304 && hasIfNoneMatch {
+                if response.statusCode == 304 && cached == nil && !retriedCold304 {
                     retriedCold304 = true
                     let freshHeaders = headers.filter { $0.key.lowercased() != "if-none-match" }
                     response = try await transport.send(OGSHttpRequest(method: "GET", url: url, headers: freshHeaders))
@@ -692,6 +692,12 @@ public final class OGSHttpClient: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return etagCache[key]
+    }
+
+    public func clearCache() {
+        lock.lock()
+        etagCache.removeAll()
+        lock.unlock()
     }
 
     private func writeCache(for key: String, value: (etag: String, configHash: String?, data: Data)) {

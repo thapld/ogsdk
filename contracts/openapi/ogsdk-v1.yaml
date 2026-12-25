@@ -1145,6 +1145,11 @@ paths:
           in: query
           required: true
           schema: { type: string, minLength: 1, maxLength: 64 }
+        - name: game_slug
+          in: query
+          required: false
+          description: Optional per-game resource bundle slug (empty string for app-level OTA bundle)
+          schema: { type: string, pattern: '^[a-z0-9-]{1,64}$' }
         - name: platform
           in: query
           required: true
@@ -1713,6 +1718,134 @@ paths:
         '413':
           $ref: '#/components/responses/ErrorResponse'
 
+  /v1/lobby/catalog:
+    get:
+      tags: [Lobby]
+      operationId: getLobbyCatalog
+      summary: Resolve release-scoped multi-game lobby catalog with 3-tier metadata overrides, ETag caching, and build_profile hygiene
+      parameters:
+        - name: X-OGS-App-Key
+          in: header
+          required: true
+          description: App key binding (tenant_id, app_id, build_profile)
+          schema: { type: string, minLength: 8, maxLength: 128 }
+        - name: platform
+          in: query
+          required: false
+          schema: { type: string, enum: [WEB, IOS, ANDROID, UNITY_IOS, UNITY_ANDROID, TELEGRAM_MINIAPP], default: WEB }
+        - name: locale
+          in: query
+          required: false
+          schema: { type: string, default: en }
+        - name: If-None-Match
+          in: header
+          required: false
+          schema: { type: string }
+      responses:
+        '200':
+          description: Resolved release lobby catalog
+          headers:
+            ETag:
+              schema: { type: string }
+            X-OGS-Config-Hash:
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LobbyCatalogResponse' }
+        '304':
+          description: Catalog unchanged (ETag matched)
+        '401':
+          $ref: '#/components/responses/UnauthorizedProblemResponse'
+
+  /v1/lobby/games/{gameSlug}/launch:
+    get:
+      tags: [Lobby]
+      operationId: getLobbyGameLaunch
+      summary: Resolve full merged launch payload, per-release in-game assets, endpoints, maintenance state, and optional per-game OTA bundle
+      parameters:
+        - name: X-OGS-App-Key
+          in: header
+          required: true
+          schema: { type: string, minLength: 8, maxLength: 128 }
+        - name: gameSlug
+          in: path
+          required: true
+          schema: { type: string, pattern: '^[a-z0-9-]{1,64}$' }
+        - name: platform
+          in: query
+          required: false
+          schema: { type: string, enum: [WEB, IOS, ANDROID, UNITY_IOS, UNITY_ANDROID, TELEGRAM_MINIAPP], default: WEB }
+        - name: locale
+          in: query
+          required: false
+          schema: { type: string, default: en }
+        - name: channel
+          in: query
+          required: false
+          schema: { $ref: '#/components/schemas/OTAChannel' }
+        - name: bundle_type
+          in: query
+          required: false
+          schema: { $ref: '#/components/schemas/OTABundleType' }
+        - name: bundle_version
+          in: query
+          required: false
+          schema: { type: string }
+        - name: native_version
+          in: query
+          required: false
+          schema: { type: string }
+      responses:
+        '200':
+          description: Merged game launch descriptor and optional per-game OTA bundle
+          headers:
+            ETag:
+              schema: { type: string }
+            X-OGS-Config-Hash:
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LobbyGameLaunchResponse' }
+        '401':
+          $ref: '#/components/responses/UnauthorizedProblemResponse'
+        '404':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /v1/auth/partner/exchange:
+    post:
+      tags: [Identity]
+      operationId: exchangePartnerSSO
+      summary: Exchange verified external partner credentials (JWT_JWKS, JWT_PUBLIC_KEY, HMAC_SIGNED, S2S_VERIFY_URL) for an app-isolated OGS session
+      parameters:
+        - name: X-OGS-App-Key
+          in: header
+          required: true
+          description: App key strictly scoping (tenant_id, app_id, build_profile)
+          schema: { type: string, minLength: 8, maxLength: 128 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PartnerExchangeRequest' }
+      responses:
+        '200':
+          description: Verified partner session issued with EdDSA access token and rotating refresh token
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuthTokenPairResponse' }
+        '400':
+          $ref: '#/components/responses/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+        '403':
+          $ref: '#/components/responses/ErrorResponse'
+        '404':
+          $ref: '#/components/responses/ErrorResponse'
+        '409':
+          $ref: '#/components/responses/ErrorResponse'
+        '429':
+          $ref: '#/components/responses/ErrorResponse'
+
 components:
   securitySchemes:
     bearerAuth:
@@ -1768,7 +1901,7 @@ components:
 
     WalletOwnershipMode:
       type: string
-      enum: [APP_OWNED_LEDGER, OGS_MANAGED_WALLET, EXTERNAL_SEAMLESS]
+      enum: [APP_OWNED_LEDGER, EXTERNAL_SEAMLESS]
 
     TargetScope:
       type: object
@@ -1805,12 +1938,11 @@ components:
           items: { type: string, enum: [APPLE, GOOGLE, PASSKEY, TELEGRAM_MINIAPP, SMS_OTP, GUEST] }
         paymentPolicy:
           type: object
-          required: [allowedMethods, walletOwnershipMode]
+          required: [allowedMethods]
           properties:
             allowedMethods:
               type: array
               items: { type: string }
-            walletOwnershipMode: { $ref: '#/components/schemas/WalletOwnershipMode' }
         adPlacements:
           type: array
           items:
@@ -2062,11 +2194,11 @@ components:
           description: Monotonically increasing channel pointer version (incremented on Activate/Rollback/Rollout) bound into canonical v2 signature for anti-replay while permitting deliberate rollbacks
         ed25519_sig_b64:
           type: string
-          description: Legacy v1 signature (mandatory on prod when force_store_update is false). Base64-encoded 64-byte Ed25519 signature over v1|<tenant_id>|<app_id>|<platform>|<channel>|<bundle_type>|<version>|<min_native_version>|<sha256>|<size_bytes>
+          description: Legacy v1 signature (mandatory on prod when force_store_update is false). Base64-encoded 64-byte Ed25519 signature over v1|<tenant_id>|<app_id>|<platform>|<channel>|<bundle_type>|<version>|<min_native_version>|<sha256>|<size_bytes> (or v1g|<game_slug>|... when game_slug is non-empty)
           pattern: '^[A-Za-z0-9+/]{86}==$'
         ed25519_sig_v2_b64:
           type: string
-          description: Canonical v2 Base64-encoded 64-byte Ed25519 signature over v2|<tenant_id>|<app_id>|<platform>|<channel>|<bundle_type>|<version>|<min_native_version>|<sha256>|<size_bytes>|<force_store_update>|<store_url>|<files_sha256>|<pointer_version> (always signed by server when signer is configured, including force_store_update=true)
+          description: Canonical v2 Base64-encoded 64-byte Ed25519 signature over v2|<tenant_id>|<app_id>|<platform>|<channel>|<bundle_type>|<version>|<min_native_version>|<sha256>|<size_bytes>|<force_store_update>|<store_url>|<files_sha256>|<pointer_version> for app-level bundles, or v2g|<game_slug>|<tenant_id>|<app_id>|<platform>|<channel>|<bundle_type>|<version>|<min_native_version>|<sha256>|<size_bytes>|<force_store_update>|<store_url>|<files_sha256>|<pointer_version> for per-game bundles (always signed by server when signer is configured, including force_store_update=true)
           pattern: '^[A-Za-z0-9+/]{86}==$'
         ed25519_key_id: { type: string }
         files:
@@ -2542,3 +2674,90 @@ components:
           minItems: 1
           maxItems: 50
           items: { $ref: '#/components/schemas/AnalyticsEventInput' }
+
+    LobbyCatalogGameItem:
+      type: object
+      required: [game_slug, title, category, launch_mode, maintenance, min_native_version, sort_order, asset_version, config_hash]
+      properties:
+        game_slug: { type: string }
+        title: { type: string }
+        subtitle: { type: string }
+        description: { type: string }
+        cover_url: { type: string }
+        icon_url: { type: string }
+        banner_url: { type: string }
+        preview_video_url: { type: string }
+        category: { type: string }
+        tags:
+          type: array
+          items: { type: string }
+        badges:
+          type: array
+          items: { type: string }
+        sort_order: { type: integer }
+        maintenance: { type: boolean }
+        maintenance_message: { type: string }
+        min_native_version: { type: string }
+        launch_mode: { type: string, enum: [WEB_BUNDLE, WEB_URL, UNITY_ADDRESSABLES, COCOS_BUNDLE, NATIVE] }
+        asset_variant: { type: string }
+        asset_version: { type: string }
+        config_hash: { type: string }
+
+    LobbyCatalogResponse:
+      type: object
+      required: [tenant_id, app_id, platform, build_profile, locale, release_type, display_name, config_hash, games]
+      properties:
+        tenant_id: { type: string }
+        app_id: { type: string }
+        platform: { type: string }
+        build_profile: { $ref: '#/components/schemas/BuildProfile' }
+        locale: { type: string }
+        release_type: { type: string, enum: [MULTI_GAME_PORTAL, STANDALONE_GAME] }
+        display_name: { type: string }
+        portal_endpoints: { type: object, additionalProperties: true }
+        portal_theme: { type: object, additionalProperties: true }
+        banners:
+          type: array
+          items: { type: object, additionalProperties: true }
+        auth_methods:
+          type: array
+          items: { type: string }
+        config_hash: { type: string }
+        games:
+          type: array
+          items: { $ref: '#/components/schemas/LobbyCatalogGameItem' }
+
+    LobbyGameLaunchResponse:
+      type: object
+      required: [tenant_id, app_id, game_slug, platform, build_profile, locale, launch_mode, maintenance, min_native_version, asset_version, config_hash, metadata, assets, endpoints]
+      properties:
+        tenant_id: { type: string }
+        app_id: { type: string }
+        game_slug: { type: string }
+        platform: { type: string }
+        build_profile: { $ref: '#/components/schemas/BuildProfile' }
+        locale: { type: string }
+        launch_mode: { type: string, enum: [WEB_BUNDLE, WEB_URL, UNITY_ADDRESSABLES, COCOS_BUNDLE, NATIVE] }
+        maintenance: { type: boolean }
+        maintenance_message: { type: string }
+        min_native_version: { type: string }
+        asset_version: { type: string }
+        config_hash: { type: string }
+        metadata: { type: object, additionalProperties: true }
+        assets: { type: object, additionalProperties: true }
+        endpoints: { type: object, additionalProperties: true }
+        custom_meta: { type: object, additionalProperties: true }
+        ota_bundle: { $ref: '#/components/schemas/OTAManifestResponse' }
+
+    PartnerExchangeRequest:
+      type: object
+      required: [partner_slug]
+      properties:
+        partner_slug: { type: string, pattern: '^[a-z0-9_-]{2,48}$' }
+        token: { type: string, description: 'Asymmetric JWT (JWT_JWKS / JWT_PUBLIC_KEY with required iss+aud and max 3600s lifetime) or opaque partner token (S2S_VERIFY_URL endpoint must return HTTP 200 with JSON boolean valid=true and partner_uid)' }
+        partner_uid: { type: string, description: 'External partner user ID for HMAC_SIGNED mode (must not contain pipe or ASCII control characters)' }
+        timestamp: { type: integer, format: int64, description: 'Unix seconds timestamp for HMAC_SIGNED replay window check' }
+        nonce: { type: string, description: 'Single-use anti-replay nonce for HMAC_SIGNED mode (must not contain pipe or ASCII control characters)' }
+        signature: { type: string, description: 'Hex HMAC-SHA256 over length-prefixed canonical input v2|<len>:<tenant_id>|<len>:<app_id>|<len>:<partner_slug>|<len>:<partner_uid>|<timestamp>|<len>:<nonce>' }
+        device_id_hash: { type: string }
+        display_name: { type: string }

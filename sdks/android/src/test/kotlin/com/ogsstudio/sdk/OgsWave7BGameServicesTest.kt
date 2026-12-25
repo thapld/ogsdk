@@ -33,7 +33,7 @@ class OgsWave7BGameServicesTest {
                     )
                     url.contains("/v1/runtime-config") -> jsonResp(
                         200,
-                        """{"tenantId":"tnt_demo","appId":"demo_and","configHash":"0123456789abcdef0123456789abcdef","buildProfile":"STORE_SAFE","authMethods":["GUEST"],"paymentPolicy":{"allowedMethods":["GOOGLE_IAP"],"walletOwnershipMode":"OGS_MANAGED_WALLET"},"adPlacements":[],"manifestUrls":{"i18n":"https://cdn.your-domain.com/i18n/en.json","fonts":"https://cdn.your-domain.com/fonts.json","art":"https://cdn.your-domain.com/art.json","audio":"https://cdn.your-domain.com/audio.json"},"maintenance":false,"minVersion":"1.0.0","forceUpdate":false,"featureFlags":{"season_live":true,"banner":"Wave7B","cap":50}}""",
+                        """{"tenantId":"tnt_demo","appId":"demo_and","configHash":"0123456789abcdef0123456789abcdef","buildProfile":"STORE_SAFE","authMethods":["GUEST"],"paymentPolicy":{"allowedMethods":["GOOGLE_IAP"],"walletOwnershipMode":"APP_OWNED_LEDGER"},"adPlacements":[],"manifestUrls":{"i18n":"https://cdn.your-domain.com/i18n/en.json","fonts":"https://cdn.your-domain.com/fonts.json","art":"https://cdn.your-domain.com/art.json","audio":"https://cdn.your-domain.com/audio.json"},"maintenance":false,"minVersion":"1.0.0","forceUpdate":false,"featureFlags":{"season_live":true,"banner":"Wave7B","cap":50}}""",
                         mapOf("ETag" to "\"cfg-and-1\"")
                     )
                     url.contains("/v1/manifest/demo-game") -> jsonResp(

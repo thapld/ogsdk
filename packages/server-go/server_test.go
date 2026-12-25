@@ -7,8 +7,10 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -207,86 +209,86 @@ func TestWebhookVerifierGoldenCanonicalAndSessionRevoked(t *testing.T) {
 	}
 }
 
-func TestManagedWalletClientRetryAndDecimalGuard(t *testing.T) {
-	var debitAttempts atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get(HeaderServiceKey) != "svc_key_test" {
-			w.WriteHeader(http.StatusUnauthorized)
-			return
-		}
-		switch r.URL.Path {
-		case "/internal/ogs/v1/wallet/balance":
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"tenant_id":"tnt_demo","app_id":"demo","openid":"ogs_1","account_id":"USER_MAIN:ogs_1","currency":"COIN","balance_dec":"250.50"}`))
-		case "/internal/ogs/v1/wallet/debit":
-			if debitAttempts.Add(1) == 1 {
-				w.WriteHeader(http.StatusServiceUnavailable)
-				_, _ = w.Write([]byte(`{"code":"INTERNAL","detail":"transient"}`))
-				return
-			}
-			if r.Header.Get(HeaderIdempotencyKey) != "idem_debit_001" {
-				w.WriteHeader(http.StatusBadRequest)
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"ledger_tx_id":"tx_01","idempotent_replay":false,"tenant_id":"tnt_demo","app_id":"demo","openid":"ogs_1","currency":"COIN","amount_dec":"50.00","balance_dec":"200.50","committed_at":"2026-12-25T00:00:00Z"}`))
-		case "/internal/ogs/v1/wallet/credit":
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"ledger_tx_id":"tx_02","idempotent_replay":false,"tenant_id":"tnt_demo","app_id":"demo","openid":"ogs_1","currency":"COIN","amount_dec":"25.00","balance_dec":"225.50","committed_at":"2026-12-25T00:00:00Z"}`))
-		case "/internal/ogs/v1/wallet/refund":
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"ledger_tx_id":"tx_03","idempotent_replay":false,"tenant_id":"tnt_demo","app_id":"demo","openid":"ogs_1","currency":"COIN","amount_dec":"50.00","balance_dec":"275.50","committed_at":"2026-12-25T00:00:00Z"}`))
-		default:
-			w.WriteHeader(http.StatusNotFound)
-		}
-	}))
-	defer srv.Close()
-
-	client, err := NewManagedWalletClient(ManagedWalletConfig{
-		BaseURL:        srv.URL,
-		ServiceKey:     "svc_key_test",
-		MaxRetries:     2,
-		RetryBaseDelay: time.Millisecond,
+func TestFulfillmentLiveOpsSourcesAndAppOwnedLedgerValidation(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hmacSecret := []byte("liveops_hmac_secret_v2")
+	now := time.Unix(1766500100, 0).UTC()
+	verifier, err := NewWebhookVerifier(WebhookVerifierConfig{
+		PublicKeys:       map[string]ed25519.PublicKey{"k_liveops": pub},
+		HMACSecret:       hmacSecret,
+		RequireHMAC:      true,
+		ExpectedTenantID: "tnt_portal",
+		ExpectedAppID:    "portal-global",
+		Now:              func() time.Time { return now },
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	bal, err := client.GetBalance(context.Background(), "tnt_demo", "demo", "ogs_1", "COIN")
-	if err != nil || bal.BalanceDec != "250.50" {
-		t.Fatalf("unexpected balance: %+v err=%v", bal, err)
+	sign := func(eventID string, body []byte) http.Header {
+		ts := "1766500090"
+		canon := CanonicalWebhookMessage(ts, eventID, body)
+		sig := ed25519.Sign(priv, []byte(canon))
+		h := http.Header{}
+		h.Set(HeaderTimestamp, ts)
+		h.Set(HeaderEventID, eventID)
+		h.Set(HeaderKeyID, "k_liveops")
+		h.Set(HeaderSignatureEd25519, base64.RawURLEncoding.EncodeToString(sig))
+		h.Set(HeaderSignatureHMAC, ComputeWebhookHMAC(hmacSecret, canon))
+		return h
 	}
 
-	// Reject non-canonical / non-positive decimal string
-	if _, err := client.Debit(context.Background(), WalletDebitRequest{
-		TenantID: "tnt_demo", AppID: "demo", OpenID: "ogs_1", Currency: "COIN",
-		AmountDec: "0", ReasonCode: "SPEND", ReferenceID: "ref_bad",
-	}, "idem_bad_001"); err == nil {
-		t.Fatal("expected error for zero amount_dec")
+	// Non-fiat LiveOps sources (LIVEOPS_CHECKIN, LIVEOPS_PROMO, MAIL_CLAIM) must validate cleanly without currency/gross_fiat_dec.
+	for _, src := range []FulfillmentSource{
+		FulfillmentSourceLiveOpsCheckin,
+		FulfillmentSourceLiveOpsPromo,
+		FulfillmentSourceMailClaim,
+		FulfillmentSourceRewardedAd,
+	} {
+		eventID := "evt_" + strings.ToLower(string(src))
+		body := []byte(fmt.Sprintf(`{
+			"event_id":%q,"event_type":"FULFILLMENT_GRANTED","tenant_id":"tnt_portal","app_id":"portal-global",
+			"openid":"ogs_p1","wallet_ownership_mode":"APP_OWNED_LEDGER",
+			"target_scope":{"tenant_id":"tnt_portal","openid":"ogs_p1"},
+			"idempotency_key":"idem_%s","source":%q,"provider":"ogs_liveops",
+			"environment":"production","sku_id":"daily_day_1","product_type":"CONSUMABLE_CURRENCY",
+			"grant_payload":{"currency_code":"GEM","amount":"50"},
+			"external_order_id":"ord_%s","issued_at":"2026-12-25T00:00:00Z"
+		}`, eventID, strings.ToLower(string(src)), string(src), strings.ToLower(string(src))))
+		evt, vErr := verifier.VerifyFulfillment(context.Background(), sign(eventID, body), body)
+		if vErr != nil {
+			t.Fatalf("source %s should validate cleanly without fiat fields, got err: %v", src, vErr)
+		}
+		if evt.Source != string(src) || evt.WalletOwnershipMode != string(WalletOwnershipModeAppOwnedLedger) {
+			t.Fatalf("unexpected verified event: %+v", evt)
+		}
 	}
 
-	deb, err := client.Debit(context.Background(), WalletDebitRequest{
-		TenantID: "tnt_demo", AppID: "demo", OpenID: "ogs_1", Currency: "COIN",
-		AmountDec: "50.00", ReasonCode: "TABLE_BUYIN", ReferenceID: "ref_1",
-	}, "idem_debit_001")
-	if err != nil || deb.BalanceDec != "200.50" || debitAttempts.Load() != 2 {
-		t.Fatalf("unexpected debit result=%+v attempts=%d err=%v", deb, debitAttempts.Load(), err)
+	// Monetary IAP without currency / gross_fiat_dec must fail closed.
+	iapNoFiat := []byte(`{
+		"event_id":"evt_iap_bad","event_type":"FULFILLMENT_GRANTED","tenant_id":"tnt_portal","app_id":"portal-global",
+		"openid":"ogs_p1","wallet_ownership_mode":"APP_OWNED_LEDGER",
+		"idempotency_key":"idem_iap_bad","source":"IAP","provider":"apple",
+		"environment":"production","sku_id":"gem_100","product_type":"CONSUMABLE_CURRENCY",
+		"grant_payload":{"currency_code":"GEM","amount":"100"},"external_order_id":"ord_bad","issued_at":"2026-12-25T00:00:00Z"
+	}`)
+	if _, vErr := verifier.VerifyFulfillment(context.Background(), sign("evt_iap_bad", iapNoFiat), iapNoFiat); !errors.Is(vErr, ErrWebhookInvalidPayload) {
+		t.Fatalf("expected ErrWebhookInvalidPayload for IAP missing currency/gross_fiat_dec, got %v", vErr)
 	}
 
-	cred, err := client.Credit(context.Background(), WalletCreditRequest{
-		TenantID: "tnt_demo", AppID: "demo", OpenID: "ogs_1", Currency: "COIN",
-		AmountDec: "25.00", ReasonCode: "TABLE_CASHOUT", ReferenceID: "ref_2",
-	}, "idem_credit_001")
-	if err != nil || cred.BalanceDec != "225.50" {
-		t.Fatalf("unexpected credit result=%+v err=%v", cred, err)
-	}
-
-	ref, err := client.Refund(context.Background(), WalletRefundRequest{
-		TenantID: "tnt_demo", AppID: "demo", OpenID: "ogs_1", Currency: "COIN",
-		OriginalReferenceID: "ref_1", AmountDec: "50.00", ReasonCode: "TABLE_CRASH_REFUND",
-	}, "idem_refund_001")
-	if err != nil || ref.BalanceDec != "275.50" {
-		t.Fatalf("unexpected refund result=%+v err=%v", ref, err)
+	// Unsupported wallet_ownership_mode (legacy removed mode) must fail closed.
+	badMode := []byte(`{
+		"event_id":"evt_bad_mode","event_type":"FULFILLMENT_GRANTED","tenant_id":"tnt_portal","app_id":"portal-global",
+		"openid":"ogs_p1","wallet_ownership_mode":"LEGACY_MANAGED_MODE",
+		"idempotency_key":"idem_bad_mode","source":"LIVEOPS_CHECKIN","provider":"ogs_liveops",
+		"environment":"production","sku_id":"daily_1","product_type":"CONSUMABLE_CURRENCY",
+		"grant_payload":{"currency_code":"GEM","amount":"10"},"external_order_id":"ord_bad_mode","issued_at":"2026-12-25T00:00:00Z"
+	}`)
+	if _, vErr := verifier.VerifyFulfillment(context.Background(), sign("evt_bad_mode", badMode), badMode); !errors.Is(vErr, ErrWebhookInvalidPayload) {
+		t.Fatalf("expected ErrWebhookInvalidPayload for unsupported wallet_ownership_mode, got %v", vErr)
 	}
 }
 

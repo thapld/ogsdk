@@ -958,6 +958,99 @@ namespace OgsStudio.Sdk.Tests
             AssertTrue(flushRes.accepted == 1, "Valid event must flush cleanly after NUL rejections");
         }
 
+        public static void TestWave9BLobbyNamespacePartnerSsoAndPerGameOtaCanonical()
+        {
+            // 1. Per-Game OTA Ed25519 v1g/v2g canonical parity against contracts/test-vectors/ota-ed25519-canonical.json
+            var perGameManifest = new OgsOtaManifest
+            {
+                release_id = "rel_pg_1",
+                tenant_id = "tnt_portal",
+                app_id = "portal-global",
+                game_slug = "card-demo",
+                platform = "android",
+                channel = "prod",
+                bundle_type = OgsOtaBundleTypes.WebBundleZip,
+                build_profile = "STORE_SAFE",
+                version = "1.2.0",
+                min_native_version = "1.0.0",
+                url = "https://cdn.example.net/card-demo-1.2.0.zip",
+                sha256 = "bb244e3c81a8f20f431131f71c6d6d5bfc25e825c2659fb42ec9325f6c8bb9fd",
+                size_bytes = 4096000,
+                pointer_version = 3,
+                signature_version = 2,
+                ed25519_sig_v2_b64 = "ONHxbXfORnFZGJix+PvSxwqB5o9TuYNMFXr16KDmhzndpIZ2IFVrDU5iRZ3YZPBPPczD5t1a3hL5DjqQ3YCZBA=="
+            };
+            AssertTrue(
+                perGameManifest.BuildCanonicalString() ==
+                "v1g|card-demo|tnt_portal|portal-global|android|prod|WEB_BUNDLE_ZIP|1.2.0|1.0.0|bb244e3c81a8f20f431131f71c6d6d5bfc25e825c2659fb42ec9325f6c8bb9fd|4096000",
+                "Per-game v1g canonical string must match golden test vector");
+            AssertTrue(
+                perGameManifest.BuildCanonicalStringV2() ==
+                "v2g|card-demo|tnt_portal|portal-global|android|prod|WEB_BUNDLE_ZIP|1.2.0|1.0.0|bb244e3c81a8f20f431131f71c6d6d5bfc25e825c2659fb42ec9325f6c8bb9fd|4096000|false||e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855|3",
+                "Per-game v2g canonical string must match golden test vector");
+
+            // Cross-game & app-level canonicals MUST differ from card-demo
+            var otherGameManifest = OgsOtaManifest.FromDictionary(perGameManifest.ToDictionary());
+            otherGameManifest.game_slug = "other-game";
+            AssertTrue(
+                otherGameManifest.BuildCanonicalStringV2() != perGameManifest.BuildCanonicalStringV2(),
+                "Cross-game canonical v2g must not match card-demo");
+            var appLevelManifest = OgsOtaManifest.FromDictionary(perGameManifest.ToDictionary());
+            appLevelManifest.game_slug = "";
+            AssertTrue(
+                appLevelManifest.BuildCanonicalStringV2().StartsWith("v2|tnt_portal|", StringComparison.Ordinal),
+                "App-level canonical v2 must remain byte-identical");
+
+            // 2. Partner SSO (ogsdk.auth.LoginWithPartnerAsync) + Namespace #15 (ogsdk.lobby.*) via EditorMockBridge
+            var opts = CreateOptions();
+            opts.AppId = "portal-global";
+            opts.GameSlug = "puzzle-quest";
+            var bridge = new OgsEditorMockBridge();
+            var client = new OgsClient(
+                opts,
+                new TestStoreSafeProfile(),
+                bridge,
+                new InMemoryOtaStateStore());
+
+            var tokenPair = client.Auth.LoginWithPartnerAsync("acme-portal", new OgsPartnerLoginParams
+            {
+                token = "partner.jwt.token",
+                display_name = "Portal Player"
+            }).GetAwaiter().GetResult();
+            AssertTrue(tokenPair.openid == "ogs_partner_acme-portal_001", "LoginWithPartnerAsync must return partner openid");
+            AssertTrue(!string.IsNullOrEmpty(client.SecureStorage.GetSecret("ogs_access_token")), "LoginWithPartnerAsync must persist access token");
+
+            var catalog = client.Lobby.GetCatalogAsync("WEB", "en").GetAwaiter().GetResult();
+            AssertTrue(catalog.release_type == "MULTI_GAME_PORTAL" && catalog.games.Length == 1 && catalog.games[0].game_slug == "puzzle-quest",
+                "Lobby.GetCatalogAsync must return localized catalog games");
+
+            var spec = client.Lobby.GetLaunchSpecAsync("puzzle-quest", "WEB", "en").GetAwaiter().GetResult();
+            AssertTrue(spec.game_slug == "puzzle-quest" && spec.endpoints.api_url == "https://game.example.net/api",
+                "Lobby.GetLaunchSpecAsync must return endpoints and assets");
+
+            var phases = new List<string>();
+            var firstPrep = client.Lobby.PrepareGameAsync("puzzle-quest", onProgress: p => phases.Add(p.phase)).GetAwaiter().GetResult();
+            AssertTrue(!firstPrep.from_cache && !firstPrep.maintenance && firstPrep.installed_version == "1.0.0",
+                "First PrepareGameAsync must install game");
+            AssertTrue(phases.Contains("manifest") && phases.Contains("ready"), "PrepareGameAsync must report progress phases");
+
+            var installed = client.Lobby.GetInstalledGamesAsync().GetAwaiter().GetResult();
+            AssertTrue(installed.Length == 1 && installed[0].game_slug == "puzzle-quest",
+                "GetInstalledGamesAsync must list installed game");
+
+            var cachedPrep = client.Lobby.PrepareGameAsync("puzzle-quest").GetAwaiter().GetResult();
+            AssertTrue(cachedPrep.from_cache, "Second PrepareGameAsync must hit local cache");
+
+            client.Lobby.ClearGameCacheAsync("puzzle-quest").GetAwaiter().GetResult();
+            AssertTrue(client.Lobby.GetInstalledGamesAsync().GetAwaiter().GetResult().Length == 0,
+                "ClearGameCacheAsync must evict cached game");
+
+            // 3. STORE_SAFE policy enforcement on lobby bridge methods
+            AssertTrue(OgsNativeBridgeSecurity.IsStoreSafeMethodAllowed("loginWithPartner"), "loginWithPartner must be STORE_SAFE allowed");
+            AssertTrue(OgsNativeBridgeSecurity.IsStoreSafeMethodAllowed("lobbyGetCatalog"), "lobbyGetCatalog must be STORE_SAFE allowed");
+            AssertTrue(OgsNativeBridgeSecurity.IsStoreSafeMethodAllowed("lobbyPrepareGame"), "lobbyPrepareGame must be STORE_SAFE allowed");
+        }
+
         public static int RunAll()
         {
             var suites = new (string Name, Action Fn)[]
@@ -970,7 +1063,8 @@ namespace OgsStudio.Sdk.Tests
                 ("Findings #11/#12/#15/#16: Off-Thread Native Bridge + Main-Thread Continuation, MarkReady=false, AllowInsecureLocalhost, SemVer & itunes.apple.com", TestFindings11_12_15_16AsyncMarkReadyLocalhostSemverAndItunes),
                 ("Wave 7B: All 14 Ergonomic Namespaces & 409 OgsSaveConflictException on EditorMockBridge", TestWave7BAll14NamespacesWithEditorMockBridge),
                 ("Wave 7B Fix R1: Track/FlushAsync Ordering, >2^53 Saves, EditorMockBridge CAS & Mail settlement_state", TestWave7BFixRound1TrackFlushOrderingEditorMockCasAndMailSettlementState),
-                ("Wave 8B: Analytics NUL Guard Rejects Before Enqueueing", TestWave8BAnalyticsNulGuardRejectsBeforeEnqueueing)
+                ("Wave 8B: Analytics NUL Guard Rejects Before Enqueueing", TestWave8BAnalyticsNulGuardRejectsBeforeEnqueueing),
+                ("Wave 9B: Namespace #15 Lobby, Partner SSO & Per-Game OTA v2g Canonical Parity", TestWave9BLobbyNamespacePartnerSsoAndPerGameOtaCanonical)
             };
 
             int passed = 0;

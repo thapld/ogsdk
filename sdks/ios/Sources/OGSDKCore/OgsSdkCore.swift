@@ -58,6 +58,7 @@ public struct OgsInitConfig: Sendable {
     public let uptimeProvider: (@Sendable () -> TimeInterval)?
     public let trustedDeviceCrypto: OGSTrustedDeviceCrypto?
     @objc public let gameSlug: String
+    public let lobbyCacheStore: OGSLobbyCacheStore?
 
     public init(
         baseUrl: String,
@@ -80,7 +81,8 @@ public struct OgsInitConfig: Sendable {
         configCacheStore: OGSConfigCacheStore? = nil,
         uptimeProvider: (@Sendable () -> TimeInterval)? = nil,
         trustedDeviceCrypto: OGSTrustedDeviceCrypto? = nil,
-        gameSlug: String = ""
+        gameSlug: String = "",
+        lobbyCacheStore: OGSLobbyCacheStore? = nil
     ) {
         self.baseUrl = baseUrl
         self.appId = appId
@@ -103,6 +105,7 @@ public struct OgsInitConfig: Sendable {
         self.uptimeProvider = uptimeProvider
         self.trustedDeviceCrypto = trustedDeviceCrypto
         self.gameSlug = gameSlug
+        self.lobbyCacheStore = lobbyCacheStore
         super.init()
     }
 

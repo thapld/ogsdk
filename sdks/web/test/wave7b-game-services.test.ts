@@ -86,7 +86,7 @@ test("Wave 7B Web SDK: all 14 ergonomic namespaces against live HTTP server", as
           authMethods: ["GUEST", "PASSKEY"],
           paymentPolicy: {
             allowedMethods: ["APPLE_IAP", "GOOGLE_IAP", "VNPAY"],
-            walletOwnershipMode: "OGS_MANAGED_WALLET",
+            walletOwnershipMode: "APP_OWNED_LEDGER",
           },
           adPlacements: [{ placementId: "rewarded_main", network: "ADMOB", dailyCap: 5 }],
           manifestUrls: {

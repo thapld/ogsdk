@@ -308,9 +308,7 @@ class OgsHttpClient @JvmOverloads constructor(
             try {
                 var response = transport.send(OgsHttpRequest("GET", url, headers, null))
                 captureServerTime(response)
-                if (response.statusCode == 304 && cached == null && !retriedCold304 &&
-                    headers.keys.any { it.equals("If-None-Match", ignoreCase = true) }
-                ) {
+                if (response.statusCode == 304 && cached == null && !retriedCold304) {
                     retriedCold304 = true
                     val freshHeaders = headers.filterKeys { !it.equals("If-None-Match", ignoreCase = true) }
                     response = transport.send(OgsHttpRequest("GET", url, freshHeaders, null))
@@ -377,9 +375,14 @@ class OgsHttpClient @JvmOverloads constructor(
         )
     }
 
+    fun clearCache() {
+        etagCache.clear()
+    }
+
     private fun isNonReplayAuthPath(path: String): Boolean =
         path == "/v1/auth/refresh" ||
             path == "/v1/auth/guest" ||
+            path == "/v1/auth/partner/exchange" ||
             path.startsWith("/v1/auth/oauth/") ||
             path.startsWith("/v1/auth/passkey/login/") ||
             path.startsWith("/v1/auth/telegram/")

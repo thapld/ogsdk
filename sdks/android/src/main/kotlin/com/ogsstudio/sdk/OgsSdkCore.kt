@@ -33,7 +33,8 @@ data class OgsInitConfig @JvmOverloads constructor(
     val maxSafeRetries: Int = 2,
     val configCacheStore: OgsConfigCacheStore? = null,
     val monotonicNowMs: (() -> Long)? = null,
-    val gameSlug: String = ""
+    val gameSlug: String = "",
+    val lobbyCacheStore: OgsLobbyCacheStore? = null
 )
 
 typealias OgsConfig = OgsInitConfig

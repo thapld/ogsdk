@@ -171,6 +171,30 @@ object OgsUnityBridge {
     }
 
     @JvmStatic
+    fun loginWithPartnerJson(requestJson: String): String = runEnvelope {
+        val sdk = OgsSdk.shared()
+        val req = parseObject(requestJson)
+        val partnerSlug = req.optNullableString("partner_slug")
+            ?: req.optNullableString("partnerSlug")
+            ?: throw OgsValidationException("partner_slug is required.")
+        val session = sdk.auth.loginWithPartner(
+            partnerSlug = partnerSlug,
+            token = req.optNullableString("token"),
+            partnerUid = req.optNullableString("partner_uid") ?: req.optNullableString("partnerUid"),
+            timestamp = if (req.has("timestamp") && !req.isNull("timestamp")) req.getLong("timestamp") else null,
+            nonce = req.optNullableString("nonce"),
+            signature = req.optNullableString("signature"),
+            deviceIdHash = req.optNullableString("device_id_hash") ?: req.optNullableString("deviceIdHash"),
+            displayName = req.optNullableString("display_name") ?: req.optNullableString("displayName"),
+            captchaProvider = req.optNullableString("captcha_provider") ?: req.optNullableString("captchaProvider"),
+            captchaToken = req.optNullableString("captcha_token") ?: req.optNullableString("captchaToken"),
+            deviceProof = req.optNullableString("device_proof") ?: req.optNullableString("deviceProof"),
+            deviceId = req.optNullableString("device_id") ?: req.optNullableString("deviceId")
+        )
+        OgsContractValidator.sessionToJson(session)
+    }
+
+    @JvmStatic
     fun refreshTokenJson(requestJson: String): String = runEnvelope {
         val sdk = OgsSdk.shared()
         val trimmed = requestJson.trim()
@@ -364,7 +388,8 @@ object OgsUnityBridge {
             deviceIdHash = req.optNullableString("device_id_hash"),
             compatLegacyMobile = req.optBoolean("compat_legacy_mobile", false),
             requireSignature = req.optBoolean("require_signature", false),
-            keyIdFallback = req.optNullableString("key_id_fallback")
+            keyIdFallback = req.optNullableString("key_id_fallback"),
+            gameSlug = req.optNullableString("game_slug") ?: req.optNullableString("gameSlug")
         )
         when (val result = sdk.ota.checkForUpdate(checkReq)) {
             is OgsOtaCheckResult.UpToDate -> JSONObject().apply {
@@ -1073,6 +1098,71 @@ object OgsUnityBridge {
         val obj = JSONObject()
         for ((k, v) in flags) obj.put(k, OgsGameServicesParser.toJsonValue(v))
         JSONObject().put("flags", obj)
+    }
+
+    // ------------------------------------------------------------------------
+    // 15. Multi-Release Lobby & Per-Game OTA
+    // ------------------------------------------------------------------------
+
+    @JvmStatic
+    fun lobbyGetCatalogJson(requestJson: String): String = runEnvelope {
+        val sdk = OgsSdk.shared()
+        val req = if (requestJson.isBlank()) JSONObject() else parseObject(requestJson)
+        val platform = req.optNullableString("platform") ?: "UNITY_ANDROID"
+        val locale = req.optNullableString("locale") ?: sdk.config.locale
+        val cachedETag = req.optNullableString("cached_etag") ?: req.optNullableString("cachedETag")
+        sdk.lobby.getCatalog(platform = platform, locale = locale, cachedETag = cachedETag).toJson()
+    }
+
+    @JvmStatic
+    fun lobbyGetLaunchSpecJson(requestJson: String): String = runEnvelope {
+        val sdk = OgsSdk.shared()
+        val req = parseObject(requestJson)
+        val gameSlug = req.optNullableString("game_slug") ?: req.optNullableString("gameSlug")
+            ?: throw OgsValidationException("game_slug is required.")
+        sdk.lobby.getLaunchSpec(
+            gameSlug = gameSlug,
+            platform = req.optNullableString("platform") ?: "UNITY_ANDROID",
+            locale = req.optNullableString("locale") ?: sdk.config.locale,
+            channel = req.optNullableString("channel"),
+            bundleType = req.optNullableString("bundle_type") ?: req.optNullableString("bundleType"),
+            bundleVersion = req.optNullableString("bundle_version") ?: req.optNullableString("bundleVersion"),
+            nativeVersion = req.optNullableString("native_version") ?: req.optNullableString("nativeVersion")
+        ).toJson()
+    }
+
+    @JvmStatic
+    fun lobbyPrepareGameJson(requestJson: String): String = runEnvelope {
+        val sdk = OgsSdk.shared()
+        val req = parseObject(requestJson)
+        val gameSlug = req.optNullableString("game_slug") ?: req.optNullableString("gameSlug")
+            ?: throw OgsValidationException("game_slug is required.")
+        sdk.lobby.prepareGame(
+            gameSlug = gameSlug,
+            platform = req.optNullableString("platform") ?: "UNITY_ANDROID",
+            channel = req.optNullableString("channel") ?: "prod",
+            bundleType = req.optNullableString("bundle_type") ?: req.optNullableString("bundleType") ?: "WEB_BUNDLE_ZIP",
+            nativeVersion = req.optNullableString("native_version") ?: req.optNullableString("nativeVersion") ?: sdk.config.version,
+            locale = req.optNullableString("locale") ?: sdk.config.locale,
+            requireSignature = req.optBoolean("require_signature", req.optBoolean("requireSignature", true))
+        ).toJson()
+    }
+
+    @JvmStatic
+    fun lobbyGetInstalledGamesJson(requestJson: String): String = runEnvelope {
+        val games = OgsSdk.shared().lobby.getInstalledGames()
+        val arr = JSONArray()
+        for (g in games) arr.put(g.toJson())
+        JSONObject().put("games", arr)
+    }
+
+    @JvmStatic
+    fun lobbyClearGameCacheJson(requestJson: String): String = runEnvelope {
+        val req = parseObject(requestJson)
+        val gameSlug = req.optNullableString("game_slug") ?: req.optNullableString("gameSlug")
+            ?: throw OgsValidationException("game_slug is required.")
+        OgsSdk.shared().lobby.clearGameCache(gameSlug)
+        JSONObject().put("cleared", true).put("game_slug", gameSlug)
     }
 
     private fun parsePasskeyFinishRequest(req: JSONObject): OgsPasskeyFinishRequest {

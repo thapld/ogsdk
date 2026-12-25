@@ -1,9 +1,9 @@
 {
   "name": "@ogs-studio/ogsdk-web",
-  "version": "1.2.1",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
-  "description": "OGSDK Universal TypeScript SDK v1.2 with strict compile-time 2-profile entrypoints (ESM + UMD compatible), all 14 ergonomic Game Services namespaces, session security, 2FA/Step-Up, Passkey, Trusted Device ES256, ALTCHA PoW, LiveOps, and Telemetry.",
+  "description": "OGSDK Universal TypeScript SDK v2.0.0 with strict compile-time 2-profile entrypoints (ESM + UMD compatible), all 15 ergonomic namespaces (including ogsdk.lobby, Partner SSO, and per-game OTA v2), session security, 2FA/Step-Up, Passkey, Trusted Device ES256, ALTCHA PoW, LiveOps, and Telemetry.",
   "sideEffects": false,
   "main": "./dist/umd/ogsdk-web.min.js",
   "module": "./dist/esm/index.js",
@@ -26,6 +26,10 @@
     "./core": {
       "types": "./dist/esm/core/index.d.ts",
       "import": "./dist/esm/core/index.js"
+    },
+    "./lobby": {
+      "types": "./dist/esm/core/lobby.d.ts",
+      "import": "./dist/esm/core/lobby.js"
     },
     "./store-safe": {
       "types": "./dist/esm/profiles/store-safe/index.d.ts",
