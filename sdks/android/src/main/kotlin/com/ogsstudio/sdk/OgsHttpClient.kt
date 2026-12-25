@@ -142,6 +142,30 @@ class OgsHttpClient @JvmOverloads constructor(
         extraHeaders: Map<String, String> = emptyMap(),
         skipAutoRefresh: Boolean = false,
         retrySafe: Boolean? = null
+    ): JSONObject = requestJsonRawBody(
+        method = method,
+        path = path,
+        query = query,
+        rawBody = body?.toString(),
+        authenticated = authenticated,
+        includeAppKey = includeAppKey,
+        idempotencyKey = idempotencyKey,
+        extraHeaders = extraHeaders,
+        skipAutoRefresh = skipAutoRefresh,
+        retrySafe = retrySafe
+    )
+
+    internal fun requestJsonRawBody(
+        method: String,
+        path: String,
+        query: Map<String, String?> = emptyMap(),
+        rawBody: String? = null,
+        authenticated: Boolean = false,
+        includeAppKey: Boolean = false,
+        idempotencyKey: String? = null,
+        extraHeaders: Map<String, String> = emptyMap(),
+        skipAutoRefresh: Boolean = false,
+        retrySafe: Boolean? = null
     ): JSONObject {
         if (authenticated && !skipAutoRefresh) {
             ensureFreshSessionHandler?.invoke()
@@ -156,13 +180,13 @@ class OgsHttpClient @JvmOverloads constructor(
         fun executeOnce(): JSONObject {
             val url = buildUrl(path, query)
             val headers = buildHeaders(
-                hasBody = body != null,
+                hasBody = rawBody != null,
                 authenticated = authenticated,
                 includeAppKey = includeAppKey,
                 idempotencyKey = idempotencyKey
             ).toMutableMap()
             headers.putAll(extraHeaders)
-            val response = transport.send(OgsHttpRequest(method, url, headers, body?.toString()))
+            val response = transport.send(OgsHttpRequest(method, url, headers, rawBody))
             captureServerTime(response)
             if (response.statusCode !in 200..299) {
                 throw parseApiError(response)
@@ -245,6 +269,18 @@ class OgsHttpClient @JvmOverloads constructor(
         return response
     }
 
+    internal fun getAbsoluteUrl(absoluteUrl: String): OgsHttpResponse {
+        OgsUrlValidator.validateApiOrBundleUrl(absoluteUrl, allowInsecureLocalhost)
+        return transport.send(
+            OgsHttpRequest(
+                method = "GET",
+                url = absoluteUrl,
+                headers = mapOf("Accept" to "application/json", "X-OGS-Client" to "ogsdk"),
+                body = null
+            )
+        )
+    }
+
     @JvmOverloads
     fun <T> getCachedJson(
         path: String,
@@ -267,10 +303,19 @@ class OgsHttpClient @JvmOverloads constructor(
         }
 
         val maxAttempts = safeRetries + 1
+        var retriedCold304 = false
         for (attempt in 0 until maxAttempts) {
             try {
-                val response = transport.send(OgsHttpRequest("GET", url, headers, null))
+                var response = transport.send(OgsHttpRequest("GET", url, headers, null))
                 captureServerTime(response)
+                if (response.statusCode == 304 && cached == null && !retriedCold304 &&
+                    headers.keys.any { it.equals("If-None-Match", ignoreCase = true) }
+                ) {
+                    retriedCold304 = true
+                    val freshHeaders = headers.filterKeys { !it.equals("If-None-Match", ignoreCase = true) }
+                    response = transport.send(OgsHttpRequest("GET", url, freshHeaders, null))
+                    captureServerTime(response)
+                }
                 if (response.statusCode == 304) {
                     if (cached == null) {
                         throw OgsException("OGS_CACHE_MISS_304", "Received HTTP 304 without cached snapshot.", 304)
@@ -402,6 +447,14 @@ class OgsHttpClient @JvmOverloads constructor(
             val code = obj.optNullableString("code") ?: derivedCode ?: "HTTP_${response.statusCode}"
             val message = obj.optNullableString("message") ?: detail ?: title ?: "HTTP ${response.statusCode}"
             val reqId = obj.optNullableString("request_id") ?: fallbackReqId
+            if (response.statusCode == 409 && code == "SAVE_REVISION_CONFLICT") {
+                val curObj = obj.optJSONObject("current")
+                return OgsSaveConflictException(
+                    current = curObj?.let { OgsGameServicesParser.parseCloudSaveSlot(it) },
+                    message = message,
+                    requestId = reqId
+                )
+            }
             if (response.statusCode == 428 || code == "STEP_UP_REQUIRED") {
                 val methods = mutableListOf<String>()
                 val arr = obj.optJSONArray("allowed_methods")

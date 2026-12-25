@@ -148,6 +148,7 @@ public final class OGSUnityBridgeRuntime: @unchecked Sendable {
             watchdogTimeout = OGSOTAWatchdog.defaultTimeoutSeconds
         }
         let deviceId = stringField(request, "device_id", "deviceId")
+        let gameSlug = stringField(request, "game_slug", "gameSlug") ?? ""
         let otaDefaultKey = stringField(request, "ota_default_public_key_b64", "otaDefaultPublicKeyB64")
         var otaPublicKeys: [String: String] = [:]
         if let keysObj = (request["ota_public_keys"] ?? request["otaPublicKeys"])?.objectValue {
@@ -190,7 +191,8 @@ public final class OGSUnityBridgeRuntime: @unchecked Sendable {
             otaDefaultPublicKeyB64: otaDefaultKey,
             otaWatchdogTimeoutSeconds: watchdogTimeout,
             otaStateStore: otaStore,
-            deviceId: deviceId
+            deviceId: deviceId,
+            gameSlug: gameSlug
         )
 
         do {
@@ -346,6 +348,7 @@ private func encodeErrorEnvelope(_ error: Error) -> UnsafeMutablePointer<CChar>?
         let captchaProvider: String?
         let riskTier: String?
         let challenge: OGSAltchaChallenge?
+        let current: OGSCloudSaveSlot?
 
         enum CodingKeys: String, CodingKey {
             case code
@@ -360,6 +363,7 @@ private func encodeErrorEnvelope(_ error: Error) -> UnsafeMutablePointer<CChar>?
             case captchaProvider = "captcha_provider"
             case riskTier = "risk_tier"
             case challenge
+            case current
         }
     }
     struct ErrorEnvelope: Encodable {
@@ -382,7 +386,24 @@ private func encodeErrorEnvelope(_ error: Error) -> UnsafeMutablePointer<CChar>?
                 provider: nil,
                 captchaProvider: nil,
                 riskTier: nil,
-                challenge: nil
+                challenge: nil,
+                current: nil
+            )
+        case .saveRevisionConflict(let conflict):
+            detail = ErrorDetail(
+                code: conflict.code,
+                message: conflict.message,
+                httpStatus: 409,
+                requestId: conflict.requestId,
+                challengeId: nil,
+                scope: nil,
+                allowedMethods: nil,
+                expiresIn: nil,
+                provider: nil,
+                captchaProvider: nil,
+                riskTier: nil,
+                challenge: nil,
+                current: conflict.current
             )
         case .stepUpRequired(let stepUp):
             detail = ErrorDetail(
@@ -397,7 +418,8 @@ private func encodeErrorEnvelope(_ error: Error) -> UnsafeMutablePointer<CChar>?
                 provider: nil,
                 captchaProvider: nil,
                 riskTier: nil,
-                challenge: nil
+                challenge: nil,
+                current: nil
             )
         case .captchaRequired(let captcha):
             detail = ErrorDetail(
@@ -412,7 +434,8 @@ private func encodeErrorEnvelope(_ error: Error) -> UnsafeMutablePointer<CChar>?
                 provider: captcha.provider,
                 captchaProvider: captcha.provider,
                 riskTier: captcha.riskTier,
-                challenge: captcha.challenge
+                challenge: captcha.challenge,
+                current: nil
             )
         default:
             detail = ErrorDetail(
@@ -427,7 +450,8 @@ private func encodeErrorEnvelope(_ error: Error) -> UnsafeMutablePointer<CChar>?
                 provider: nil,
                 captchaProvider: nil,
                 riskTier: nil,
-                challenge: nil
+                challenge: nil,
+                current: nil
             )
         }
     } else {
@@ -443,7 +467,8 @@ private func encodeErrorEnvelope(_ error: Error) -> UnsafeMutablePointer<CChar>?
             provider: nil,
             captchaProvider: nil,
             riskTier: nil,
-            challenge: nil
+            challenge: nil,
+            current: nil
         )
     }
     if let encoded = try? JSONEncoder().encode(ErrorEnvelope(ok: false, error: detail)),
@@ -1196,5 +1221,262 @@ public func ogsdk_ios_track_event(_ requestJson: UnsafePointer<CChar>?) -> Unsaf
         let props = req["props"]?.objectValue ?? [:]
         let tracked = sdk.telemetry.track(event, props: props)
         return OGSJSONValue.object(["tracked": .bool(tracked != nil)])
+    }
+}
+
+// MARK: - Wave 7B Game Services @_cdecl Exports
+
+@_cdecl("ogsdk_ios_get_profile")
+public func ogsdk_ios_get_profile(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeCall(requestJson) { _ in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        return try await sdk.players.getProfile()
+    }
+}
+
+@_cdecl("ogsdk_ios_update_profile")
+public func ogsdk_ios_update_profile(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeCall(requestJson) { req in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        let update = OGSUpdateProfileRequest(
+            displayName: stringField(req, "display_name", "displayName"),
+            avatarUrl: stringField(req, "avatar_url", "avatarUrl"),
+            locale: stringField(req, "locale"),
+            metadata: req["metadata"]?.objectValue
+        )
+        return try await sdk.players.updateProfile(update)
+    }
+}
+
+@_cdecl("ogsdk_ios_list_roles")
+public func ogsdk_ios_list_roles(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeCall(requestJson) { req in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        return try await sdk.players.listRoles(serverId: stringField(req, "server_id", "serverId"))
+    }
+}
+
+@_cdecl("ogsdk_ios_saves_list")
+public func ogsdk_ios_saves_list(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeCall(requestJson) { _ in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        let slots = try await sdk.saves.list()
+        return OGSJSONValue.object(["slots": try toJSONValue(slots)])
+    }
+}
+
+@_cdecl("ogsdk_ios_saves_get")
+public func ogsdk_ios_saves_get(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeCall(requestJson) { req in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        guard let slotKey = stringField(req, "slot_key", "slotKey"), !slotKey.isEmpty else {
+            throw OGSSdkError.validation("slot_key is required.")
+        }
+        return try await sdk.saves.get(slotKey)
+    }
+}
+
+@_cdecl("ogsdk_ios_saves_put")
+public func ogsdk_ios_saves_put(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeCall(requestJson) { req in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        guard let slotKey = stringField(req, "slot_key", "slotKey"), !slotKey.isEmpty else {
+            throw OGSSdkError.validation("slot_key is required.")
+        }
+        let expRev: Int64? = intField(req, "expected_revision", "expectedRevision").map(Int64.init)
+        if let payloadRaw = stringField(req, "payload_json", "payloadJson") {
+            return try await sdk.saves.putRaw(slotKey, payloadJSON: Data(payloadRaw.utf8), expectedRevision: expRev)
+        }
+        if let payloadObj = req["payload"]?.objectValue {
+            return try await sdk.saves.put(slotKey, payload: payloadObj, expectedRevision: expRev)
+        }
+        throw OGSSdkError.validation("payload JSON object is required.")
+    }
+}
+
+@_cdecl("ogsdk_ios_saves_delete")
+public func ogsdk_ios_saves_delete(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeCall(requestJson) { req in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        guard let slotKey = stringField(req, "slot_key", "slotKey"), !slotKey.isEmpty else {
+            throw OGSSdkError.validation("slot_key is required.")
+        }
+        try await sdk.saves.delete(slotKey)
+        return OGSJSONValue.object(["deleted": .bool(true)])
+    }
+}
+
+@_cdecl("ogsdk_ios_catalog_list_items")
+public func ogsdk_ios_catalog_list_items(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeCall(requestJson) { req in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        return try await sdk.catalog.listItems(
+            locale: stringField(req, "locale"),
+            buildProfile: stringField(req, "build_profile", "buildProfile")
+        )
+    }
+}
+
+@_cdecl("ogsdk_ios_liveops_get_offers")
+public func ogsdk_ios_liveops_get_offers(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeCall(requestJson) { req in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        return try await sdk.liveops.getOffers(
+            locale: stringField(req, "locale"),
+            buildProfile: stringField(req, "build_profile", "buildProfile")
+        )
+    }
+}
+
+@_cdecl("ogsdk_ios_liveops_claim_checkin")
+public func ogsdk_ios_liveops_claim_checkin(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeCall(requestJson) { req in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        guard let day = intField(req, "day") else {
+            throw OGSSdkError.validation("day is required.")
+        }
+        return try await sdk.liveops.claimCheckin(
+            day: day,
+            cycleKey: stringField(req, "cycle_key", "cycleKey")
+        )
+    }
+}
+
+@_cdecl("ogsdk_ios_liveops_redeem_promo")
+public func ogsdk_ios_liveops_redeem_promo(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeCall(requestJson) { req in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        guard let code = stringField(req, "code"), !code.isEmpty else {
+            throw OGSSdkError.validation("code is required.")
+        }
+        return try await sdk.liveops.redeemPromo(code: code)
+    }
+}
+
+@_cdecl("ogsdk_ios_mail_list")
+public func ogsdk_ios_mail_list(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeCall(requestJson) { req in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        let items = try await sdk.mail.list(limit: intField(req, "limit"))
+        return OGSJSONValue.object(["items": try toJSONValue(items)])
+    }
+}
+
+@_cdecl("ogsdk_ios_mail_mark_read")
+public func ogsdk_ios_mail_mark_read(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeCall(requestJson) { req in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        guard let mailId = stringField(req, "mail_id", "mailId"), !mailId.isEmpty else {
+            throw OGSSdkError.validation("mail_id is required.")
+        }
+        return try await sdk.mail.markRead(mailId)
+    }
+}
+
+@_cdecl("ogsdk_ios_mail_claim")
+public func ogsdk_ios_mail_claim(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeCall(requestJson) { req in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        guard let mailId = stringField(req, "mail_id", "mailId"), !mailId.isEmpty else {
+            throw OGSSdkError.validation("mail_id is required.")
+        }
+        return try await sdk.mail.claim(mailId)
+    }
+}
+
+@_cdecl("ogsdk_ios_leaderboards_submit")
+public func ogsdk_ios_leaderboards_submit(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeCall(requestJson) { req in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        guard let boardKey = stringField(req, "board_key", "boardKey"), !boardKey.isEmpty else {
+            throw OGSSdkError.validation("board_key is required.")
+        }
+        guard let score = intField(req, "score") else {
+            throw OGSSdkError.validation("score is required.")
+        }
+        let durationSec = intField(req, "duration_sec", "durationSec") ?? 0
+        let opts = OGSSubmitScoreOptions(
+            seasonId: stringField(req, "season_id", "seasonId"),
+            nonce: stringField(req, "nonce"),
+            proofHmac: stringField(req, "proof_hmac", "proofHmac"),
+            metadata: req["metadata"]?.objectValue
+        )
+        return try await sdk.leaderboards.submit(
+            boardKey: boardKey,
+            score: Int64(score),
+            durationSec: durationSec,
+            options: opts
+        )
+    }
+}
+
+@_cdecl("ogsdk_ios_leaderboards_get")
+public func ogsdk_ios_leaderboards_get(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeCall(requestJson) { req in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        guard let boardKey = stringField(req, "board_key", "boardKey"), !boardKey.isEmpty else {
+            throw OGSSdkError.validation("board_key is required.")
+        }
+        return try await sdk.leaderboards.get(
+            boardKey: boardKey,
+            season: stringField(req, "season"),
+            limit: intField(req, "limit"),
+            aroundMe: boolField(req, "aroundMe", "around_me") ?? false
+        )
+    }
+}
+
+@_cdecl("ogsdk_ios_art_get_active_manifest")
+public func ogsdk_ios_art_get_active_manifest(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeCall(requestJson) { req in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        return try await sdk.art.getActiveManifest(
+            gameSlug: stringField(req, "game_slug", "gameSlug"),
+            locale: stringField(req, "locale"),
+            platform: stringField(req, "platform") ?? "UNITY",
+            cachedETag: stringField(req, "cached_etag", "cachedETag")
+        )
+    }
+}
+
+@_cdecl("ogsdk_ios_fonts_get_locale_font")
+public func ogsdk_ios_fonts_get_locale_font(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeCall(requestJson) { req in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        return try await sdk.fonts.getLocaleFont(
+            locale: stringField(req, "locale"),
+            gameSlug: stringField(req, "game_slug", "gameSlug"),
+            platform: stringField(req, "platform") ?? "UNITY",
+            cachedETag: stringField(req, "cached_etag", "cachedETag")
+        )
+    }
+}
+
+@_cdecl("ogsdk_ios_i18n_load_bundle")
+public func ogsdk_ios_i18n_load_bundle(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeCall(requestJson) { req in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        return try await sdk.i18n.loadBundle(
+            locale: stringField(req, "locale"),
+            gameSlug: stringField(req, "game_slug", "gameSlug"),
+            platform: stringField(req, "platform") ?? "UNITY",
+            cachedETag: stringField(req, "cached_etag", "cachedETag")
+        )
+    }
+}
+
+@_cdecl("ogsdk_ios_analytics_flush")
+public func ogsdk_ios_analytics_flush(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeCall(requestJson) { req in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        return try await sdk.analytics.flush(sessionId: stringField(req, "session_id", "sessionId"))
+    }
+}
+
+@_cdecl("ogsdk_ios_config_get_public_flags")
+public func ogsdk_ios_config_get_public_flags(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeSyncCall(requestJson) { _ in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        return OGSJSONValue.object(["flags": .object(sdk.config.getPublicFlags())])
     }
 }

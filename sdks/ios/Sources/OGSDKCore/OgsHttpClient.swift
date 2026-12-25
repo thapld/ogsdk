@@ -174,6 +174,7 @@ public struct OGSCachedResult<T: Sendable>: Sendable {
 public final class OGSHttpClient: @unchecked Sendable {
     public let baseUrl: String
     private let appKey: String
+    private let allowInsecureLocalhost: Bool
     private let transport: OGSHttpTransport
     private let sessionStore: OGSSessionStore
     private let maxSafeRetries: Int
@@ -199,6 +200,7 @@ public final class OGSHttpClient: @unchecked Sendable {
         )
         self.baseUrl = trimmed
         self.appKey = appKey
+        self.allowInsecureLocalhost = allowInsecureLocalhost
         self.transport = transport
         self.sessionStore = sessionStore
         self.maxSafeRetries = max(0, min(5, maxSafeRetries))
@@ -369,6 +371,71 @@ public final class OGSHttpClient: @unchecked Sendable {
         return response
     }
 
+    public func requestNoContent(
+        method: String,
+        path: String,
+        query: [String: String?] = [:],
+        bodyData: Data? = nil,
+        authenticated: Bool = false,
+        includeAppKey: Bool = false,
+        idempotencyKey: String? = nil,
+        extraHeaders: [String: String] = [:]
+    ) async throws {
+        let (ensureFresh, refresh401) = lock.withLock {
+            (ensureFreshSessionHandler, refreshOnUnauthorizedHandler)
+        }
+        if authenticated, let ensureFresh {
+            try await ensureFresh()
+        }
+        let canReplay401 = authenticated && refresh401 != nil && !Self.isNonReplayAuthPath(path)
+
+        func executeOnce() async throws {
+            let url = try buildURL(path: path, query: query)
+            var headers = try buildHeaders(
+                hasBody: bodyData != nil,
+                authenticated: authenticated,
+                includeAppKey: includeAppKey,
+                idempotencyKey: idempotencyKey
+            )
+            for (k, v) in extraHeaders { headers[k] = v }
+            let response = try await transport.send(
+                OGSHttpRequest(method: method, url: url, headers: headers, body: bodyData)
+            )
+            captureServerTime(response)
+            try ensureSuccess(response)
+        }
+
+        do {
+            try await executeOnce()
+        } catch let err as OGSSdkError {
+            if canReplay401, case .api(let payload) = err,
+               Self.isAccessTokenUnauthorized(path: path, httpStatus: payload.httpStatus, code: payload.code),
+               let refresh401, await refresh401() {
+                try await executeOnce()
+                return
+            }
+            throw err
+        }
+    }
+
+    public func getAbsoluteURL(_ urlString: String) async throws -> OGSHttpResponse {
+        _ = try OGSURLValidator.validateHTTPSURL(
+            urlString,
+            allowInsecureLocalhost: allowInsecureLocalhost,
+            context: "absolute URL"
+        )
+        guard let url = URL(string: urlString) else {
+            throw OGSSdkError.validation("Invalid URL '\(urlString)'.")
+        }
+        return try await transport.send(
+            OGSHttpRequest(
+                method: "GET",
+                url: url,
+                headers: ["Accept": "application/json", "X-OGS-Client": "ogsdk"]
+            )
+        )
+    }
+
     public func sendAbsolute(_ request: OGSHttpRequest) async throws -> OGSHttpResponse {
         try await transport.send(request)
     }
@@ -426,10 +493,18 @@ public final class OGSHttpClient: @unchecked Sendable {
         }
 
         let maxAttempts = maxSafeRetries + 1
+        var retriedCold304 = false
         for attempt in 0..<maxAttempts {
             do {
-                let response = try await transport.send(OGSHttpRequest(method: "GET", url: url, headers: headers))
+                var response = try await transport.send(OGSHttpRequest(method: "GET", url: url, headers: headers))
                 captureServerTime(response)
+                let hasIfNoneMatch = headers.keys.contains { $0.lowercased() == "if-none-match" }
+                if response.statusCode == 304 && cached == nil && !retriedCold304 && hasIfNoneMatch {
+                    retriedCold304 = true
+                    let freshHeaders = headers.filter { $0.key.lowercased() != "if-none-match" }
+                    response = try await transport.send(OGSHttpRequest(method: "GET", url: url, headers: freshHeaders))
+                    captureServerTime(response)
+                }
                 if response.statusCode == 304 {
                     guard let cached else {
                         throw OGSSdkError.api(
@@ -537,6 +612,22 @@ public final class OGSHttpClient: @unchecked Sendable {
             let code = (obj["code"] as? String) ?? derivedCode ?? "HTTP_\(response.statusCode)"
             let message = (obj["message"] as? String) ?? detail ?? title ?? "OGS API error HTTP \(response.statusCode)"
             let reqId = (obj["request_id"] as? String) ?? fallbackRequestId
+            if response.statusCode == 409 && code == "SAVE_REVISION_CONFLICT" {
+                var currentSlot: OGSCloudSaveSlot?
+                if let curObj = obj["current"],
+                   let curData = try? JSONSerialization.data(withJSONObject: curObj),
+                   let decoded = try? JSONDecoder().decode(OGSCloudSaveSlot.self, from: curData) {
+                    currentSlot = decoded
+                }
+                return .saveRevisionConflict(
+                    OGSSaveRevisionConflictError(
+                        code: code,
+                        message: message,
+                        current: currentSlot,
+                        requestId: reqId
+                    )
+                )
+            }
             if response.statusCode == 428 || code == "STEP_UP_REQUIRED" {
                 let challengeId = (obj["challenge_id"] as? String) ?? ""
                 let scope = (obj["scope"] as? String) ?? ""

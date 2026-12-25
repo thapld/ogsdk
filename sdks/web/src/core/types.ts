@@ -156,6 +156,7 @@ export interface OgsTrustedDeviceKeyStore {
 export interface OgsInitConfig {
   readonly baseUrl: string;
   readonly appId: string;
+  readonly gameSlug?: string;
   readonly appKey?: string;
   readonly tenantId?: string;
   readonly tenantHint?: string;
@@ -456,6 +457,7 @@ export interface PlayerRoleReport {
   readonly role_name: string;
   readonly role_level: number;
   readonly vip_level?: number;
+  readonly extra_meta?: Readonly<Record<string, unknown>>;
 }
 
 export interface PlayerRoleReportResponse {
@@ -536,5 +538,244 @@ export interface CachedResult<T> {
   readonly data: T;
   readonly etag?: string;
   readonly configHash?: string;
+  readonly notModified: boolean;
+}
+
+// --- Wave 7A / 7B Game Services DTOs (1:1 with contracts/openapi/ogsdk-v1.yaml) ---
+
+export type RewardType = "CURRENCY" | "ITEM";
+
+export interface RewardItem {
+  readonly type: RewardType;
+  readonly currency?: string;
+  readonly amount_dec?: DecimalAmount;
+  readonly item_id?: string;
+  readonly quantity?: number;
+}
+
+export interface PlayerBalance {
+  readonly currency: string;
+  readonly balance_dec: DecimalAmount;
+}
+
+export interface PlayerRoleSnapshot {
+  readonly tenant_id?: string;
+  readonly app_id: string;
+  readonly openid?: string;
+  readonly server_id: string;
+  readonly server_name: string;
+  readonly role_id: string;
+  readonly role_name: string;
+  readonly role_level: number;
+  readonly vip_level?: number;
+  readonly extra_meta?: Readonly<Record<string, unknown>>;
+  readonly updated_at?: string;
+}
+
+export interface PlayerProfile {
+  readonly openid: string;
+  readonly tenant_id: string;
+  readonly app_id: string;
+  readonly display_name: string;
+  readonly avatar_url: string;
+  readonly locale: string;
+  readonly linked_providers: readonly string[];
+  readonly mfa_enabled: boolean;
+  readonly roles: readonly PlayerRoleSnapshot[];
+  readonly balances: readonly PlayerBalance[];
+}
+
+export interface UpdateProfileRequest {
+  readonly display_name?: string;
+  readonly avatar_url?: string;
+  readonly locale?: string;
+  readonly metadata?: Readonly<Record<string, unknown>>;
+}
+
+export interface PlayerRolesListResponse {
+  readonly openid: string;
+  readonly app_id: string;
+  readonly roles: readonly PlayerRoleSnapshot[];
+}
+
+export interface CloudSaveSummary {
+  readonly slot_key: string;
+  readonly revision: number;
+  readonly payload_sha256: string;
+  readonly size_bytes: number;
+  readonly updated_at: string;
+}
+
+export interface CloudSaveSlot {
+  readonly slot_key: string;
+  readonly revision: number;
+  readonly payload: Readonly<Record<string, unknown>>;
+  /** Verbatim raw JSON substring of `payload` from the server response, preserving integers > 2^53. */
+  readonly rawPayloadJson?: string;
+  readonly payload_sha256: string;
+  readonly size_bytes: number;
+  readonly updated_at: string;
+}
+
+export interface PutCloudSaveRequest {
+  readonly expected_revision?: number;
+  readonly payload: Readonly<Record<string, unknown>>;
+}
+
+export interface CatalogItemView {
+  readonly offer_id: string;
+  readonly sku_id?: string;
+  readonly title: string;
+  readonly art_slot?: string;
+  readonly currency: string;
+  readonly price_dec: DecimalAmount;
+  readonly tags: readonly string[];
+  readonly rewards: readonly RewardItem[];
+  readonly max_per_user: number;
+  readonly store_safe: boolean;
+  readonly starts_at?: string;
+  readonly expires_at?: string;
+}
+
+export interface CatalogItemsResponse {
+  readonly build_profile: string;
+  readonly locale: string;
+  readonly items: readonly CatalogItemView[];
+}
+
+export interface CheckinDayReward {
+  readonly day: number;
+  readonly rewards: readonly RewardItem[];
+}
+
+export interface CheckinStatusView {
+  readonly cycle_key: string;
+  readonly days: readonly CheckinDayReward[];
+  readonly claimed_days: readonly number[];
+  readonly current_streak: number;
+  readonly can_claim_today: boolean;
+  readonly next_day: number;
+  readonly last_claimed_at?: string;
+}
+
+export interface LiveOpsOffersResponse {
+  readonly build_profile: string;
+  readonly locale: string;
+  readonly offers: readonly CatalogItemView[];
+  readonly checkin?: CheckinStatusView;
+}
+
+export interface RewardBundle {
+  readonly rewards: readonly RewardItem[];
+  readonly ledger_tx_id?: string;
+}
+
+export interface ClaimCheckinResponse extends RewardBundle {
+  readonly cycle_key: string;
+  readonly day: number;
+  readonly streak_count: number;
+  readonly claimed_at: string;
+}
+
+export interface RedeemPromoResponse extends RewardBundle {
+  readonly redemption_id: string;
+  readonly code_prefix?: string;
+  readonly redeemed_at: string;
+}
+
+export interface MailMessage {
+  readonly mail_id: string;
+  readonly tenant_id: string;
+  readonly app_id: string;
+  readonly openid: string;
+  readonly title: string;
+  readonly body: string;
+  readonly attachments: readonly RewardItem[];
+  readonly expires_at?: string;
+  readonly read_at?: string;
+  readonly claimed_at?: string;
+  readonly claim_tx_id?: string;
+  readonly settlement_state?: string;
+  readonly created_at: string;
+}
+
+export interface ClaimMailResponse extends RewardBundle {
+  readonly mail_id: string;
+  readonly claimed_at: string;
+}
+
+export interface SubmitScoreOptions {
+  readonly season_id?: string;
+  readonly nonce?: string;
+  readonly proof_hmac?: string;
+  readonly metadata?: Readonly<Record<string, unknown>>;
+}
+
+export interface SubmitScoreResponse {
+  readonly board_key: string;
+  readonly season_id: string;
+  readonly accepted: boolean;
+  readonly best_score: number;
+  readonly improved: boolean;
+  readonly rank: number;
+}
+
+export interface LeaderboardEntryView {
+  readonly rank: number;
+  readonly openid: string;
+  readonly display_name: string;
+  readonly score: number;
+  readonly duration_sec: number;
+  readonly submitted_at: string;
+}
+
+export interface LeaderboardMeView {
+  readonly rank: number;
+  readonly score: number;
+  readonly total_players: number;
+}
+
+export interface LeaderboardResponse {
+  readonly board_key: string;
+  readonly season_id: string;
+  readonly entries: readonly LeaderboardEntryView[];
+  readonly me: LeaderboardMeView;
+}
+
+export interface AnalyticsEventInput {
+  readonly name: string;
+  readonly props?: Readonly<Record<string, unknown>>;
+  readonly client_ts?: number;
+  readonly session_id?: string;
+}
+
+export interface AnalyticsIngestResponse {
+  readonly accepted: number;
+}
+
+export interface ArtManifestResult {
+  readonly art: Readonly<Record<string, string>>;
+  readonly manifestUrls?: ManifestUrls;
+  readonly configHash: string;
+  readonly etag?: string;
+  readonly locale: string;
+  readonly notModified: boolean;
+}
+
+export interface LocaleFontsResult {
+  readonly fonts: readonly GameManifestFont[];
+  readonly manifestUrl?: string;
+  readonly configHash: string;
+  readonly etag?: string;
+  readonly locale: string;
+  readonly notModified: boolean;
+}
+
+export interface I18nBundleResult {
+  readonly i18n: Readonly<Record<string, string>>;
+  readonly manifestUrl?: string;
+  readonly configHash: string;
+  readonly etag?: string;
+  readonly locale: string;
   readonly notModified: boolean;
 }

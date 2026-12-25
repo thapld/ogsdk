@@ -6,7 +6,9 @@ import type {
 } from "./types.ts";
 
 const SENSITIVE_KEY_PATTERN =
-  /(token|secret|password|passwd|otp|phone|email|authorization|cookie|credential|private_key|init_data|recovery_code|step_up|api_key|app_key|jwt|session)/i;
+  /(token|secret|password|passwd|otp|phone|email|authorization|cookie|credential|private_key|init_data|recovery_code|step_up|api_key|app_key|jwt|session|(?:^|[._-])ip(?:$|[._-])|(?:client|remote|user|source|src|peer)_?ip|ip_?addr(?:ess)?)/i;
+
+const EVENT_NAME_PATTERN = /^[a-zA-Z0-9._:-]{1,64}$/;
 
 const BEARER_OR_JWT_VALUE_PATTERN =
   /^(Bearer\s+.+|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})$/;
@@ -79,8 +81,8 @@ export class OgsTelemetryClient {
     if (!this.enabled) {
       return null;
     }
-    const cleanName = event.trim().slice(0, 64);
-    if (!cleanName) {
+    const cleanName = event.trim();
+    if (!EVENT_NAME_PATTERN.test(cleanName)) {
       return null;
     }
     const redactedProps = (props ? redactTelemetryValue(props) : {}) as Record<string, unknown>;
@@ -104,6 +106,22 @@ export class OgsTelemetryClient {
 
   peekQueue(): readonly OgsTelemetryEvent[] {
     return this.queue.slice();
+  }
+
+  takeBatch(maxCount = 50): OgsTelemetryEvent[] {
+    if (this.queue.length === 0) {
+      return [];
+    }
+    const cap = maxCount > 0 ? Math.min(maxCount, 50) : this.batchSize;
+    return this.queue.splice(0, cap);
+  }
+
+  requeueFront(events: readonly OgsTelemetryEvent[]): void {
+    for (let i = events.length - 1; i >= 0; i--) {
+      if (this.queue.length < this.maxQueueSize) {
+        this.queue.unshift(events[i]);
+      }
+    }
   }
 
   async flush(): Promise<readonly OgsTelemetryEvent[]> {

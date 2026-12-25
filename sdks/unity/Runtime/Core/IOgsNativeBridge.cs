@@ -69,6 +69,37 @@ namespace OgsStudio.Sdk
     }
 
     /// <summary>
+    /// Wave 7B Game Services bridge extension for Players, Cloud Saves, Catalog, LiveOps,
+    /// Mail, Leaderboards, Art/Fonts/i18n manifests, Analytics flush, and Public Flags.
+    /// Implemented natively on iOS (@_cdecl), Android (OgsUnityBridge), WebGL (IOgsAsyncNativeBridge),
+    /// and Unity Editor Play Mode (OgsEditorMockBridge).
+    /// </summary>
+    public interface IOgsGameServicesNativeBridge
+    {
+        string GetProfileJson(string requestJson);
+        string UpdateProfileJson(string requestJson);
+        string ListRolesJson(string requestJson);
+        string SavesListJson(string requestJson);
+        string SavesGetJson(string requestJson);
+        string SavesPutJson(string requestJson);
+        string SavesDeleteJson(string requestJson);
+        string CatalogListItemsJson(string requestJson);
+        string LiveOpsGetOffersJson(string requestJson);
+        string LiveOpsClaimCheckinJson(string requestJson);
+        string LiveOpsRedeemPromoJson(string requestJson);
+        string MailListJson(string requestJson);
+        string MailMarkReadJson(string requestJson);
+        string MailClaimJson(string requestJson);
+        string LeaderboardsSubmitJson(string requestJson);
+        string LeaderboardsGetJson(string requestJson);
+        string ArtGetActiveManifestJson(string requestJson);
+        string FontsGetLocaleFontJson(string requestJson);
+        string I18nLoadBundleJson(string requestJson);
+        string AnalyticsFlushJson(string requestJson);
+        string ConfigGetPublicFlagsJson(string requestJson);
+    }
+
+    /// <summary>
     /// Asynchronous bridge extension implemented by WebGL (and optional async host bridges)
     /// so browser Promises resolve via request-id SendMessage callbacks without blocking.
     /// </summary>
@@ -119,7 +150,28 @@ namespace OgsStudio.Sdk
             "revokeDevice",
             "signDeviceProof",
             "fetchCaptchaChallenge",
-            "trackEvent"
+            "trackEvent",
+            "getProfile",
+            "updateProfile",
+            "listRoles",
+            "savesList",
+            "savesGet",
+            "savesPut",
+            "savesDelete",
+            "catalogListItems",
+            "liveopsGetOffers",
+            "liveopsClaimCheckin",
+            "liveopsRedeemPromo",
+            "mailList",
+            "mailMarkRead",
+            "mailClaim",
+            "leaderboardsSubmit",
+            "leaderboardsGet",
+            "artGetActiveManifest",
+            "fontsGetLocaleFont",
+            "i18nLoadBundle",
+            "analyticsFlush",
+            "configGetPublicFlags"
         };
 
         private static readonly HashSet<string> ForbiddenReservedMethodNames = new HashSet<string>(StringComparer.Ordinal)
@@ -159,7 +211,7 @@ namespace OgsStudio.Sdk
     }
 
 #if UNITY_IOS && !UNITY_EDITOR
-    internal sealed class OgsIosNativeBridge : IOgsNativeBridge, IOgsSecurityNativeBridge
+    internal sealed class OgsIosNativeBridge : IOgsNativeBridge, IOgsSecurityNativeBridge, IOgsGameServicesNativeBridge
     {
         [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_initialize(string requestJson);
         [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_login_guest(string requestJson);
@@ -198,6 +250,27 @@ namespace OgsStudio.Sdk
         [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_sign_device_proof(string requestJson);
         [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_fetch_captcha_challenge(string requestJson);
         [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_track_event(string requestJson);
+        [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_get_profile(string requestJson);
+        [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_update_profile(string requestJson);
+        [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_list_roles(string requestJson);
+        [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_saves_list(string requestJson);
+        [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_saves_get(string requestJson);
+        [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_saves_put(string requestJson);
+        [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_saves_delete(string requestJson);
+        [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_catalog_list_items(string requestJson);
+        [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_liveops_get_offers(string requestJson);
+        [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_liveops_claim_checkin(string requestJson);
+        [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_liveops_redeem_promo(string requestJson);
+        [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_mail_list(string requestJson);
+        [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_mail_mark_read(string requestJson);
+        [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_mail_claim(string requestJson);
+        [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_leaderboards_submit(string requestJson);
+        [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_leaderboards_get(string requestJson);
+        [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_art_get_active_manifest(string requestJson);
+        [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_fonts_get_locale_font(string requestJson);
+        [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_i18n_load_bundle(string requestJson);
+        [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_analytics_flush(string requestJson);
+        [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_config_get_public_flags(string requestJson);
         [DllImport("__Internal")] private static extern void ogsdk_ios_free_string(IntPtr ptr);
 
         private static string ConsumeOwnedUtf8String(IntPtr ptr)
@@ -264,11 +337,32 @@ namespace OgsStudio.Sdk
         public string SignDeviceProofJson(string requestJson) => ConsumeOwnedUtf8String(ogsdk_ios_sign_device_proof(requestJson ?? "{}"));
         public string FetchCaptchaChallengeJson(string requestJson) => ConsumeOwnedUtf8String(ogsdk_ios_fetch_captcha_challenge(requestJson ?? "{}"));
         public string TrackEventJson(string requestJson) => ConsumeOwnedUtf8String(ogsdk_ios_track_event(requestJson ?? "{}"));
+        public string GetProfileJson(string requestJson) => ConsumeOwnedUtf8String(ogsdk_ios_get_profile(requestJson ?? "{}"));
+        public string UpdateProfileJson(string requestJson) => ConsumeOwnedUtf8String(ogsdk_ios_update_profile(requestJson ?? "{}"));
+        public string ListRolesJson(string requestJson) => ConsumeOwnedUtf8String(ogsdk_ios_list_roles(requestJson ?? "{}"));
+        public string SavesListJson(string requestJson) => ConsumeOwnedUtf8String(ogsdk_ios_saves_list(requestJson ?? "{}"));
+        public string SavesGetJson(string requestJson) => ConsumeOwnedUtf8String(ogsdk_ios_saves_get(requestJson ?? "{}"));
+        public string SavesPutJson(string requestJson) => ConsumeOwnedUtf8String(ogsdk_ios_saves_put(requestJson ?? "{}"));
+        public string SavesDeleteJson(string requestJson) => ConsumeOwnedUtf8String(ogsdk_ios_saves_delete(requestJson ?? "{}"));
+        public string CatalogListItemsJson(string requestJson) => ConsumeOwnedUtf8String(ogsdk_ios_catalog_list_items(requestJson ?? "{}"));
+        public string LiveOpsGetOffersJson(string requestJson) => ConsumeOwnedUtf8String(ogsdk_ios_liveops_get_offers(requestJson ?? "{}"));
+        public string LiveOpsClaimCheckinJson(string requestJson) => ConsumeOwnedUtf8String(ogsdk_ios_liveops_claim_checkin(requestJson ?? "{}"));
+        public string LiveOpsRedeemPromoJson(string requestJson) => ConsumeOwnedUtf8String(ogsdk_ios_liveops_redeem_promo(requestJson ?? "{}"));
+        public string MailListJson(string requestJson) => ConsumeOwnedUtf8String(ogsdk_ios_mail_list(requestJson ?? "{}"));
+        public string MailMarkReadJson(string requestJson) => ConsumeOwnedUtf8String(ogsdk_ios_mail_mark_read(requestJson ?? "{}"));
+        public string MailClaimJson(string requestJson) => ConsumeOwnedUtf8String(ogsdk_ios_mail_claim(requestJson ?? "{}"));
+        public string LeaderboardsSubmitJson(string requestJson) => ConsumeOwnedUtf8String(ogsdk_ios_leaderboards_submit(requestJson ?? "{}"));
+        public string LeaderboardsGetJson(string requestJson) => ConsumeOwnedUtf8String(ogsdk_ios_leaderboards_get(requestJson ?? "{}"));
+        public string ArtGetActiveManifestJson(string requestJson) => ConsumeOwnedUtf8String(ogsdk_ios_art_get_active_manifest(requestJson ?? "{}"));
+        public string FontsGetLocaleFontJson(string requestJson) => ConsumeOwnedUtf8String(ogsdk_ios_fonts_get_locale_font(requestJson ?? "{}"));
+        public string I18nLoadBundleJson(string requestJson) => ConsumeOwnedUtf8String(ogsdk_ios_i18n_load_bundle(requestJson ?? "{}"));
+        public string AnalyticsFlushJson(string requestJson) => ConsumeOwnedUtf8String(ogsdk_ios_analytics_flush(requestJson ?? "{}"));
+        public string ConfigGetPublicFlagsJson(string requestJson) => ConsumeOwnedUtf8String(ogsdk_ios_config_get_public_flags(requestJson ?? "{}"));
     }
 #endif
 
 #if UNITY_ANDROID && !UNITY_EDITOR
-    internal sealed class OgsAndroidNativeBridge : IOgsNativeBridge, IOgsSecurityNativeBridge
+    internal sealed class OgsAndroidNativeBridge : IOgsNativeBridge, IOgsSecurityNativeBridge, IOgsGameServicesNativeBridge
     {
         private const string BridgeClassName = "com.ogsstudio.sdk.OgsUnityBridge";
 
@@ -442,6 +536,27 @@ namespace OgsStudio.Sdk
         public string SignDeviceProofJson(string requestJson) => CallStatic("signDeviceProofJson", requestJson);
         public string FetchCaptchaChallengeJson(string requestJson) => CallStatic("fetchCaptchaChallengeJson", requestJson);
         public string TrackEventJson(string requestJson) => CallStatic("trackEventJson", requestJson);
+        public string GetProfileJson(string requestJson) => CallStatic("getProfileJson", requestJson);
+        public string UpdateProfileJson(string requestJson) => CallStatic("updateProfileJson", requestJson);
+        public string ListRolesJson(string requestJson) => CallStatic("listRolesJson", requestJson);
+        public string SavesListJson(string requestJson) => CallStatic("savesListJson", requestJson);
+        public string SavesGetJson(string requestJson) => CallStatic("savesGetJson", requestJson);
+        public string SavesPutJson(string requestJson) => CallStatic("savesPutJson", requestJson);
+        public string SavesDeleteJson(string requestJson) => CallStatic("savesDeleteJson", requestJson);
+        public string CatalogListItemsJson(string requestJson) => CallStatic("catalogListItemsJson", requestJson);
+        public string LiveOpsGetOffersJson(string requestJson) => CallStatic("liveopsGetOffersJson", requestJson);
+        public string LiveOpsClaimCheckinJson(string requestJson) => CallStatic("liveopsClaimCheckinJson", requestJson);
+        public string LiveOpsRedeemPromoJson(string requestJson) => CallStatic("liveopsRedeemPromoJson", requestJson);
+        public string MailListJson(string requestJson) => CallStatic("mailListJson", requestJson);
+        public string MailMarkReadJson(string requestJson) => CallStatic("mailMarkReadJson", requestJson);
+        public string MailClaimJson(string requestJson) => CallStatic("mailClaimJson", requestJson);
+        public string LeaderboardsSubmitJson(string requestJson) => CallStatic("leaderboardsSubmitJson", requestJson);
+        public string LeaderboardsGetJson(string requestJson) => CallStatic("leaderboardsGetJson", requestJson);
+        public string ArtGetActiveManifestJson(string requestJson) => CallStatic("artGetActiveManifestJson", requestJson);
+        public string FontsGetLocaleFontJson(string requestJson) => CallStatic("fontsGetLocaleFontJson", requestJson);
+        public string I18nLoadBundleJson(string requestJson) => CallStatic("i18nLoadBundleJson", requestJson);
+        public string AnalyticsFlushJson(string requestJson) => CallStatic("analyticsFlushJson", requestJson);
+        public string ConfigGetPublicFlagsJson(string requestJson) => CallStatic("configGetPublicFlagsJson", requestJson);
     }
 #endif
 
@@ -643,13 +758,19 @@ namespace OgsStudio.Sdk
     /// Deterministic Play Mode Editor mock bridge so Unity Editor sessions work smoothly
     /// without throwing PlatformNotSupportedException. Keeps all tokens strictly in memory.
     /// </summary>
-    public sealed class OgsEditorMockBridge : IOgsNativeBridge, IOgsSecurityNativeBridge
+    public sealed class OgsEditorMockBridge : IOgsNativeBridge, IOgsSecurityNativeBridge, IOgsGameServicesNativeBridge
     {
         private string _buildProfile = "STORE_SAFE";
         private string _appId = "editor_demo_app";
         private string _tenantId = "editor_demo_tenant";
         private int _tokenCounter = 0;
         private bool _applyBlocked = false;
+        private string _displayName = "Editor Hero";
+        private string _locale = "en";
+        private readonly Dictionary<string, (long rev, Dictionary<string, object> payload)> _saves =
+            new Dictionary<string, (long, Dictionary<string, object>)>(StringComparer.Ordinal);
+        private long _bestScore = 0;
+        private int _trackedCount = 0;
 
         private static string Ok(Dictionary<string, object> data)
         {
@@ -850,7 +971,389 @@ namespace OgsStudio.Sdk
                 ["risk_tier"] = "low"
             });
         }
-        public string TrackEventJson(string requestJson) => Ok(new Dictionary<string, object>(StringComparer.Ordinal) { ["tracked"] = true });
+        public string TrackEventJson(string requestJson)
+        {
+            Interlocked.Increment(ref _trackedCount);
+            return Ok(new Dictionary<string, object>(StringComparer.Ordinal) { ["tracked"] = true });
+        }
+
+        public string GetProfileJson(string requestJson) => Ok(new Dictionary<string, object>(StringComparer.Ordinal)
+        {
+            ["openid"] = "ogs_editor_player_001",
+            ["tenant_id"] = _tenantId,
+            ["app_id"] = _appId,
+            ["display_name"] = _displayName,
+            ["avatar_url"] = "https://cdn.your-domain.com/avatars/editor.png",
+            ["locale"] = _locale,
+            ["linked_providers"] = new List<object> { "GUEST" },
+            ["mfa_enabled"] = false,
+            ["roles"] = new List<object>(),
+            ["balances"] = new List<object>
+            {
+                new Dictionary<string, object>(StringComparer.Ordinal) { ["currency"] = "GEM", ["balance_dec"] = "100.00" }
+            }
+        });
+
+        public string UpdateProfileJson(string requestJson)
+        {
+            var req = OgsMiniJson.DeserializeObject(requestJson ?? "{}");
+            string name = OgsJsonHelpers.GetString(req, "display_name", "");
+            if (!string.IsNullOrEmpty(name)) _displayName = name;
+            string loc = OgsJsonHelpers.GetString(req, "locale", "");
+            if (!string.IsNullOrEmpty(loc)) _locale = loc;
+            return GetProfileJson("{}");
+        }
+
+        public string ListRolesJson(string requestJson) => Ok(new Dictionary<string, object>(StringComparer.Ordinal)
+        {
+            ["openid"] = "ogs_editor_player_001",
+            ["app_id"] = _appId,
+            ["roles"] = new List<object>()
+        });
+
+        public string SavesListJson(string requestJson)
+        {
+            var slots = new List<object>();
+            foreach (var kv in _saves)
+            {
+                slots.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["slot_key"] = kv.Key,
+                    ["revision"] = kv.Value.rev,
+                    ["payload_sha256"] = new string('b', 64),
+                    ["size_bytes"] = OgsMiniJson.Serialize(kv.Value.payload).Length,
+                    ["updated_at"] = "2026-12-25T10:00:00Z"
+                });
+            }
+            return Ok(new Dictionary<string, object>(StringComparer.Ordinal) { ["slots"] = slots });
+        }
+
+        public string SavesGetJson(string requestJson)
+        {
+            var req = OgsMiniJson.DeserializeObject(requestJson ?? "{}");
+            string slotKey = OgsJsonHelpers.GetString(req, "slot_key", "main");
+            if (!_saves.TryGetValue(slotKey, out var entry))
+            {
+                return OgsMiniJson.Serialize(new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["ok"] = false,
+                    ["error"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["code"] = "NOT_FOUND",
+                        ["message"] = "save slot not found",
+                        ["http_status"] = 404
+                    }
+                });
+            }
+            string entryJson = OgsMiniJson.Serialize(entry.payload);
+            return Ok(new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["slot_key"] = slotKey,
+                ["revision"] = entry.rev,
+                ["payload"] = entry.payload,
+                ["payload_json"] = entryJson,
+                ["payload_sha256"] = new string('b', 64),
+                ["size_bytes"] = entryJson.Length,
+                ["updated_at"] = "2026-12-25T10:00:00Z"
+            });
+        }
+
+        public string SavesPutJson(string requestJson)
+        {
+            var req = OgsMiniJson.DeserializeObject(requestJson ?? "{}");
+            string slotKey = OgsJsonHelpers.GetString(req, "slot_key", "main");
+            string payloadJson = OgsJsonHelpers.GetString(req, "payload_json", "");
+            Dictionary<string, object> payload;
+            if (!string.IsNullOrEmpty(payloadJson))
+            {
+                payload = OgsMiniJson.DeserializeObject(payloadJson) ?? new Dictionary<string, object>(StringComparer.Ordinal);
+            }
+            else
+            {
+                payload = OgsJsonHelpers.GetObject(req, "payload") ?? new Dictionary<string, object>(StringComparer.Ordinal);
+                payloadJson = OgsMiniJson.Serialize(payload);
+            }
+            bool hasExp = req.ContainsKey("expected_revision") && req["expected_revision"] != null;
+            long expRev = hasExp ? OgsJsonHelpers.GetLong(req, "expected_revision", 0) : 0;
+            if (_saves.TryGetValue(slotKey, out var existing) && (!hasExp || expRev != existing.rev))
+            {
+                string existingJson = OgsMiniJson.Serialize(existing.payload);
+                return OgsMiniJson.Serialize(new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["ok"] = false,
+                    ["error"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["code"] = "SAVE_REVISION_CONFLICT",
+                        ["message"] = "expected_revision mismatch",
+                        ["http_status"] = 409,
+                        ["current"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            ["slot_key"] = slotKey,
+                            ["revision"] = existing.rev,
+                            ["payload"] = existing.payload,
+                            ["payload_json"] = existingJson,
+                            ["payload_sha256"] = new string('b', 64),
+                            ["size_bytes"] = existingJson.Length,
+                            ["updated_at"] = "2026-12-25T10:00:00Z"
+                        }
+                    }
+                });
+            }
+            long nextRev = _saves.TryGetValue(slotKey, out var cur) ? cur.rev + 1 : 1;
+            _saves[slotKey] = (nextRev, payload);
+            return Ok(new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["slot_key"] = slotKey,
+                ["revision"] = nextRev,
+                ["payload"] = payload,
+                ["payload_json"] = payloadJson,
+                ["payload_sha256"] = new string('b', 64),
+                ["size_bytes"] = payloadJson.Length,
+                ["updated_at"] = "2026-12-25T10:00:00Z"
+            });
+        }
+
+        public string SavesDeleteJson(string requestJson)
+        {
+            var req = OgsMiniJson.DeserializeObject(requestJson ?? "{}");
+            string slotKey = OgsJsonHelpers.GetString(req, "slot_key", "main");
+            _saves.Remove(slotKey);
+            return Ok(new Dictionary<string, object>(StringComparer.Ordinal) { ["deleted"] = true });
+        }
+
+        public string CatalogListItemsJson(string requestJson)
+        {
+            var req = OgsMiniJson.DeserializeObject(requestJson ?? "{}");
+            string bp = string.Equals(_buildProfile, "STORE_SAFE", StringComparison.Ordinal)
+                ? "STORE_SAFE"
+                : OgsJsonHelpers.GetString(req, "build_profile", _buildProfile);
+            return Ok(new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["build_profile"] = bp,
+                ["locale"] = OgsJsonHelpers.GetString(req, "locale", _locale),
+                ["items"] = new List<object>
+                {
+                    new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["offer_id"] = "starter_pack",
+                        ["sku_id"] = "gem_100",
+                        ["title"] = "Starter Pack",
+                        ["currency"] = "USD",
+                        ["price_dec"] = "0.99",
+                        ["tags"] = new List<object> { "featured" },
+                        ["rewards"] = new List<object>
+                        {
+                            new Dictionary<string, object>(StringComparer.Ordinal) { ["type"] = "CURRENCY", ["currency"] = "GEM", ["amount_dec"] = "100" }
+                        },
+                        ["max_per_user"] = 1,
+                        ["store_safe"] = true
+                    }
+                }
+            });
+        }
+
+        public string LiveOpsGetOffersJson(string requestJson) => Ok(new Dictionary<string, object>(StringComparer.Ordinal)
+        {
+            ["build_profile"] = _buildProfile,
+            ["locale"] = _locale,
+            ["offers"] = new List<object>(),
+            ["checkin"] = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["cycle_key"] = "2026-12",
+                ["days"] = new List<object>
+                {
+                    new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["day"] = 1,
+                        ["rewards"] = new List<object>
+                        {
+                            new Dictionary<string, object>(StringComparer.Ordinal) { ["type"] = "CURRENCY", ["currency"] = "GOLD", ["amount_dec"] = "100" }
+                        }
+                    }
+                },
+                ["claimed_days"] = new List<object>(),
+                ["current_streak"] = 0,
+                ["can_claim_today"] = true,
+                ["next_day"] = 1
+            }
+        });
+
+        public string LiveOpsClaimCheckinJson(string requestJson)
+        {
+            var req = OgsMiniJson.DeserializeObject(requestJson ?? "{}");
+            return Ok(new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["cycle_key"] = OgsJsonHelpers.GetString(req, "cycle_key", "2026-12"),
+                ["day"] = OgsJsonHelpers.GetInt(req, "day", 1),
+                ["streak_count"] = 1,
+                ["rewards"] = new List<object>
+                {
+                    new Dictionary<string, object>(StringComparer.Ordinal) { ["type"] = "CURRENCY", ["currency"] = "GOLD", ["amount_dec"] = "100" }
+                },
+                ["ledger_tx_id"] = "tx_editor_chk_1",
+                ["claimed_at"] = "2026-12-25T10:01:00Z"
+            });
+        }
+
+        public string LiveOpsRedeemPromoJson(string requestJson) => Ok(new Dictionary<string, object>(StringComparer.Ordinal)
+        {
+            ["redemption_id"] = "red_editor_1",
+            ["code_prefix"] = "EDIT",
+            ["rewards"] = new List<object>
+            {
+                new Dictionary<string, object>(StringComparer.Ordinal) { ["type"] = "ITEM", ["item_id"] = "badge_editor", ["quantity"] = 1 }
+            },
+            ["redeemed_at"] = "2026-12-25T10:02:00Z"
+        });
+
+        public string MailListJson(string requestJson) => Ok(new Dictionary<string, object>(StringComparer.Ordinal)
+        {
+            ["items"] = new List<object>
+            {
+                new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["mail_id"] = "mail_editor_1",
+                    ["tenant_id"] = _tenantId,
+                    ["app_id"] = _appId,
+                    ["openid"] = "ogs_editor_player_001",
+                    ["title"] = "Welcome",
+                    ["body"] = "Editor inbox gift",
+                    ["attachments"] = new List<object>
+                    {
+                        new Dictionary<string, object>(StringComparer.Ordinal) { ["type"] = "CURRENCY", ["currency"] = "GEM", ["amount_dec"] = "50" }
+                    },
+                    ["created_at"] = "2026-12-25T09:00:00Z"
+                }
+            }
+        });
+
+        public string MailMarkReadJson(string requestJson)
+        {
+            var req = OgsMiniJson.DeserializeObject(requestJson ?? "{}");
+            return Ok(new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["mail_id"] = OgsJsonHelpers.GetString(req, "mail_id", "mail_editor_1"),
+                ["tenant_id"] = _tenantId,
+                ["app_id"] = _appId,
+                ["openid"] = "ogs_editor_player_001",
+                ["title"] = "Welcome",
+                ["body"] = "Editor inbox gift",
+                ["attachments"] = new List<object>(),
+                ["read_at"] = "2026-12-25T10:03:00Z",
+                ["created_at"] = "2026-12-25T09:00:00Z"
+            });
+        }
+
+        public string MailClaimJson(string requestJson)
+        {
+            var req = OgsMiniJson.DeserializeObject(requestJson ?? "{}");
+            return Ok(new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["mail_id"] = OgsJsonHelpers.GetString(req, "mail_id", "mail_editor_1"),
+                ["claimed_at"] = "2026-12-25T10:04:00Z",
+                ["rewards"] = new List<object>
+                {
+                    new Dictionary<string, object>(StringComparer.Ordinal) { ["type"] = "CURRENCY", ["currency"] = "GEM", ["amount_dec"] = "50" }
+                },
+                ["ledger_tx_id"] = "tx_editor_mail_1"
+            });
+        }
+
+        public string LeaderboardsSubmitJson(string requestJson)
+        {
+            var req = OgsMiniJson.DeserializeObject(requestJson ?? "{}");
+            long score = OgsJsonHelpers.GetLong(req, "score", 0);
+            bool improved = score > _bestScore;
+            if (improved) _bestScore = score;
+            return Ok(new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["board_key"] = OgsJsonHelpers.GetString(req, "board_key", "weekly"),
+                ["season_id"] = OgsJsonHelpers.GetString(req, "season_id", "S1"),
+                ["accepted"] = true,
+                ["best_score"] = _bestScore,
+                ["improved"] = improved,
+                ["rank"] = 1
+            });
+        }
+
+        public string LeaderboardsGetJson(string requestJson)
+        {
+            var req = OgsMiniJson.DeserializeObject(requestJson ?? "{}");
+            return Ok(new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["board_key"] = OgsJsonHelpers.GetString(req, "board_key", "weekly"),
+                ["season_id"] = OgsJsonHelpers.GetString(req, "season", "S1"),
+                ["entries"] = new List<object>
+                {
+                    new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["rank"] = 1,
+                        ["openid"] = "ogs_editor_player_001",
+                        ["display_name"] = _displayName,
+                        ["score"] = _bestScore,
+                        ["duration_sec"] = 60,
+                        ["submitted_at"] = "2026-12-25T10:05:00Z"
+                    }
+                },
+                ["me"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["rank"] = 1,
+                    ["score"] = _bestScore,
+                    ["total_players"] = 1
+                }
+            });
+        }
+
+        public string ArtGetActiveManifestJson(string requestJson) => Ok(new Dictionary<string, object>(StringComparer.Ordinal)
+        {
+            ["art"] = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["hero"] = "https://cdn.your-domain.com/art/hero.webp?v=12345678"
+            },
+            ["config_hash"] = "0123456789abcdef0123456789abcdef",
+            ["etag"] = "\"art-editor-1\"",
+            ["locale"] = _locale,
+            ["not_modified"] = false
+        });
+
+        public string FontsGetLocaleFontJson(string requestJson) => Ok(new Dictionary<string, object>(StringComparer.Ordinal)
+        {
+            ["fonts"] = new List<object>
+            {
+                new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["family"] = "BeVietnamPro",
+                    ["url"] = "https://cdn.your-domain.com/fonts/bvp.woff2?v=12345678",
+                    ["sha256"] = new string('a', 64)
+                }
+            },
+            ["manifest_url"] = "https://cdn.your-domain.com/fonts.json",
+            ["config_hash"] = "0123456789abcdef0123456789abcdef",
+            ["etag"] = "\"fonts-editor-1\"",
+            ["locale"] = _locale,
+            ["not_modified"] = false
+        });
+
+        public string I18nLoadBundleJson(string requestJson) => Ok(new Dictionary<string, object>(StringComparer.Ordinal)
+        {
+            ["i18n"] = new Dictionary<string, object>(StringComparer.Ordinal) { ["play_now"] = "Play Now" },
+            ["manifest_url"] = "https://cdn.your-domain.com/i18n/en.json",
+            ["config_hash"] = "0123456789abcdef0123456789abcdef",
+            ["etag"] = "\"i18n-editor-1\"",
+            ["locale"] = _locale,
+            ["not_modified"] = false
+        });
+
+        public string AnalyticsFlushJson(string requestJson)
+        {
+            int count = Interlocked.Exchange(ref _trackedCount, 0);
+            return Ok(new Dictionary<string, object>(StringComparer.Ordinal) { ["accepted"] = count });
+        }
+
+        public string ConfigGetPublicFlagsJson(string requestJson) => Ok(new Dictionary<string, object>(StringComparer.Ordinal)
+        {
+            ["flags"] = new Dictionary<string, object>(StringComparer.Ordinal) { ["editor_mock"] = true }
+        });
     }
 
     public static class OgsNativeBridgeFactory

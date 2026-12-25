@@ -409,3 +409,294 @@ test("Round 2 Finding #4: Unity OgsWebGLBridge.jslib + built dist/umd/ogsdk-web.
     "async otaMarkReady MUST return confirmed: false after watchdog rollback",
   );
 });
+
+test("Wave 7B: Unity OgsWebGLBridge.jslib + dist/umd/ogsdk-store-safe.min.js Game Services E2E", async () => {
+  const umdPath = resolve(WEB_ROOT, "dist/umd/ogsdk-store-safe.min.js");
+  if (!existsSync(umdPath)) {
+    execFileSync(process.execPath, [resolve(WEB_ROOT, "scripts/build.mjs")], {
+      cwd: WEB_ROOT,
+      stdio: "pipe",
+    });
+  }
+  const umdCode = readFileSync(umdPath, "utf-8");
+  const jslibCode = readFileSync(
+    resolve(REPO_ROOT, "sdks/unity/Runtime/Core/Plugins/WebGL/OgsWebGLBridge.jslib"),
+    "utf-8",
+  );
+
+    let lastRawPutBody = "";
+    const mockFetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    const method = (init?.method ?? "GET").toUpperCase();
+    const okJson = (status: number, body: unknown) =>
+      new Response(JSON.stringify(body), {
+        status,
+        headers: { "Content-Type": "application/json" },
+      });
+
+    if (url.endsWith("/v1/auth/guest")) {
+      return okJson(200, {
+        access_token: "at_webgl_gs",
+        refresh_token: "rt_webgl_gs_1234567890",
+        token_type: "Bearer",
+        expires_in: 900,
+        openid: "ogs_webgl_gs_1",
+      });
+    }
+    if (url.endsWith("/v1/player/profile")) {
+      return okJson(200, {
+        openid: "ogs_webgl_gs_1",
+        tenant_id: "tnt_webgl",
+        app_id: "app_webgl",
+        display_name: "WebGL Hero",
+        avatar_url: "",
+        locale: "en",
+        linked_providers: ["GUEST"],
+        mfa_enabled: false,
+        roles: [],
+        balances: [{ currency: "GEM", balance_dec: "50" }],
+      });
+    }
+    if (url.endsWith("/v1/saves/big_int") && method === "PUT") {
+      lastRawPutBody = typeof init?.body === "string" ? init.body : "";
+      return new Response(
+        `{"slot_key":"big_int","revision":1,"payload":{"big":9007199254740993},"payload_sha256":"${"d".repeat(64)}","size_bytes":25,"updated_at":"2026-12-25T10:00:00Z"}`,
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url.endsWith("/v1/saves/big_int") && method === "GET") {
+      return new Response(
+        `{"slot_key":"big_int","revision":1,"payload":{"big":9007199254740993},"payload_sha256":"${"d".repeat(64)}","size_bytes":25,"updated_at":"2026-12-25T10:00:00Z"}`,
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url.endsWith("/v1/saves/dollar_meta") && method === "PUT") {
+      lastRawPutBody = typeof init?.body === "string" ? init.body : "";
+      const rawDollarPayload = `{"note":"price $' and $\` and $$ and $&","big":9007199254740993}`;
+      if (lastRawPutBody.includes('"expected_revision":1')) {
+        return new Response(
+          `{"code":"SAVE_REVISION_CONFLICT","message":"stale","current":{"slot_key":"dollar_meta","revision":4,"payload":${rawDollarPayload},"payload_sha256":"${"e".repeat(64)}","size_bytes":62,"updated_at":"2026-12-25T10:00:00Z"}}`,
+          { status: 409, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(
+        `{"slot_key":"dollar_meta","revision":4,"payload":${rawDollarPayload},"payload_sha256":"${"e".repeat(64)}","size_bytes":62,"updated_at":"2026-12-25T10:00:00Z"}`,
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url.endsWith("/v1/saves/dollar_meta") && method === "GET") {
+      const rawDollarPayload = `{"note":"price $' and $\` and $$ and $&","big":9007199254740993}`;
+      return new Response(
+        `{"slot_key":"dollar_meta","revision":4,"payload":${rawDollarPayload},"payload_sha256":"${"e".repeat(64)}","size_bytes":62,"updated_at":"2026-12-25T10:00:00Z"}`,
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url.endsWith("/v1/saves/main") && method === "PUT") {
+      return okJson(409, {
+        code: "SAVE_REVISION_CONFLICT",
+        message: "revision mismatch",
+        current: {
+          slot_key: "main",
+          revision: 3,
+          payload: { stage: 9 },
+          payload_sha256: "c".repeat(64),
+          size_bytes: 11,
+          updated_at: "2026-12-25T10:00:00Z",
+        },
+      });
+    }
+    if (url.includes("/v1/catalog/items")) {
+      return okJson(200, {
+        build_profile: "STORE_SAFE",
+        locale: "en",
+        items: [],
+      });
+    }
+    if (url.endsWith("/v1/analytics/events")) {
+      return okJson(202, { accepted: 1 });
+    }
+    return okJson(404, { code: "NOT_FOUND", message: url });
+  };
+
+  const heapStrings = new Map<number, string>();
+  let nextPtr = 1024;
+  const pendingCallbacks = new Map<string, { resolve: (res: { env: Record<string, unknown>; raw: string }) => void }>();
+  const libraryTarget: Record<string, unknown> = {};
+  const sandbox: Record<string, unknown> = {
+    console,
+    URL,
+    TextEncoder,
+    TextDecoder,
+    AbortController,
+    Headers,
+    Response,
+    ReadableStream,
+    setTimeout,
+    clearTimeout,
+    Date,
+    BigInt,
+    Uint8Array,
+    Uint32Array,
+    Int16Array,
+    DataView,
+    Map,
+    Set,
+    WeakMap,
+    Promise,
+    Error,
+    Object,
+    Array,
+    Number,
+    String,
+    Boolean,
+    Math,
+    RegExp,
+    JSON,
+    fetch: mockFetch,
+    LibraryManager: { library: libraryTarget },
+    mergeInto: (lib: Record<string, unknown>, funcs: Record<string, unknown>) => {
+      for (const k of Object.keys(funcs)) lib[k] = funcs[k];
+    },
+    lengthBytesUTF8: (s: string) => Buffer.byteLength(s, "utf-8"),
+    _malloc: () => nextPtr++,
+    stringToUTF8: (str: string, ptr: number) => heapStrings.set(ptr, str),
+    UTF8ToString: (ptr: number) => heapStrings.get(ptr) ?? "",
+    SendMessage: (_go: string, _method: string, payloadJson: string) => {
+      const env = JSON.parse(payloadJson) as Record<string, unknown>;
+      const reqId = String(env.request_id ?? "");
+      const waiter = pendingCallbacks.get(reqId);
+      if (waiter) {
+        pendingCallbacks.delete(reqId);
+        waiter.resolve({ env, raw: payloadJson });
+      }
+    },
+  };
+  sandbox.globalThis = sandbox;
+  sandbox.window = sandbox;
+
+  vm.runInNewContext(umdCode, sandbox, { filename: "ogsdk-store-safe.min.js" });
+  vm.runInNewContext(jslibCode, sandbox, { filename: "OgsWebGLBridge.jslib" });
+  for (const key of Object.keys(libraryTarget)) {
+    if (key.endsWith("__deps")) continue;
+    sandbox[key.startsWith("$") ? key.slice(1) : key] = libraryTarget[key];
+  }
+
+  const allocInput = (str: string): number => {
+    const ptr = nextPtr++;
+    heapStrings.set(ptr, str);
+    return ptr;
+  };
+  const readOutput = (ptr: number): Record<string, unknown> =>
+    JSON.parse(heapStrings.get(ptr) ?? "{}") as Record<string, unknown>;
+
+  let seq = 0;
+  const invokeAsyncRaw = (method: string, payloadJsonStr: string): Promise<{ env: Record<string, unknown>; raw: string }> =>
+    new Promise((resolvePromise) => {
+      const reqId = `gs_req_${++seq}`;
+      pendingCallbacks.set(reqId, { resolve: resolvePromise });
+      (sandbox.OgsWebGL_InvokeAsync as (...args: number[]) => void)(
+        allocInput(reqId),
+        allocInput(method),
+        allocInput(payloadJsonStr),
+        allocInput("__OGSDK_WebGL_Bridge__"),
+        allocInput("OnOgsWebGLCallback"),
+      );
+    });
+  const invokeAsync = async (method: string, payload: Record<string, unknown>): Promise<Record<string, unknown>> =>
+    (await invokeAsyncRaw(method, JSON.stringify(payload))).env;
+
+  const initRes = readOutput(
+    (sandbox.OgsWebGL_Init as (ptr: number) => number)(
+      allocInput(
+        JSON.stringify({
+          base_url: "https://ogs.your-domain.com",
+          app_id: "app_webgl",
+          tenant_id: "tnt_webgl",
+          version: "1.2.0",
+          build_profile: "STORE_SAFE",
+        }),
+      ),
+    ),
+  );
+  assert.equal(initRes.ok, true);
+
+  const loginRes = await invokeAsync("loginGuest", { device_id_hash: "webgl_gs_device_hash_001" });
+  assert.equal(loginRes.ok, true);
+
+  const profRes = await invokeAsync("getProfile", {});
+  assert.equal(profRes.ok, true);
+  assert.equal((profRes.data as Record<string, unknown>).display_name, "WebGL Hero");
+
+  // 409 SAVE_REVISION_CONFLICT preserves current slot across .jslib boundary!
+  const conflictRes = await invokeAsync("savesPut", {
+    slot_key: "main",
+    payload: { stage: 10 },
+    expected_revision: 1,
+  });
+  assert.equal(conflictRes.ok, false);
+  const conflictErr = conflictRes.error as Record<string, unknown>;
+  assert.equal(conflictErr.code, "SAVE_REVISION_CONFLICT");
+  assert.equal((conflictErr.current as Record<string, unknown>).revision, 3);
+
+  // Wave 7B Fix R1 (Sev-2 #4): Preserve integers > 2^53 byte-for-byte across Unity WebGL .jslib!
+  const bigPutRes = await invokeAsyncRaw(
+    "savesPut",
+    JSON.stringify({ slot_key: "big_int", payload_json: '{"big":9007199254740993}' }),
+  );
+  assert.equal(bigPutRes.env.ok, true);
+  assert.ok(lastRawPutBody.includes("9007199254740993"), `WebGL PUT lost >2^53 precision: ${lastRawPutBody}`);
+  assert.ok(bigPutRes.raw.includes("9007199254740993"), `WebGL PUT callback lost >2^53 precision: ${bigPutRes.raw}`);
+  assert.equal((bigPutRes.env.data as Record<string, unknown>).payload_json, '{"big":9007199254740993}');
+
+  // Also verify inline raw JSON payload object preserves >2^53
+  lastRawPutBody = "";
+  const bigInlinePut = await invokeAsyncRaw(
+    "savesPut",
+    '{"slot_key":"big_int","payload":{"big":9007199254740993}}',
+  );
+  assert.equal(bigInlinePut.env.ok, true);
+  assert.ok(lastRawPutBody.includes("9007199254740993"), `WebGL inline PUT lost >2^53 precision: ${lastRawPutBody}`);
+
+  const bigGetRes = await invokeAsyncRaw("savesGet", JSON.stringify({ slot_key: "big_int" }));
+  assert.equal(bigGetRes.env.ok, true);
+  assert.ok(bigGetRes.raw.includes("9007199254740993"), `WebGL GET callback lost >2^53 precision: ${bigGetRes.raw}`);
+  assert.equal((bigGetRes.env.data as Record<string, unknown>).payload_json, '{"big":9007199254740993}');
+
+  // Wave 7B Fix R2 (Sev-2 A): JS String.replace $' / $` / $$ / $& metacharacters MUST NOT corrupt JSON on PUT, GET, or 409!
+  const dollarRaw = `{"note":"price $' and $\` and $$ and $&","big":9007199254740993}`;
+  const dollarPut = await invokeAsyncRaw(
+    "savesPut",
+    JSON.stringify({ slot_key: "dollar_meta", payload_json: dollarRaw }),
+  );
+  assert.equal(dollarPut.env.ok, true);
+  assert.ok(dollarPut.raw.includes(dollarRaw), `PUT callback corrupted $ metacharacters: ${dollarPut.raw}`);
+  assert.equal(
+    ((dollarPut.env.data as Record<string, unknown>).payload as Record<string, unknown>).note,
+    "price $' and $` and $$ and $&",
+  );
+  assert.equal((dollarPut.env.data as Record<string, unknown>).payload_json, dollarRaw);
+
+  const dollarGet = await invokeAsyncRaw("savesGet", JSON.stringify({ slot_key: "dollar_meta" }));
+  assert.equal(dollarGet.env.ok, true);
+  assert.ok(dollarGet.raw.includes(dollarRaw), `GET callback corrupted $ metacharacters: ${dollarGet.raw}`);
+  assert.equal(
+    ((dollarGet.env.data as Record<string, unknown>).payload as Record<string, unknown>).note,
+    "price $' and $` and $$ and $&",
+  );
+
+  const dollar409 = await invokeAsyncRaw(
+    "savesPut",
+    JSON.stringify({ slot_key: "dollar_meta", payload_json: dollarRaw, expected_revision: 1 }),
+  );
+  assert.equal(dollar409.env.ok, false);
+  assert.ok(dollar409.raw.includes(dollarRaw), `409 callback corrupted $ metacharacters: ${dollar409.raw}`);
+  const dollar409Current = (dollar409.env.error as Record<string, unknown>).current as Record<string, unknown>;
+  assert.equal((dollar409Current.payload as Record<string, unknown>).note, "price $' and $` and $$ and $&");
+  assert.equal(dollar409Current.payload_json, dollarRaw);
+
+  // Analytics track -> flush via .jslib
+  assert.equal((await invokeAsync("trackEvent", { event: "webgl_ping", props: { ok: true } })).ok, true);
+  const flushRes = await invokeAsync("analyticsFlush", {});
+  assert.equal(flushRes.ok, true);
+  assert.equal((flushRes.data as Record<string, unknown>).accepted, 1);
+});

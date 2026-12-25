@@ -57,6 +57,7 @@ public struct OgsInitConfig: Sendable {
     public let configCacheStore: OGSConfigCacheStore?
     public let uptimeProvider: (@Sendable () -> TimeInterval)?
     public let trustedDeviceCrypto: OGSTrustedDeviceCrypto?
+    @objc public let gameSlug: String
 
     public init(
         baseUrl: String,
@@ -78,7 +79,8 @@ public struct OgsInitConfig: Sendable {
         maxSafeRetries: Int = 2,
         configCacheStore: OGSConfigCacheStore? = nil,
         uptimeProvider: (@Sendable () -> TimeInterval)? = nil,
-        trustedDeviceCrypto: OGSTrustedDeviceCrypto? = nil
+        trustedDeviceCrypto: OGSTrustedDeviceCrypto? = nil,
+        gameSlug: String = ""
     ) {
         self.baseUrl = baseUrl
         self.appId = appId
@@ -100,6 +102,7 @@ public struct OgsInitConfig: Sendable {
         self.configCacheStore = configCacheStore
         self.uptimeProvider = uptimeProvider
         self.trustedDeviceCrypto = trustedDeviceCrypto
+        self.gameSlug = gameSlug
         super.init()
     }
 
@@ -359,6 +362,32 @@ public struct OGSApiErrorPayload: Sendable, Equatable {
     }
 }
 
+public struct OGSSaveRevisionConflictError: Sendable, Equatable, Codable {
+    public let code: String
+    public let message: String
+    public let current: OGSCloudSaveSlot?
+    public let requestId: String?
+
+    enum CodingKeys: String, CodingKey {
+        case code
+        case message
+        case current
+        case requestId = "request_id"
+    }
+
+    public init(
+        code: String = "SAVE_REVISION_CONFLICT",
+        message: String = "Cloud save expected_revision does not match current server revision.",
+        current: OGSCloudSaveSlot? = nil,
+        requestId: String? = nil
+    ) {
+        self.code = code
+        self.message = message
+        self.current = current
+        self.requestId = requestId
+    }
+}
+
 public enum OGSSdkError: Error, Sendable, Equatable, LocalizedError {
     case validation(String)
     case policyDenied(String)
@@ -366,6 +395,7 @@ public enum OGSSdkError: Error, Sendable, Equatable, LocalizedError {
     case api(OGSApiErrorPayload)
     case stepUpRequired(OGSStepUpChallenge)
     case captchaRequired(OGSCaptchaChallengeError)
+    case saveRevisionConflict(OGSSaveRevisionConflictError)
 
     public var errorCode: String {
         switch self {
@@ -382,6 +412,7 @@ public enum OGSSdkError: Error, Sendable, Equatable, LocalizedError {
         case .api(let payload): return payload.code
         case .stepUpRequired(let ch): return ch.code
         case .captchaRequired(let ch): return ch.code
+        case .saveRevisionConflict(let conflict): return conflict.code
         }
     }
 
@@ -393,6 +424,7 @@ public enum OGSSdkError: Error, Sendable, Equatable, LocalizedError {
         case .api(let payload): return payload.message
         case .stepUpRequired(let ch): return ch.message
         case .captchaRequired(let ch): return ch.message
+        case .saveRevisionConflict(let conflict): return conflict.message
         }
     }
 
@@ -415,6 +447,11 @@ public enum OGSSdkError: Error, Sendable, Equatable, LocalizedError {
             userInfo["http_status"] = 403
             userInfo["provider"] = ch.provider
             userInfo["risk_tier"] = ch.riskTier
+        } else if case .saveRevisionConflict(let conflict) = self {
+            userInfo["http_status"] = 409
+            if let reqId = conflict.requestId {
+                userInfo["request_id"] = reqId
+            }
         }
         let codeInt: Int
         switch self {
@@ -424,6 +461,7 @@ public enum OGSSdkError: Error, Sendable, Equatable, LocalizedError {
         case .api(let payload): codeInt = payload.httpStatus
         case .stepUpRequired: codeInt = 428
         case .captchaRequired: codeInt = 403
+        case .saveRevisionConflict: codeInt = 409
         }
         return NSError(domain: "com.ogsstudio.sdk", code: codeInt, userInfo: userInfo)
     }

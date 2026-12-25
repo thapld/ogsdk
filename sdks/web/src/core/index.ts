@@ -9,4 +9,5 @@ export * from "./session.ts";
 export * from "./security.ts";
 export * from "./telemetry.ts";
 export * from "./http.ts";
+export * from "./gameservices.ts";
 export * from "./client.ts";

@@ -18,10 +18,12 @@ export interface HttpTransportConfig {
 }
 
 export interface RequestOptions {
-  readonly method: "GET" | "POST" | "DELETE";
+  readonly method: "GET" | "POST" | "PUT" | "DELETE";
   readonly path: string;
   readonly query?: Readonly<Record<string, string | undefined>>;
   readonly body?: unknown;
+  /** Optional raw JSON body string sent verbatim without JSON.stringify (preserves integers > 2^53). */
+  readonly rawBody?: string;
   readonly auth?: boolean;
   readonly includeAppKey?: boolean;
   readonly idempotencyKey?: string;
@@ -89,6 +91,13 @@ export class OgsHttpTransport {
   }
 
   async requestJson<T>(options: RequestOptions): Promise<T> {
+    const res = await this.requestJsonWithRawText<T>(options);
+    return res.data;
+  }
+
+  async requestJsonWithRawText<T>(
+    options: RequestOptions,
+  ): Promise<{ readonly data: T; readonly rawText: string }> {
     if (options.auth && !options.skipAutoRefresh && this.ensureFreshSession) {
       await this.ensureFreshSession();
     }
@@ -100,18 +109,25 @@ export class OgsHttpTransport {
         !OgsHttpTransport.isNonReplayAuthPath(options.path),
     );
 
-    const runOnce = async (): Promise<T> => {
+    const runOnce = async (): Promise<{ readonly data: T; readonly rawText: string }> => {
       const url = this.buildUrl(options.path, options.query);
       const headers = this.buildHeaders(options);
       const init: RequestInit = {
         method: options.method,
         headers,
-        body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+        body:
+          options.rawBody !== undefined
+            ? options.rawBody
+            : options.body !== undefined
+              ? JSON.stringify(options.body)
+              : undefined,
         ...(options.includeCredentials || this.useCookieRefresh
           ? { credentials: "include" as RequestCredentials }
           : {}),
       };
-      return this.executeWithTimeout(url, init, (response) => this.handleJsonResponse<T>(response));
+      return this.executeWithTimeout(url, init, (response) =>
+        this.handleJsonResponseWithRawText<T>(response),
+      );
     };
 
     const canRetryTransient = this.isTransientRetryAllowed(options);
@@ -189,7 +205,12 @@ export class OgsHttpTransport {
       {
         method: options.method,
         headers,
-        body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+        body:
+          options.rawBody !== undefined
+            ? options.rawBody
+            : options.body !== undefined
+              ? JSON.stringify(options.body)
+              : undefined,
         ...(options.includeCredentials || this.useCookieRefresh
           ? { credentials: "include" as RequestCredentials }
           : {}),
@@ -210,7 +231,7 @@ export class OgsHttpTransport {
             response.headers.get("x-request-id") ??
             response.headers.get("X-Request-Id") ??
             undefined;
-          throw parseApiError(response.status, parsed, requestId);
+          throw parseApiError(response.status, parsed, requestId, text);
         }
         return {
           status: response.status,
@@ -240,55 +261,85 @@ export class OgsHttpTransport {
       extraHeaders,
     });
 
-    const maxAttempts = this.maxSafeRetries + 1;
-    for (let attempt = 0; attempt < maxAttempts; attempt++) {
-      try {
-        return await this.executeWithTimeout(
-          url,
-          {
-            method: "GET",
-            headers,
-            ...(options.includeCredentials || this.useCookieRefresh
-              ? { credentials: "include" as RequestCredentials }
-              : {}),
-          },
-          async (response) => {
-            this.captureServerTime(response);
-            if (response.status === 304) {
-              if (!cached) {
-                throw parseApiError(304, {
-                  code: "OGS_CACHE_MISS_304",
-                  message: "Received HTTP 304 Not Modified without a cached snapshot.",
-                });
+    const sendCachedAttempt = async (
+      reqHeaders: Record<string, string>,
+      allowCold304Recovery: boolean,
+    ): Promise<CachedResult<T>> => {
+      const outcome = await this.executeWithTimeout<
+        { readonly retryWithoutEtag: true } | { readonly retryWithoutEtag: false; readonly result: CachedResult<T> }
+      >(
+        url,
+        {
+          method: "GET",
+          headers: reqHeaders,
+          ...(options.includeCredentials || this.useCookieRefresh
+            ? { credentials: "include" as RequestCredentials }
+            : {}),
+        },
+        async (response) => {
+          this.captureServerTime(response);
+          if (response.status === 304) {
+            if (!cached) {
+              if (allowCold304Recovery) {
+                return { retryWithoutEtag: true };
               }
-              return {
+              throw parseApiError(304, {
+                code: "OGS_CACHE_MISS_304",
+                message: "Received HTTP 304 Not Modified without a cached snapshot.",
+              });
+            }
+            return {
+              retryWithoutEtag: false,
+              result: {
                 data: cached.data,
                 etag: cached.etag,
                 configHash: cached.configHash,
                 notModified: true,
-              };
-            }
+              },
+            };
+          }
 
-            const parsed = await this.handleJsonResponse<unknown>(response);
-            const validated = validate ? validate(parsed) : (parsed as T);
-            const etag = response.headers.get("etag") ?? response.headers.get("ETag") ?? undefined;
-            const configHash =
-              response.headers.get("x-ogs-config-hash") ??
-              response.headers.get("X-OGS-Config-Hash") ??
-              undefined;
+          const parsed = await this.handleJsonResponse<unknown>(response);
+          const validated = validate ? validate(parsed) : (parsed as T);
+          const etag = response.headers.get("etag") ?? response.headers.get("ETag") ?? undefined;
+          const configHash =
+            response.headers.get("x-ogs-config-hash") ??
+            response.headers.get("X-OGS-Config-Hash") ??
+            undefined;
 
-            if (etag) {
-              this.etagCache.set(url, { etag, configHash, data: validated });
-            }
+          if (etag) {
+            this.etagCache.set(url, { etag, configHash, data: validated });
+          }
 
-            return {
+          return {
+            retryWithoutEtag: false,
+            result: {
               data: validated,
               etag,
               configHash,
               notModified: false,
-            };
-          },
-        );
+            },
+          };
+        },
+      );
+
+      if (outcome.retryWithoutEtag) {
+        const freshHeaders: Record<string, string> = {};
+        for (const [k, v] of Object.entries(reqHeaders)) {
+          if (k.toLowerCase() !== "if-none-match") {
+            freshHeaders[k] = v;
+          }
+        }
+        return sendCachedAttempt(freshHeaders, false);
+      }
+      return outcome.result;
+    };
+
+    const hasIfNoneMatch = Object.keys(headers).some((k) => k.toLowerCase() === "if-none-match");
+    const maxAttempts = this.maxSafeRetries + 1;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      try {
+        return await sendCachedAttempt(headers, !cached && hasIfNoneMatch);
       } catch (err) {
         const isTimeoutErr =
           err instanceof OgsNetworkError && err.message.indexOf("timed out") !== -1;
@@ -348,7 +399,7 @@ export class OgsHttpTransport {
       ...(options.extraHeaders ?? {}),
     };
 
-    if (options.body !== undefined) {
+    if (options.body !== undefined || options.rawBody !== undefined) {
       headers["Content-Type"] = "application/json";
     }
 
@@ -415,6 +466,13 @@ export class OgsHttpTransport {
   }
 
   private async handleJsonResponse<T>(response: Response): Promise<T> {
+    const res = await this.handleJsonResponseWithRawText<T>(response);
+    return res.data;
+  }
+
+  private async handleJsonResponseWithRawText<T>(
+    response: Response,
+  ): Promise<{ readonly data: T; readonly rawText: string }> {
     this.captureServerTime(response);
     const requestId =
       response.headers.get("x-request-id") ??
@@ -431,8 +489,8 @@ export class OgsHttpTransport {
     }
 
     if (!response.ok) {
-      throw parseApiError(response.status, parsed, requestId);
+      throw parseApiError(response.status, parsed, requestId, text);
     }
-    return parsed as T;
+    return { data: parsed as T, rawText: text };
   }
 }

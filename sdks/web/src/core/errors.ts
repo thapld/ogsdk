@@ -1,4 +1,4 @@
-import type { AltchaChallenge, StepUpMethod } from "./types.ts";
+import type { AltchaChallenge, CloudSaveSlot, StepUpMethod } from "./types.ts";
 
 export interface OgsErrorOptions {
   readonly code: string;
@@ -139,6 +139,33 @@ export class OgsCaptchaRequiredError extends OgsError {
   }
 }
 
+export interface OgsSaveRevisionConflictErrorOptions {
+  readonly current?: CloudSaveSlot;
+  readonly message?: string;
+  readonly requestId?: string;
+}
+
+/**
+ * Structured HTTP 409 SAVE_REVISION_CONFLICT error carrying the authoritative
+ * current server CloudSaveSlot so games can cleanly merge and retry.
+ */
+export class OgsSaveRevisionConflictError extends OgsError {
+  readonly current?: CloudSaveSlot;
+
+  constructor(options: OgsSaveRevisionConflictErrorOptions) {
+    super({
+      code: "SAVE_REVISION_CONFLICT",
+      message:
+        options.message ??
+        "Cloud save expected_revision does not match current server revision.",
+      httpStatus: 409,
+      requestId: options.requestId,
+    });
+    this.name = "OgsSaveRevisionConflictError";
+    this.current = options.current;
+  }
+}
+
 function asNonEmptyString(value: unknown): string | undefined {
   return typeof value === "string" && value.trim().length > 0 ? value : undefined;
 }
@@ -167,10 +194,187 @@ function parseAltchaChallenge(raw: unknown): AltchaChallenge | undefined {
   };
 }
 
+/**
+ * Extracts the exact raw JSON value substring of a top-level object member without
+ * running `JSON.parse` on the value, preserving integers > 2^53 byte-for-byte.
+ */
+export function extractJsonObjectFieldRaw(jsonText: string, fieldName: string): string | undefined {
+  if (!jsonText || !fieldName) {
+    return undefined;
+  }
+  const len = jsonText.length;
+  let i = 0;
+
+  const skipWs = (): void => {
+    while (i < len) {
+      const ch = jsonText.charCodeAt(i);
+      if (ch === 32 || ch === 9 || ch === 10 || ch === 13) {
+        i += 1;
+      } else {
+        break;
+      }
+    }
+  };
+
+  const readString = (): string | undefined => {
+    if (i >= len || jsonText.charCodeAt(i) !== 34) {
+      return undefined;
+    }
+    const start = i;
+    i += 1;
+    while (i < len) {
+      const ch = jsonText.charCodeAt(i);
+      if (ch === 92) {
+        i += 2;
+      } else if (ch === 34) {
+        i += 1;
+        try {
+          return JSON.parse(jsonText.slice(start, i)) as string;
+        } catch {
+          return undefined;
+        }
+      } else {
+        i += 1;
+      }
+    }
+    return undefined;
+  };
+
+  const skipValue = (): number => {
+    skipWs();
+    if (i >= len) {
+      return -1;
+    }
+    const ch = jsonText.charCodeAt(i);
+    if (ch === 34) {
+      i += 1;
+      while (i < len) {
+        const c = jsonText.charCodeAt(i);
+        if (c === 92) {
+          i += 2;
+        } else if (c === 34) {
+          i += 1;
+          return i;
+        } else {
+          i += 1;
+        }
+      }
+      return -1;
+    }
+    if (ch === 123 || ch === 91) {
+      let depth = 0;
+      let inStr = false;
+      while (i < len) {
+        const c = jsonText.charCodeAt(i);
+        if (inStr) {
+          if (c === 92) {
+            i += 2;
+            continue;
+          }
+          if (c === 34) {
+            inStr = false;
+          }
+        } else {
+          if (c === 34) {
+            inStr = true;
+          } else if (c === 123 || c === 91) {
+            depth += 1;
+          } else if (c === 125 || c === 93) {
+            depth -= 1;
+            if (depth === 0) {
+              i += 1;
+              return i;
+            }
+          }
+        }
+        i += 1;
+      }
+      return -1;
+    }
+    while (i < len) {
+      const c = jsonText.charCodeAt(i);
+      if (c === 44 || c === 125 || c === 93 || c === 32 || c === 9 || c === 10 || c === 13) {
+        break;
+      }
+      i += 1;
+    }
+    return i;
+  };
+
+  skipWs();
+  if (i >= len || jsonText.charCodeAt(i) !== 123) {
+    return undefined;
+  }
+  i += 1;
+  while (i < len) {
+    skipWs();
+    if (i >= len) return undefined;
+    if (jsonText.charCodeAt(i) === 125) return undefined;
+    const key = readString();
+    if (key === undefined) return undefined;
+    skipWs();
+    if (i >= len || jsonText.charCodeAt(i) !== 58) return undefined;
+    i += 1;
+    skipWs();
+    const valStart = i;
+    const valEnd = skipValue();
+    if (valEnd < 0) return undefined;
+    if (key === fieldName) {
+      return jsonText.slice(valStart, valEnd);
+    }
+    skipWs();
+    if (i < len && jsonText.charCodeAt(i) === 44) {
+      i += 1;
+    } else if (i < len && jsonText.charCodeAt(i) === 125) {
+      return undefined;
+    } else {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
+function parseCloudSaveSlot(raw: unknown, rawSlotText?: string): CloudSaveSlot | undefined {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    return undefined;
+  }
+  const rec = raw as Record<string, unknown>;
+  const slotKey = asNonEmptyString(rec.slot_key);
+  const revision = typeof rec.revision === "number" ? rec.revision : undefined;
+  const payloadSha256 = asNonEmptyString(rec.payload_sha256);
+  const sizeBytes = typeof rec.size_bytes === "number" ? rec.size_bytes : undefined;
+  const updatedAt = asNonEmptyString(rec.updated_at);
+  const payload =
+    rec.payload !== null && typeof rec.payload === "object" && !Array.isArray(rec.payload)
+      ? (rec.payload as Readonly<Record<string, unknown>>)
+      : undefined;
+  if (
+    !slotKey ||
+    revision === undefined ||
+    !payload ||
+    !payloadSha256 ||
+    sizeBytes === undefined ||
+    !updatedAt
+  ) {
+    return undefined;
+  }
+  const rawPayloadJson = rawSlotText ? extractJsonObjectFieldRaw(rawSlotText, "payload") : undefined;
+  return {
+    slot_key: slotKey,
+    revision,
+    payload,
+    ...(rawPayloadJson !== undefined ? { rawPayloadJson } : {}),
+    payload_sha256: payloadSha256,
+    size_bytes: sizeBytes,
+    updated_at: updatedAt,
+  };
+}
+
 export function parseApiError(
   httpStatus: number,
   body: unknown,
   fallbackRequestId?: string,
+  rawText?: string,
 ): OgsError {
   if (body !== null && typeof body === "object") {
     const rec = body as Record<string, unknown>;
@@ -191,6 +395,15 @@ export function parseApiError(
       asNonEmptyString(rec.request_id) ??
       asNonEmptyString(rec.requestId) ??
       fallbackRequestId;
+
+    if (httpStatus === 409 && code === "SAVE_REVISION_CONFLICT") {
+      const rawCurrent = rawText ? extractJsonObjectFieldRaw(rawText, "current") : undefined;
+      return new OgsSaveRevisionConflictError({
+        current: parseCloudSaveSlot(rec.current, rawCurrent),
+        message,
+        requestId,
+      });
+    }
 
     if (httpStatus === 428 || code === "STEP_UP_REQUIRED") {
       const challengeId = asNonEmptyString(rec.challenge_id) ?? "";

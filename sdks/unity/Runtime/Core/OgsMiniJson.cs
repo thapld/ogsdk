@@ -684,6 +684,15 @@ namespace OgsStudio.Sdk
                 {
                     throw new OgsValidationException(message);
                 }
+                if (httpStatus == 409 && string.Equals(code, "SAVE_REVISION_CONFLICT", StringComparison.Ordinal))
+                {
+                    OgsCloudSaveSlot currentSlot = null;
+                    if (errDict.TryGetValue("current", out var rawCur) && rawCur is Dictionary<string, object> curDict)
+                    {
+                        currentSlot = OgsCloudSaveSlot.FromDictionary(curDict);
+                    }
+                    throw new OgsSaveConflictException(currentSlot, message, requestId);
+                }
                 if (httpStatus == 428 || string.Equals(code, "STEP_UP_REQUIRED", StringComparison.Ordinal))
                 {
                     string challengeId = GetString(errDict, "challenge_id", GetString(errDict, "challengeId", ""));

@@ -611,6 +611,7 @@ object OgsUnityBridge {
         }
 
         val deviceId = req.optNullableString("device_id") ?: req.optNullableString("deviceId")
+        val gameSlug = req.optNullableString("game_slug") ?: req.optNullableString("gameSlug") ?: ""
 
         val config = OgsConfig(
             appId = appId,
@@ -627,7 +628,8 @@ object OgsUnityBridge {
             allowInsecureLocalhost = allowInsecureLocalhost,
             initialBundleVersion = initialBundleVersion,
             otaStateStore = otaStateStoreOverride,
-            deviceId = deviceId
+            deviceId = deviceId,
+            gameSlug = gameSlug
         )
 
         val sdk = OgsSdk.initialize(
@@ -864,6 +866,215 @@ object OgsUnityBridge {
         JSONObject().put("tracked", tracked)
     }
 
+    // ------------------------------------------------------------------------
+    // Wave 7B Game Services JNI Methods
+    // ------------------------------------------------------------------------
+
+    @JvmStatic
+    fun getProfileJson(requestJson: String): String = runEnvelope {
+        OgsSdk.shared().players.getProfile().toJson()
+    }
+
+    @JvmStatic
+    fun updateProfileJson(requestJson: String): String = runEnvelope {
+        val req = parseObject(requestJson)
+        val avatarUrl = when {
+            req.has("avatar_url") && !req.isNull("avatar_url") -> req.getString("avatar_url")
+            req.has("avatarUrl") && !req.isNull("avatarUrl") -> req.getString("avatarUrl")
+            else -> null
+        }
+        OgsSdk.shared().players.updateProfile(
+            OgsUpdateProfileRequest(
+                displayName = req.optNullableString("display_name") ?: req.optNullableString("displayName"),
+                avatarUrl = avatarUrl,
+                locale = req.optNullableString("locale"),
+                metadataJson = req.optJSONObject("metadata")?.toString()
+            )
+        ).toJson()
+    }
+
+    @JvmStatic
+    fun listRolesJson(requestJson: String): String = runEnvelope {
+        val req = if (requestJson.isBlank()) JSONObject() else parseObject(requestJson)
+        val serverId = req.optNullableString("server_id") ?: req.optNullableString("serverId")
+        OgsSdk.shared().players.listRoles(serverId).toJson()
+    }
+
+    @JvmStatic
+    fun savesListJson(requestJson: String): String = runEnvelope {
+        val arr = JSONArray()
+        for (s in OgsSdk.shared().saves.list()) arr.put(s.toJson())
+        JSONObject().put("slots", arr)
+    }
+
+    @JvmStatic
+    fun savesGetJson(requestJson: String): String = runEnvelope {
+        val req = parseObject(requestJson)
+        val slotKey = req.optNullableString("slot_key") ?: req.optNullableString("slotKey")
+            ?: throw OgsValidationException("slot_key is required.")
+        OgsSdk.shared().saves.get(slotKey).toJson()
+    }
+
+    @JvmStatic
+    fun savesPutJson(requestJson: String): String = runEnvelope {
+        val req = parseObject(requestJson)
+        val slotKey = req.optNullableString("slot_key") ?: req.optNullableString("slotKey")
+            ?: throw OgsValidationException("slot_key is required.")
+        val payloadStr = req.optNullableString("payload_json")
+            ?: req.optJSONObject("payload")?.toString()
+            ?: throw OgsValidationException("payload JSON object is required.")
+        val expRev = when {
+            req.has("expected_revision") && !req.isNull("expected_revision") -> req.getLong("expected_revision")
+            req.has("expectedRevision") && !req.isNull("expectedRevision") -> req.getLong("expectedRevision")
+            else -> null
+        }
+        OgsSdk.shared().saves.put(slotKey, payloadStr, expRev).toJson()
+    }
+
+    @JvmStatic
+    fun savesDeleteJson(requestJson: String): String = runEnvelope {
+        val req = parseObject(requestJson)
+        val slotKey = req.optNullableString("slot_key") ?: req.optNullableString("slotKey")
+            ?: throw OgsValidationException("slot_key is required.")
+        OgsSdk.shared().saves.delete(slotKey)
+        JSONObject().put("deleted", true)
+    }
+
+    @JvmStatic
+    fun catalogListItemsJson(requestJson: String): String = runEnvelope {
+        val req = if (requestJson.isBlank()) JSONObject() else parseObject(requestJson)
+        val locale = req.optNullableString("locale")
+        val bp = req.optNullableString("build_profile") ?: req.optNullableString("buildProfile")
+        OgsSdk.shared().catalog.listItems(locale, bp).toJson()
+    }
+
+    @JvmStatic
+    fun liveopsGetOffersJson(requestJson: String): String = runEnvelope {
+        val req = if (requestJson.isBlank()) JSONObject() else parseObject(requestJson)
+        val locale = req.optNullableString("locale")
+        val bp = req.optNullableString("build_profile") ?: req.optNullableString("buildProfile")
+        OgsSdk.shared().liveops.getOffers(locale, bp).toJson()
+    }
+
+    @JvmStatic
+    fun liveopsClaimCheckinJson(requestJson: String): String = runEnvelope {
+        val req = parseObject(requestJson)
+        val day = req.getInt("day")
+        val cycleKey = req.optNullableString("cycle_key") ?: req.optNullableString("cycleKey")
+        OgsSdk.shared().liveops.claimCheckin(day, cycleKey).toJson()
+    }
+
+    @JvmStatic
+    fun liveopsRedeemPromoJson(requestJson: String): String = runEnvelope {
+        val req = parseObject(requestJson)
+        OgsSdk.shared().liveops.redeemPromo(req.getString("code")).toJson()
+    }
+
+    @JvmStatic
+    fun mailListJson(requestJson: String): String = runEnvelope {
+        val req = if (requestJson.isBlank()) JSONObject() else parseObject(requestJson)
+        val limit = if (req.has("limit") && !req.isNull("limit")) req.getInt("limit") else null
+        val arr = JSONArray()
+        for (m in OgsSdk.shared().mail.list(limit)) arr.put(m.toJson())
+        JSONObject().put("items", arr)
+    }
+
+    @JvmStatic
+    fun mailMarkReadJson(requestJson: String): String = runEnvelope {
+        val req = parseObject(requestJson)
+        val mailId = req.optNullableString("mail_id") ?: req.optNullableString("mailId")
+            ?: throw OgsValidationException("mail_id is required.")
+        OgsSdk.shared().mail.markRead(mailId).toJson()
+    }
+
+    @JvmStatic
+    fun mailClaimJson(requestJson: String): String = runEnvelope {
+        val req = parseObject(requestJson)
+        val mailId = req.optNullableString("mail_id") ?: req.optNullableString("mailId")
+            ?: throw OgsValidationException("mail_id is required.")
+        OgsSdk.shared().mail.claim(mailId).toJson()
+    }
+
+    @JvmStatic
+    fun leaderboardsSubmitJson(requestJson: String): String = runEnvelope {
+        val req = parseObject(requestJson)
+        val boardKey = req.optNullableString("board_key") ?: req.optNullableString("boardKey")
+            ?: throw OgsValidationException("board_key is required.")
+        val score = req.getLong("score")
+        val durationSec = if (req.has("duration_sec")) req.getInt("duration_sec") else req.getInt("durationSec")
+        OgsSdk.shared().leaderboards.submit(
+            boardKey = boardKey,
+            score = score,
+            durationSec = durationSec,
+            seasonId = req.optNullableString("season_id") ?: req.optNullableString("seasonId"),
+            nonce = req.optNullableString("nonce"),
+            proofHmac = req.optNullableString("proof_hmac") ?: req.optNullableString("proofHmac"),
+            metadataJson = req.optJSONObject("metadata")?.toString()
+        ).toJson()
+    }
+
+    @JvmStatic
+    fun leaderboardsGetJson(requestJson: String): String = runEnvelope {
+        val req = parseObject(requestJson)
+        val boardKey = req.optNullableString("board_key") ?: req.optNullableString("boardKey")
+            ?: throw OgsValidationException("board_key is required.")
+        val season = req.optNullableString("season")
+        val limit = if (req.has("limit") && !req.isNull("limit")) req.getInt("limit") else null
+        val aroundMe = req.optBoolean("aroundMe", req.optBoolean("around_me", false))
+        OgsSdk.shared().leaderboards.get(boardKey, season, limit, aroundMe).toJson()
+    }
+
+    @JvmStatic
+    fun artGetActiveManifestJson(requestJson: String): String = runEnvelope {
+        val sdk = OgsSdk.shared()
+        val req = if (requestJson.isBlank()) JSONObject() else parseObject(requestJson)
+        sdk.art.getActiveManifest(
+            gameSlug = req.optNullableString("game_slug") ?: req.optNullableString("gameSlug"),
+            locale = req.optNullableString("locale") ?: sdk.config.locale,
+            platform = req.optNullableString("platform") ?: "ANDROID",
+            cachedETag = req.optNullableString("cached_etag") ?: req.optNullableString("cachedETag")
+        ).toJson()
+    }
+
+    @JvmStatic
+    fun fontsGetLocaleFontJson(requestJson: String): String = runEnvelope {
+        val sdk = OgsSdk.shared()
+        val req = if (requestJson.isBlank()) JSONObject() else parseObject(requestJson)
+        sdk.fonts.getLocaleFont(
+            locale = req.optNullableString("locale") ?: sdk.config.locale,
+            gameSlug = req.optNullableString("game_slug") ?: req.optNullableString("gameSlug"),
+            platform = req.optNullableString("platform") ?: "ANDROID",
+            cachedETag = req.optNullableString("cached_etag") ?: req.optNullableString("cachedETag")
+        ).toJson()
+    }
+
+    @JvmStatic
+    fun i18nLoadBundleJson(requestJson: String): String = runEnvelope {
+        val sdk = OgsSdk.shared()
+        val req = if (requestJson.isBlank()) JSONObject() else parseObject(requestJson)
+        sdk.i18n.loadBundle(
+            locale = req.optNullableString("locale") ?: sdk.config.locale,
+            gameSlug = req.optNullableString("game_slug") ?: req.optNullableString("gameSlug"),
+            platform = req.optNullableString("platform") ?: "ANDROID",
+            cachedETag = req.optNullableString("cached_etag") ?: req.optNullableString("cachedETag")
+        ).toJson()
+    }
+
+    @JvmStatic
+    fun analyticsFlushJson(requestJson: String): String = runEnvelope {
+        val req = if (requestJson.isBlank()) JSONObject() else parseObject(requestJson)
+        val sessionId = req.optNullableString("session_id") ?: req.optNullableString("sessionId")
+        OgsSdk.shared().analytics.flush(sessionId).toJson()
+    }
+
+    @JvmStatic
+    fun configGetPublicFlagsJson(requestJson: String): String = runEnvelope {
+        val flags = OgsSdk.shared().config.getPublicFlags()
+        val obj = JSONObject()
+        for ((k, v) in flags) obj.put(k, OgsGameServicesParser.toJsonValue(v))
+        JSONObject().put("flags", obj)
+    }
+
     private fun parsePasskeyFinishRequest(req: JSONObject): OgsPasskeyFinishRequest {
         val challengeId = req.getString("challenge_id")
         val credObj = req.optJSONObject("credential")
@@ -920,7 +1131,9 @@ object OgsUnityBridge {
                     put("message", e.message)
                     put("http_status", e.httpStatus)
                     e.requestId?.let { put("request_id", it) }
-                    if (e is OgsStepUpRequiredException) {
+                    if (e is OgsSaveConflictException) {
+                        e.current?.let { put("current", it.toJson()) }
+                    } else if (e is OgsStepUpRequiredException) {
                         put("challenge_id", e.challengeId)
                         put("scope", e.scope)
                         put("allowed_methods", JSONArray(e.allowedMethods))

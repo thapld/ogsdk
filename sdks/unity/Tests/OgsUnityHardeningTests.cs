@@ -832,6 +832,103 @@ namespace OgsStudio.Sdk.Tests
 #endif
         }
 
+        public static void TestWave7BAll14NamespacesWithEditorMockBridge()
+        {
+            var opts = CreateOptions();
+            opts.GameSlug = "demo-game";
+            var client = new OgsClient(opts, new TestStoreSafeProfile(), new OgsEditorMockBridge(), new InMemoryOtaStateStore());
+
+            var session = client.Auth.LoginGuestAsync("0123456789abcdef0123456789abcdef").GetAwaiter().GetResult();
+            AssertTrue(session.openid == "ogs_editor_player_001", "Auth.LoginGuestAsync");
+
+            var cfg = client.Config.FetchRuntimeConfigAsync().GetAwaiter().GetResult();
+            AssertTrue(client.Config.GetFlagBool("editor_mock"), "Config.GetFlagBool");
+            AssertTrue(client.Config.GetPublicFlags().ContainsKey("editor_mock"), "Config.GetPublicFlags");
+
+            var prof = client.Players.GetProfileAsync().GetAwaiter().GetResult();
+            AssertTrue(prof.balances.Length == 1 && prof.balances[0].balance_dec == "100.00", "Players.GetProfileAsync");
+            var upd = client.Players.UpdateProfileAsync(new OgsUpdateProfileRequest { display_name = "Unity Ace" }).GetAwaiter().GetResult();
+            AssertTrue(upd.display_name == "Unity Ace", "Players.UpdateProfileAsync");
+            AssertTrue(client.Players.SyncRoleAsync(new OgsPlayerRoleReport { role_id = "r1", role_name = "Hero", role_level = 5 }).GetAwaiter().GetResult(), "Players.SyncRoleAsync");
+            AssertTrue(client.Players.ListRolesAsync().GetAwaiter().GetResult() != null, "Players.ListRolesAsync");
+
+            var s1 = client.Saves.PutAsync("main", new Dictionary<string, object> { ["level"] = 10 }).GetAwaiter().GetResult();
+            AssertTrue(s1.revision == 1, "Saves.PutAsync rev 1");
+            var s2 = client.Saves.PutAsync("main", new Dictionary<string, object> { ["level"] = 11 }, 1).GetAwaiter().GetResult();
+            AssertTrue(s2.revision == 2, "Saves.PutAsync rev 2");
+            AssertThrows<OgsSaveConflictException>(
+                () => client.Saves.PutAsync("main", new Dictionary<string, object> { ["level"] = 99 }, 1).GetAwaiter().GetResult(),
+                "Saves.PutAsync stale revision must throw OgsSaveConflictException");
+            AssertTrue(client.Saves.ListAsync().GetAwaiter().GetResult().Length == 1, "Saves.ListAsync");
+            client.Saves.DeleteAsync("main").GetAwaiter().GetResult();
+            AssertTrue(client.Saves.ListAsync().GetAwaiter().GetResult().Length == 0, "Saves.DeleteAsync");
+
+            var cat = client.Catalog.ListItemsAsync().GetAwaiter().GetResult();
+            AssertTrue(cat.build_profile == "STORE_SAFE" && cat.items[0].price_dec == "0.99", "Catalog.ListItemsAsync");
+            AssertThrows<OgsPolicyException>(
+                () => client.Catalog.ListItemsAsync(buildProfile: "WEB_PORTAL_MINIAPP").GetAwaiter().GetResult(),
+                "STORE_SAFE must reject non-STORE_SAFE catalog buildProfile");
+
+            AssertTrue(client.Iap.GetCheckoutSheetAsync("gem_100", "US").GetAwaiter().GetResult().methods.Length == 1, "Iap.GetCheckoutSheetAsync");
+            AssertTrue(!string.IsNullOrEmpty(client.Ads.CreateIntentAsync("rewarded_main").GetAwaiter().GetResult().intent_id), "Ads.CreateIntentAsync");
+
+            AssertTrue(client.LiveOps.GetOffersAsync().GetAwaiter().GetResult().checkin.can_claim_today, "LiveOps.GetOffersAsync");
+            AssertTrue(client.LiveOps.ClaimCheckinAsync(1).GetAwaiter().GetResult().rewards[0].amount_dec == "100", "LiveOps.ClaimCheckinAsync");
+            AssertTrue(client.LiveOps.RedeemPromoAsync("WELCOME2026").GetAwaiter().GetResult().rewards[0].item_id == "badge_editor", "LiveOps.RedeemPromoAsync");
+
+            AssertTrue(client.Mail.ListAsync().GetAwaiter().GetResult().Length == 1, "Mail.ListAsync");
+            AssertTrue(!string.IsNullOrEmpty(client.Mail.MarkReadAsync("mail_editor_1").GetAwaiter().GetResult().read_at), "Mail.MarkReadAsync");
+            AssertTrue(client.Mail.ClaimAsync("mail_editor_1").GetAwaiter().GetResult().rewards[0].amount_dec == "50", "Mail.ClaimAsync");
+
+            AssertTrue(client.Leaderboards.SubmitAsync("weekly", 5000, 60).GetAwaiter().GetResult().best_score == 5000, "Leaderboards.SubmitAsync");
+            AssertTrue(client.Leaderboards.GetAsync("weekly", aroundMe: true).GetAwaiter().GetResult().me.rank == 1, "Leaderboards.GetAsync");
+
+            AssertTrue(client.Art.GetActiveManifestAsync().GetAwaiter().GetResult().art.ContainsKey("hero"), "Art.GetActiveManifestAsync");
+            AssertTrue(client.Fonts.GetLocaleFontAsync("en").GetAwaiter().GetResult().fonts.Length == 1, "Fonts.GetLocaleFontAsync");
+            AssertTrue(client.I18n.LoadBundleAsync("en").GetAwaiter().GetResult().i18n["play_now"] == "Play Now", "I18n.LoadBundleAsync");
+
+            client.Analytics.Track("unity_test", new Dictionary<string, object> { ["access_token"] = "secret", ["lvl"] = 1 });
+            AssertTrue(client.Analytics.FlushAsync().GetAwaiter().GetResult().accepted >= 1, "Analytics.FlushAsync");
+        }
+
+        public static void TestWave7BFixRound1TrackFlushOrderingEditorMockCasAndMailSettlementState()
+        {
+            var opts = CreateOptions();
+            opts.AppId = "my_game";
+            opts.GameSlug = "my-game";
+            var mockBridge = new OgsEditorMockBridge();
+            var client = new OgsClient(
+                opts,
+                new TestStoreSafeProfile(),
+                mockBridge,
+                new InMemoryOtaStateStore()
+            );
+
+            // Sev-2 #5: Track("e1") followed immediately by FlushAsync() deterministically includes "e1"
+            AssertTrue(client.Analytics.Track("invalid event with spaces") == null, "Invalid event name must be dropped");
+            var ev = client.Analytics.Track("e1", new Dictionary<string, object> { ["ip"] = "198.51.100.1", ["clientIp"] = "203.0.113.5", ["remoteIp"] = "192.0.2.9", ["vip_level"] = 2 });
+            AssertTrue(ev != null && (string)ev.props["ip"] == "[REDACTED]" && (string)ev.props["clientIp"] == "[REDACTED]" && (string)ev.props["remoteIp"] == "[REDACTED]" && Convert.ToInt32(ev.props["vip_level"]) == 2, "ip/clientIp/remoteIp must be redacted while vip_level preserved");
+            var flushRes = client.Analytics.FlushAsync().GetAwaiter().GetResult();
+            AssertTrue(flushRes.accepted == 1, "FlushAsync must deterministically await pending Track() and include e1");
+
+            // Sev-2 #4 + Sev-3: >2^53 save round-trip & CAS conflict when putting existing slot without expected_revision
+            var s1 = client.Saves.PutRawAsync("big", "{\"big\":9007199254740993}").GetAwaiter().GetResult();
+            AssertTrue(s1.revision == 1 && s1.payload_json.Contains("9007199254740993"), "PutRawAsync must preserve >2^53 int");
+            AssertTrue(Convert.ToInt64(s1.payload["big"]) == 9007199254740993L, "OgsCloudSaveSlot payload must preserve Int64 >2^53");
+            AssertThrows<OgsSaveConflictException>(
+                () => client.Saves.PutRawAsync("big", "{\"big\":9007199254740994}").GetAwaiter().GetResult(),
+                "EditorMockBridge must return 409 SAVE_REVISION_CONFLICT when updating existing slot without expected_revision");
+
+            // Sev-3: OgsMailMessage settlement_state field
+            var mail = OgsMailMessage.FromDictionary(new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["mail_id"] = "m_r1",
+                ["settlement_state"] = "SETTLED",
+                ["created_at"] = "2026-12-25T10:00:00Z"
+            });
+            AssertTrue(mail.settlement_state == "SETTLED", "OgsMailMessage must parse settlement_state");
+        }
+
         public static int RunAll()
         {
             var suites = new (string Name, Action Fn)[]
@@ -841,7 +938,9 @@ namespace OgsStudio.Sdk.Tests
                 ("Round 3 Findings #2/#8: WebGL Single-Threaded SyncContext Zero-Deadlock OTA Lifecycle", TestRound3WebGlSingleThreadedSyncContextNoDeadlock),
                 ("Finding #6: ApplyAddressablesUpdate Rejects Unsigned/Unverified Prod Manifest", TestFinding6ApplyAddressablesRejectsUnsignedOrUnverifiedProdManifest),
                 ("Finding #8: Scoped pointer_version Across Channel & Bundle Types", TestFinding8ScopedPointerVersionsAcrossBundleTypes),
-                ("Findings #11/#12/#15/#16: Off-Thread Native Bridge + Main-Thread Continuation, MarkReady=false, AllowInsecureLocalhost, SemVer & itunes.apple.com", TestFindings11_12_15_16AsyncMarkReadyLocalhostSemverAndItunes)
+                ("Findings #11/#12/#15/#16: Off-Thread Native Bridge + Main-Thread Continuation, MarkReady=false, AllowInsecureLocalhost, SemVer & itunes.apple.com", TestFindings11_12_15_16AsyncMarkReadyLocalhostSemverAndItunes),
+                ("Wave 7B: All 14 Ergonomic Namespaces & 409 OgsSaveConflictException on EditorMockBridge", TestWave7BAll14NamespacesWithEditorMockBridge),
+                ("Wave 7B Fix R1: Track/FlushAsync Ordering, >2^53 Saves, EditorMockBridge CAS & Mail settlement_state", TestWave7BFixRound1TrackFlushOrderingEditorMockCasAndMailSettlementState)
             };
 
             int passed = 0;

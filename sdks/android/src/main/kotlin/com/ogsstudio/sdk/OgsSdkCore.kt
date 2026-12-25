@@ -32,7 +32,8 @@ data class OgsInitConfig @JvmOverloads constructor(
     val proactiveRefreshThresholdSec: Long = 60L,
     val maxSafeRetries: Int = 2,
     val configCacheStore: OgsConfigCacheStore? = null,
-    val monotonicNowMs: (() -> Long)? = null
+    val monotonicNowMs: (() -> Long)? = null,
+    val gameSlug: String = ""
 )
 
 typealias OgsConfig = OgsInitConfig
@@ -273,6 +274,12 @@ class OgsNetworkException @JvmOverloads constructor(
     message: String,
     cause: Throwable? = null
 ) : OgsException("OGS_NETWORK_ERROR", message, 0, cause = cause)
+
+class OgsSaveConflictException @JvmOverloads constructor(
+    val current: OgsCloudSaveSlot? = null,
+    message: String = "Cloud save expected_revision does not match current server revision.",
+    requestId: String? = null
+) : OgsException("SAVE_REVISION_CONFLICT", message, 409, requestId = requestId)
 
 data class OgsSession @JvmOverloads constructor(
     val accessToken: String,

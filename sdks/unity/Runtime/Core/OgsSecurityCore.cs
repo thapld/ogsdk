@@ -425,8 +425,9 @@ namespace OgsStudio.Sdk
 
     public sealed class OgsTelemetryClient
     {
+        private static readonly Regex EventNameRegex = new Regex(@"\A[a-zA-Z0-9._:-]{1,64}\z", RegexOptions.Compiled);
         private static readonly Regex SensitiveKeyRegex = new Regex(
-            @"(token|secret|password|passwd|otp|phone|email|authorization|cookie|credential|private_key|init_data|recovery_code|step_up|api_key|app_key|jwt|session)",
+            @"(token|secret|password|passwd|otp|phone|email|authorization|cookie|credential|private_key|init_data|recovery_code|step_up|api_key|app_key|jwt|session|(?:^|[._-])ip(?:$|[._-])|(?:client|remote|user|source|src|peer)_?ip|ip_?addr(?:ess)?)",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
         private static readonly Regex PhoneE164Regex = new Regex(@"\A\+[1-9][0-9]{6,14}\z", RegexOptions.Compiled);
 
@@ -450,7 +451,7 @@ namespace OgsStudio.Sdk
         {
             if (string.IsNullOrWhiteSpace(eventName)) return null;
             string clean = eventName.Trim();
-            if (clean.Length > 64) clean = clean.Substring(0, 64);
+            if (!EventNameRegex.IsMatch(clean)) return null;
 
             var entry = new OgsTelemetryEvent
             {

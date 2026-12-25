@@ -5,6 +5,7 @@ import {
 } from "../core/client.ts";
 import { assertDecimalAmount } from "../core/decimal.ts";
 import { OgsPolicyError, OgsValidationError } from "../core/errors.ts";
+import type { OgsAuthNamespace, OgsIapNamespace } from "../core/gameservices.ts";
 import type {
   AuthTokenPairResponse,
   BillingOrderResponse,
@@ -103,12 +104,34 @@ export interface SendTelegramOtpRequest {
   readonly purpose: TelegramOtpPurpose;
 }
 
+export interface OgsNonStoreAuthNamespace extends OgsAuthNamespace {
+  loginTelegramMiniApp(
+    requestOrInitData: TelegramMiniAppLoginRequest | string,
+  ): Promise<AuthTokenPairResponse>;
+  linkLegacyUid(request: LegacyUidLinkRequest): Promise<LegacyUidLinkResponse>;
+  sendSmsOtp(request: SendSmsOtpRequest, idempotencyKey: string): Promise<OtpDispatchResponse>;
+  verifySmsOtp(request: VerifySmsOtpRequest): Promise<VerifySmsOtpResponse>;
+  sendTelegramOtp(
+    request: SendTelegramOtpRequest,
+    idempotencyKey: string,
+  ): Promise<OtpDispatchResponse>;
+}
+
+export interface OgsNonStoreIapNamespace extends OgsIapNamespace {
+  createCheckoutOrder(
+    request: CreateCheckoutOrderRequest,
+    idempotencyKey: string,
+  ): Promise<BillingOrderResponse>;
+}
+
 /**
  * Extended non-store OGSDK client adding Dynamic Checkout orders, Telegram Mini App login,
  * SMS/Telegram OTP messaging, and legacy UID linking. Never imported by STORE_SAFE.
  */
 export class OgsClient extends OgsCoreClient {
   readonly directApk: DirectApkUpdater;
+  override readonly auth: OgsNonStoreAuthNamespace;
+  override readonly iap: OgsNonStoreIapNamespace;
 
   constructor(config: OgsInitConfig, profile: OgsBillingProfile) {
     super(config, {
@@ -116,6 +139,18 @@ export class OgsClient extends OgsCoreClient {
       allowedOtaBundleTypes: profile.allowedOtaBundleTypes ?? NON_STORE_OTA_BUNDLE_TYPES,
     });
     this.directApk = new DirectApkUpdater(this.ota, profile.buildProfile);
+    this.auth = {
+      ...this.createBaseAuthNamespace(),
+      loginTelegramMiniApp: (req) => this.loginTelegramMiniApp(req),
+      linkLegacyUid: (req) => this.linkLegacyUid(req),
+      sendSmsOtp: (req, key) => this.sendSmsOtp(req, key),
+      verifySmsOtp: (req) => this.verifySmsOtp(req),
+      sendTelegramOtp: (req, key) => this.sendTelegramOtp(req, key),
+    };
+    this.iap = {
+      ...this.createBaseIapNamespace(),
+      createCheckoutOrder: (req, key) => this.createCheckoutOrder(req, key),
+    };
   }
 
   async loginTelegramMiniApp(
@@ -128,7 +163,7 @@ export class OgsClient extends OgsCoreClient {
     if (!request.init_data) {
       throw new OgsValidationError("init_data is required for Telegram Mini App login.");
     }
-    const useCookie = request.use_cookie ?? this.config.useCookieRefresh ?? false;
+    const useCookie = request.use_cookie ?? this.initConfig.useCookieRefresh ?? false;
     const boundDeviceId = this.resolveBoundDeviceId(request.device_id, request.device_proof);
     const session = await this.transport.requestJson<AuthTokenPairResponse>({
       method: "POST",
@@ -137,13 +172,13 @@ export class OgsClient extends OgsCoreClient {
       extraHeaders: this.buildSecurityHeaders({ captcha: request }),
       body: {
         tenant_id: this.resolveTenantId(request.tenant_id),
-        app_id: request.app_id ?? this.config.appId,
+        app_id: request.app_id ?? this.initConfig.appId,
         init_data: request.init_data,
         ...(request.channel ? { channel: request.channel } : {}),
         ...(request.start_param ? { start_param: request.start_param } : {}),
         ...(boundDeviceId ? { device_id: boundDeviceId } : {}),
-        ...(request.platform ?? this.config.platform
-          ? { platform: request.platform ?? this.config.platform }
+        ...(request.platform ?? this.initConfig.platform
+          ? { platform: request.platform ?? this.initConfig.platform }
           : {}),
         ...(useCookie ? { use_cookie: true } : {}),
       },
@@ -162,7 +197,7 @@ export class OgsClient extends OgsCoreClient {
       path: "/v1/auth/legacy/link",
       auth: true,
       body: {
-        app_id: request.app_id ?? this.config.appId,
+        app_id: request.app_id ?? this.initConfig.appId,
         legacy_provider: request.legacy_provider,
         legacy_uid: request.legacy_uid,
         proof_token: request.proof_token,
@@ -215,7 +250,7 @@ export class OgsClient extends OgsCoreClient {
       idempotencyKey,
       body: {
         tenant_id: this.resolveTenantId(request.tenant_id),
-        app_id: request.app_id ?? this.config.appId,
+        app_id: request.app_id ?? this.initConfig.appId,
         country_code: request.country_code,
         phone_e164: request.phone_e164,
         purpose: request.purpose,
@@ -236,7 +271,7 @@ export class OgsClient extends OgsCoreClient {
       path: "/v1/messaging/sms/otp/verify",
       body: {
         tenant_id: this.resolveTenantId(request.tenant_id),
-        app_id: request.app_id ?? this.config.appId,
+        app_id: request.app_id ?? this.initConfig.appId,
         dispatch_id: request.dispatch_id,
         otp_code: request.otp_code,
       },
@@ -261,7 +296,7 @@ export class OgsClient extends OgsCoreClient {
       idempotencyKey,
       body: {
         tenant_id: this.resolveTenantId(request.tenant_id),
-        app_id: request.app_id ?? this.config.appId,
+        app_id: request.app_id ?? this.initConfig.appId,
         telegram_user_id: request.telegram_user_id,
         purpose: request.purpose,
       },

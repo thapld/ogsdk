@@ -21,9 +21,25 @@ namespace OgsStudio.Sdk
         public OgsMonotonicSessionClock SessionClock { get; }
         public OgsSingleFlightRefreshCoordinator RefreshCoordinator { get; }
         public OgsTelemetryClient Telemetry { get; }
+        // Wave 7B: All 14 ergonomic Game Services namespaces
+        public OgsAuthNamespace Auth { get; }
+        public OgsPlayersNamespace Players { get; }
+        public OgsSavesNamespace Saves { get; }
+        public OgsCatalogNamespace Catalog { get; }
+        public OgsIapNamespace Iap { get; }
+        public OgsAdsNamespace Ads { get; }
+        public OgsLiveOpsNamespace LiveOps { get; }
+        public OgsMailNamespace Mail { get; }
+        public OgsLeaderboardsNamespace Leaderboards { get; }
+        public OgsArtNamespace Art { get; }
+        public OgsFontsNamespace Fonts { get; }
+        public OgsI18nNamespace I18n { get; }
+        public OgsAnalyticsNamespace Analytics { get; }
+        public OgsConfigNamespace Config { get; }
         protected IOgsNativeBridge Bridge { get; }
         protected IOgsAsyncNativeBridge AsyncBridge { get; }
         protected IOgsSecurityNativeBridge SecurityBridge { get; }
+        protected IOgsGameServicesNativeBridge GameServicesBridge { get; }
 
         private readonly IOgsConfigCacheStore _configCacheStore;
         private readonly string _configCacheKey;
@@ -53,6 +69,7 @@ namespace OgsStudio.Sdk
             Bridge = bridge ?? OgsNativeBridgeFactory.CreateDefault();
             AsyncBridge = Bridge as IOgsAsyncNativeBridge;
             SecurityBridge = Bridge as IOgsSecurityNativeBridge;
+            GameServicesBridge = Bridge as IOgsGameServicesNativeBridge;
             SecureStorage = options.SecureStorage ?? new OgsInMemorySecureStorage();
             SessionClock = new OgsMonotonicSessionClock();
             RefreshCoordinator = new OgsSingleFlightRefreshCoordinator();
@@ -71,6 +88,20 @@ namespace OgsStudio.Sdk
 
             Ota = new OgsOtaClient(options, profile, Bridge, otaStateStore);
             RewardedAds = new OgsRewardedAdMediationRegistry();
+            Auth = new OgsAuthNamespace(this);
+            Players = new OgsPlayersNamespace(this);
+            Saves = new OgsSavesNamespace(this);
+            Catalog = new OgsCatalogNamespace(this);
+            Iap = new OgsIapNamespace(this);
+            Ads = new OgsAdsNamespace(this);
+            LiveOps = new OgsLiveOpsNamespace(this);
+            Mail = new OgsMailNamespace(this);
+            Leaderboards = new OgsLeaderboardsNamespace(this);
+            Art = new OgsArtNamespace(this);
+            Fonts = new OgsFontsNamespace(this);
+            I18n = new OgsI18nNamespace(this);
+            Analytics = new OgsAnalyticsNamespace(this);
+            Config = new OgsConfigNamespace(this);
         }
 
         private void LoadCachedRuntimeConfig()
@@ -131,6 +162,15 @@ namespace OgsStudio.Sdk
         public void OnMaintenance(Action<OgsMaintenanceInfo> listener) { if (listener != null) _maintenanceListeners.Add(listener); }
         public void OnForceUpdate(Action<string, string> listener) { if (listener != null) _forceUpdateListeners.Add(listener); }
         public void OnKillSwitch(Action<string, string> listener) { if (listener != null) _killSwitchListeners.Add(listener); }
+
+        public Dictionary<string, object> GetPublicFlags()
+        {
+            if (_cachedRuntimeConfig?.featureFlags != null)
+            {
+                return new Dictionary<string, object>(_cachedRuntimeConfig.featureFlags, StringComparer.Ordinal);
+            }
+            return new Dictionary<string, object>(StringComparer.Ordinal);
+        }
 
         public bool GetFlagBool(string key, bool defaultValue = false)
         {
@@ -1014,5 +1054,458 @@ namespace OgsStudio.Sdk
             };
             return OgsMiniJson.Serialize(req.ToDictionary());
         }
+
+        // --- Wave 7B Internal Game Services Bridge Dispatch ---
+
+        internal IOgsGameServicesNativeBridge RequireGameServicesBridge(string methodName)
+        {
+            if (GameServicesBridge == null)
+            {
+                throw new OgsValidationException($"Native bridge does not implement IOgsGameServicesNativeBridge for '{methodName}'.");
+            }
+            return GameServicesBridge;
+        }
+
+        internal Task<string> RunGameServicesAsync(string asyncMethodName, string payloadJson, Func<IOgsGameServicesNativeBridge, string> blocking)
+        {
+            OgsNativeBridgeSecurity.AssertProfileMethodAllowed(Profile.BuildProfile, asyncMethodName);
+            return OgsNativeAsyncExecutor.RunAsync(
+                AsyncBridge,
+                asyncMethodName,
+                payloadJson,
+                () => blocking(RequireGameServicesBridge(asyncMethodName)));
+        }
+
+        internal string ResolveCatalogBuildProfile(string requested)
+        {
+            string norm = string.IsNullOrWhiteSpace(requested) ? "" : requested.Trim().ToUpperInvariant();
+            if (string.Equals(Profile.BuildProfile, "STORE_SAFE", StringComparison.Ordinal))
+            {
+                if (!string.IsNullOrEmpty(norm) && !string.Equals(norm, "STORE_SAFE", StringComparison.Ordinal))
+                {
+                    throw new OgsPolicyException($"buildProfile '{requested}' is forbidden under STORE_SAFE build profile.");
+                }
+                return "STORE_SAFE";
+            }
+            return string.IsNullOrEmpty(norm) ? Profile.BuildProfile : norm;
+        }
+
+        internal Task<string> TrackEventBridgeAsync(string eventName, Dictionary<string, object> props)
+        {
+            var payload = OgsMiniJson.Serialize(new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["event"] = eventName ?? "",
+                ["props"] = props ?? new Dictionary<string, object>(StringComparer.Ordinal)
+            });
+            return OgsNativeAsyncExecutor.RunAsync(
+                AsyncBridge,
+                "trackEvent",
+                payload,
+                () => RequireSecurityBridge("trackEvent").TrackEventJson(payload));
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Wave 7B: 14 Ergonomic Unity C# Namespace Facades
+    // ------------------------------------------------------------------------
+
+    public sealed class OgsAuthNamespace
+    {
+        private readonly OgsClient _c;
+        internal OgsAuthNamespace(OgsClient client) { _c = client; }
+
+        public Task<OgsAuthTokenPair> LoginGuestAsync(string deviceIdHash, string locale = null, string captchaProvider = null, string captchaToken = null, string deviceProof = null, string deviceId = null) =>
+            _c.LoginGuestAsync(deviceIdHash, locale, captchaProvider, captchaToken, deviceProof, deviceId);
+        public Task<OgsAuthTokenPair> LoginOidcAsync(string provider, string idToken, string nonce = "", string deviceProof = null, string deviceId = null) =>
+            _c.LoginOidcAsync(provider, idToken, nonce, deviceProof, deviceId);
+        public Task<OgsAuthTokenPair> RefreshTokenAsync(string refreshToken = null) => _c.RefreshTokenAsync(refreshToken);
+        public Task<bool> LogoutAsync(string refreshTokenOverride = null) => _c.LogoutAsync(refreshTokenOverride);
+        public Task<Dictionary<string, object>> LogoutAllAsync(string stepUpToken = null) => _c.LogoutAllAsync(stepUpToken);
+        public Task<Dictionary<string, object>> DeleteAccountAsync(string reason = null, string stepUpToken = null) => _c.DeleteAccountAsync(reason, stepUpToken);
+        public Task<Dictionary<string, object>> ListSessionsAsync() => _c.ListSessionsAsync();
+        public Task<Dictionary<string, object>> EnrollTotpAsync(string issuer = null, string stepUpToken = null) => _c.EnrollTotpAsync(issuer, stepUpToken);
+        public Task<Dictionary<string, object>> ActivateTotpAsync(string code) => _c.ActivateTotpAsync(code);
+        public Task<bool> DisableTotpAsync(string stepUpToken) => _c.DisableTotpAsync(stepUpToken);
+        public Task<Dictionary<string, object>> RegenerateRecoveryCodesAsync(string stepUpToken) => _c.RegenerateRecoveryCodesAsync(stepUpToken);
+        public Task<Dictionary<string, object>> VerifyStepUpAsync(string challengeId, string method, string proofCode) => _c.VerifyStepUpAsync(challengeId, method, proofCode);
+        public Task<Dictionary<string, object>> TrustDeviceAsync(string deviceName = null, string stepUpToken = null, int trustDays = 30) => _c.TrustDeviceAsync(deviceName, stepUpToken, trustDays);
+        public Task<Dictionary<string, object>> ListDevicesAsync() => _c.ListDevicesAsync();
+        public Task<Dictionary<string, object>> RevokeDeviceAsync(string deviceId, string stepUpToken = null) => _c.RevokeDeviceAsync(deviceId, stepUpToken);
+        public Task<string> SignDeviceProofAsync(string nonce, string tenantId = null, string deviceId = null) => _c.SignDeviceProofAsync(nonce, tenantId, deviceId);
+        public Task<OgsAltchaChallenge> FetchCaptchaChallengeAsync(string action = "login") => _c.FetchCaptchaChallengeAsync(action);
+        public Task<OgsAltchaSolution> SolveAltchaChallengeAsync(OgsAltchaChallenge challenge) => _c.SolveAltchaChallengeAsync(challenge);
+        public Task<OgsPasskeyBeginResponse> PasskeyRegisterBeginAsync(string label = "") => _c.PasskeyRegisterBeginAsync(label);
+        public Task<OgsPasskeySummary> PasskeyRegisterFinishAsync(OgsPasskeyFinishRequest request) => _c.PasskeyRegisterFinishAsync(request);
+        public Task<OgsPasskeyBeginResponse> PasskeyLoginBeginAsync(string username = "") => _c.PasskeyLoginBeginAsync(username);
+        public Task<OgsAuthTokenPair> PasskeyLoginFinishAsync(OgsPasskeyFinishRequest request) => _c.PasskeyLoginFinishAsync(request);
+    }
+
+    public sealed class OgsPlayersNamespace
+    {
+        private readonly OgsClient _c;
+        internal OgsPlayersNamespace(OgsClient client) { _c = client; }
+
+        public async Task<OgsPlayerProfile> GetProfileAsync()
+        {
+            string raw = await _c.RunGameServicesAsync("getProfile", "{}", b => b.GetProfileJson("{}"));
+            return OgsPlayerProfile.FromDictionary(OgsJsonHelpers.UnwrapNativeEnvelopeObject(raw, "getProfile"));
+        }
+
+        public async Task<OgsPlayerProfile> UpdateProfileAsync(OgsUpdateProfileRequest request)
+        {
+            string payload = OgsMiniJson.Serialize((request ?? new OgsUpdateProfileRequest()).ToDictionary());
+            string raw = await _c.RunGameServicesAsync("updateProfile", payload, b => b.UpdateProfileJson(payload));
+            return OgsPlayerProfile.FromDictionary(OgsJsonHelpers.UnwrapNativeEnvelopeObject(raw, "updateProfile"));
+        }
+
+        public Task<bool> SyncRoleAsync(OgsPlayerRoleReport report) => _c.UpsertPlayerRoleAsync(report);
+
+        public async Task<OgsPlayerRolesListResponse> ListRolesAsync(string serverId = null)
+        {
+            var dict = new Dictionary<string, object>(StringComparer.Ordinal);
+            if (!string.IsNullOrEmpty(serverId)) dict["server_id"] = serverId;
+            string payload = OgsMiniJson.Serialize(dict);
+            string raw = await _c.RunGameServicesAsync("listRoles", payload, b => b.ListRolesJson(payload));
+            return OgsPlayerRolesListResponse.FromDictionary(OgsJsonHelpers.UnwrapNativeEnvelopeObject(raw, "listRoles"));
+        }
+    }
+
+    public sealed class OgsSavesNamespace
+    {
+        private readonly OgsClient _c;
+        internal OgsSavesNamespace(OgsClient client) { _c = client; }
+
+        public async Task<OgsCloudSaveSummary[]> ListAsync()
+        {
+            string raw = await _c.RunGameServicesAsync("savesList", "{}", b => b.SavesListJson("{}"));
+            var data = OgsJsonHelpers.UnwrapNativeEnvelopeObject(raw, "savesList");
+            var list = OgsJsonHelpers.GetList(data, "slots");
+            if (list == null) return Array.Empty<OgsCloudSaveSummary>();
+            var outList = new List<OgsCloudSaveSummary>(list.Count);
+            foreach (var item in list)
+            {
+                if (item is Dictionary<string, object> d) outList.Add(OgsCloudSaveSummary.FromDictionary(d));
+            }
+            return outList.ToArray();
+        }
+
+        public async Task<OgsCloudSaveSlot> GetAsync(string slotKey)
+        {
+            if (string.IsNullOrWhiteSpace(slotKey)) throw new OgsValidationException("slotKey is required.");
+            string payload = OgsMiniJson.Serialize(new Dictionary<string, object>(StringComparer.Ordinal) { ["slot_key"] = slotKey });
+            string raw = await _c.RunGameServicesAsync("savesGet", payload, b => b.SavesGetJson(payload));
+            return OgsCloudSaveSlot.FromDictionary(OgsJsonHelpers.UnwrapNativeEnvelopeObject(raw, "savesGet"));
+        }
+
+        public Task<OgsCloudSaveSlot> PutAsync(string slotKey, Dictionary<string, object> savePayload, long? expectedRevision = null)
+        {
+            if (savePayload == null) throw new OgsValidationException("savePayload is required.");
+            return PutRawAsync(slotKey, OgsMiniJson.Serialize(savePayload), expectedRevision);
+        }
+
+        public async Task<OgsCloudSaveSlot> PutRawAsync(string slotKey, string payloadJson, long? expectedRevision = null)
+        {
+            if (string.IsNullOrWhiteSpace(slotKey)) throw new OgsValidationException("slotKey is required.");
+            if (string.IsNullOrWhiteSpace(payloadJson)) throw new OgsValidationException("payloadJson is required.");
+            var dict = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["slot_key"] = slotKey,
+                ["payload_json"] = payloadJson
+            };
+            if (expectedRevision.HasValue) dict["expected_revision"] = expectedRevision.Value;
+            string payload = OgsMiniJson.Serialize(dict);
+            string raw = await _c.RunGameServicesAsync("savesPut", payload, b => b.SavesPutJson(payload));
+            return OgsCloudSaveSlot.FromDictionary(OgsJsonHelpers.UnwrapNativeEnvelopeObject(raw, "savesPut"));
+        }
+
+        public async Task DeleteAsync(string slotKey)
+        {
+            if (string.IsNullOrWhiteSpace(slotKey)) throw new OgsValidationException("slotKey is required.");
+            string payload = OgsMiniJson.Serialize(new Dictionary<string, object>(StringComparer.Ordinal) { ["slot_key"] = slotKey });
+            string raw = await _c.RunGameServicesAsync("savesDelete", payload, b => b.SavesDeleteJson(payload));
+            OgsJsonHelpers.UnwrapNativeEnvelope(raw, "savesDelete");
+        }
+    }
+
+    public sealed class OgsCatalogNamespace
+    {
+        private readonly OgsClient _c;
+        internal OgsCatalogNamespace(OgsClient client) { _c = client; }
+
+        public async Task<OgsCatalogItemsResponse> ListItemsAsync(string locale = null, string buildProfile = null)
+        {
+            string bp = _c.ResolveCatalogBuildProfile(buildProfile);
+            string payload = OgsMiniJson.Serialize(new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["locale"] = string.IsNullOrEmpty(locale) ? _c.Options.Locale : locale,
+                ["build_profile"] = bp
+            });
+            string raw = await _c.RunGameServicesAsync("catalogListItems", payload, b => b.CatalogListItemsJson(payload));
+            return OgsCatalogItemsResponse.FromDictionary(OgsJsonHelpers.UnwrapNativeEnvelopeObject(raw, "catalogListItems"));
+        }
+    }
+
+    public sealed class OgsIapNamespace
+    {
+        private readonly OgsClient _c;
+        internal OgsIapNamespace(OgsClient client) { _c = client; }
+
+        public Task<OgsCheckoutSheetResponse> GetCheckoutSheetAsync(string skuId, string countryCode, OgsTargetScope scope = null) =>
+            _c.GetCheckoutSheetAsync(skuId, countryCode, scope);
+        public Task<OgsBillingOrderResponse> VerifyIapAsync(OgsIapVerifyRequest request, string idempotencyKey) =>
+            _c.VerifyIapAsync(request, idempotencyKey);
+    }
+
+    public sealed class OgsAdsNamespace
+    {
+        private readonly OgsClient _c;
+        internal OgsAdsNamespace(OgsClient client) { _c = client; }
+
+        public OgsRewardedAdMediationRegistry Mediation => _c.RewardedAds;
+        public Task<OgsAdIntentResponse> CreateIntentAsync(string placementId, OgsTargetScope scope = null) =>
+            _c.CreateAdIntentAsync(placementId, scope);
+        public Task<OgsAdIntentResponse> CreateAdIntentAsync(string placementId, OgsTargetScope scope = null) =>
+            _c.CreateAdIntentAsync(placementId, scope);
+    }
+
+    public sealed class OgsLiveOpsNamespace
+    {
+        private readonly OgsClient _c;
+        internal OgsLiveOpsNamespace(OgsClient client) { _c = client; }
+
+        public async Task<OgsLiveOpsOffersResponse> GetOffersAsync(string locale = null, string buildProfile = null)
+        {
+            string bp = _c.ResolveCatalogBuildProfile(buildProfile);
+            string payload = OgsMiniJson.Serialize(new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["locale"] = string.IsNullOrEmpty(locale) ? _c.Options.Locale : locale,
+                ["build_profile"] = bp
+            });
+            string raw = await _c.RunGameServicesAsync("liveopsGetOffers", payload, b => b.LiveOpsGetOffersJson(payload));
+            return OgsLiveOpsOffersResponse.FromDictionary(OgsJsonHelpers.UnwrapNativeEnvelopeObject(raw, "liveopsGetOffers"));
+        }
+
+        public async Task<OgsClaimCheckinResponse> ClaimCheckinAsync(int day, string cycleKey = null)
+        {
+            if (day < 1) throw new OgsValidationException("day must be >= 1.");
+            var dict = new Dictionary<string, object>(StringComparer.Ordinal) { ["day"] = day };
+            if (!string.IsNullOrEmpty(cycleKey)) dict["cycle_key"] = cycleKey;
+            string payload = OgsMiniJson.Serialize(dict);
+            string raw = await _c.RunGameServicesAsync("liveopsClaimCheckin", payload, b => b.LiveOpsClaimCheckinJson(payload));
+            return OgsClaimCheckinResponse.FromDictionary(OgsJsonHelpers.UnwrapNativeEnvelopeObject(raw, "liveopsClaimCheckin"));
+        }
+
+        public async Task<OgsRedeemPromoResponse> RedeemPromoAsync(string code)
+        {
+            if (string.IsNullOrWhiteSpace(code) || code.Trim().Length < 3) throw new OgsValidationException("Promo code must be >= 3 chars.");
+            string payload = OgsMiniJson.Serialize(new Dictionary<string, object>(StringComparer.Ordinal) { ["code"] = code.Trim() });
+            string raw = await _c.RunGameServicesAsync("liveopsRedeemPromo", payload, b => b.LiveOpsRedeemPromoJson(payload));
+            return OgsRedeemPromoResponse.FromDictionary(OgsJsonHelpers.UnwrapNativeEnvelopeObject(raw, "liveopsRedeemPromo"));
+        }
+    }
+
+    public sealed class OgsMailNamespace
+    {
+        private readonly OgsClient _c;
+        internal OgsMailNamespace(OgsClient client) { _c = client; }
+
+        public async Task<OgsMailMessage[]> ListAsync(int? limit = null)
+        {
+            var dict = new Dictionary<string, object>(StringComparer.Ordinal);
+            if (limit.HasValue) dict["limit"] = limit.Value;
+            string payload = OgsMiniJson.Serialize(dict);
+            string raw = await _c.RunGameServicesAsync("mailList", payload, b => b.MailListJson(payload));
+            var data = OgsJsonHelpers.UnwrapNativeEnvelopeObject(raw, "mailList");
+            var list = OgsJsonHelpers.GetList(data, "items");
+            if (list == null) return Array.Empty<OgsMailMessage>();
+            var outList = new List<OgsMailMessage>(list.Count);
+            foreach (var item in list)
+            {
+                if (item is Dictionary<string, object> d) outList.Add(OgsMailMessage.FromDictionary(d));
+            }
+            return outList.ToArray();
+        }
+
+        public async Task<OgsMailMessage> MarkReadAsync(string mailId)
+        {
+            if (string.IsNullOrWhiteSpace(mailId)) throw new OgsValidationException("mailId is required.");
+            string payload = OgsMiniJson.Serialize(new Dictionary<string, object>(StringComparer.Ordinal) { ["mail_id"] = mailId });
+            string raw = await _c.RunGameServicesAsync("mailMarkRead", payload, b => b.MailMarkReadJson(payload));
+            return OgsMailMessage.FromDictionary(OgsJsonHelpers.UnwrapNativeEnvelopeObject(raw, "mailMarkRead"));
+        }
+
+        public async Task<OgsClaimMailResponse> ClaimAsync(string mailId)
+        {
+            if (string.IsNullOrWhiteSpace(mailId)) throw new OgsValidationException("mailId is required.");
+            string payload = OgsMiniJson.Serialize(new Dictionary<string, object>(StringComparer.Ordinal) { ["mail_id"] = mailId });
+            string raw = await _c.RunGameServicesAsync("mailClaim", payload, b => b.MailClaimJson(payload));
+            return OgsClaimMailResponse.FromDictionary(OgsJsonHelpers.UnwrapNativeEnvelopeObject(raw, "mailClaim"));
+        }
+    }
+
+    public sealed class OgsLeaderboardsNamespace
+    {
+        private readonly OgsClient _c;
+        internal OgsLeaderboardsNamespace(OgsClient client) { _c = client; }
+
+        public async Task<OgsSubmitScoreResponse> SubmitAsync(string boardKey, long score, int durationSec, OgsSubmitScoreOptions options = null)
+        {
+            if (string.IsNullOrWhiteSpace(boardKey)) throw new OgsValidationException("boardKey is required.");
+            var dict = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["board_key"] = boardKey,
+                ["score"] = score,
+                ["duration_sec"] = durationSec
+            };
+            if (!string.IsNullOrEmpty(options?.season_id)) dict["season_id"] = options.season_id;
+            if (!string.IsNullOrEmpty(options?.nonce)) dict["nonce"] = options.nonce;
+            if (!string.IsNullOrEmpty(options?.proof_hmac)) dict["proof_hmac"] = options.proof_hmac;
+            if (options?.metadata != null) dict["metadata"] = options.metadata;
+            string payload = OgsMiniJson.Serialize(dict);
+            string raw = await _c.RunGameServicesAsync("leaderboardsSubmit", payload, b => b.LeaderboardsSubmitJson(payload));
+            return OgsSubmitScoreResponse.FromDictionary(OgsJsonHelpers.UnwrapNativeEnvelopeObject(raw, "leaderboardsSubmit"));
+        }
+
+        public async Task<OgsLeaderboardResponse> GetAsync(string boardKey, string season = null, int? limit = null, bool aroundMe = false)
+        {
+            if (string.IsNullOrWhiteSpace(boardKey)) throw new OgsValidationException("boardKey is required.");
+            var dict = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["board_key"] = boardKey,
+                ["aroundMe"] = aroundMe
+            };
+            if (!string.IsNullOrEmpty(season)) dict["season"] = season;
+            if (limit.HasValue) dict["limit"] = limit.Value;
+            string payload = OgsMiniJson.Serialize(dict);
+            string raw = await _c.RunGameServicesAsync("leaderboardsGet", payload, b => b.LeaderboardsGetJson(payload));
+            return OgsLeaderboardResponse.FromDictionary(OgsJsonHelpers.UnwrapNativeEnvelopeObject(raw, "leaderboardsGet"));
+        }
+    }
+
+    public sealed class OgsArtNamespace
+    {
+        private readonly OgsClient _c;
+        internal OgsArtNamespace(OgsClient client) { _c = client; }
+
+        public async Task<OgsArtManifestResult> GetActiveManifestAsync(string gameSlug = null, string locale = null, string cachedETag = null)
+        {
+            var dict = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["locale"] = string.IsNullOrEmpty(locale) ? _c.Options.Locale : locale
+            };
+            string slug = !string.IsNullOrEmpty(gameSlug) ? gameSlug : _c.Options.GameSlug;
+            if (!string.IsNullOrEmpty(slug)) dict["game_slug"] = slug;
+            if (!string.IsNullOrEmpty(cachedETag)) dict["cached_etag"] = cachedETag;
+            string payload = OgsMiniJson.Serialize(dict);
+            string raw = await _c.RunGameServicesAsync("artGetActiveManifest", payload, b => b.ArtGetActiveManifestJson(payload));
+            return OgsArtManifestResult.FromDictionary(OgsJsonHelpers.UnwrapNativeEnvelopeObject(raw, "artGetActiveManifest"));
+        }
+    }
+
+    public sealed class OgsFontsNamespace
+    {
+        private readonly OgsClient _c;
+        internal OgsFontsNamespace(OgsClient client) { _c = client; }
+
+        public async Task<OgsLocaleFontsResult> GetLocaleFontAsync(string locale = null, string gameSlug = null, string cachedETag = null)
+        {
+            var dict = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["locale"] = string.IsNullOrEmpty(locale) ? _c.Options.Locale : locale
+            };
+            string slug = !string.IsNullOrEmpty(gameSlug) ? gameSlug : _c.Options.GameSlug;
+            if (!string.IsNullOrEmpty(slug)) dict["game_slug"] = slug;
+            if (!string.IsNullOrEmpty(cachedETag)) dict["cached_etag"] = cachedETag;
+            string payload = OgsMiniJson.Serialize(dict);
+            string raw = await _c.RunGameServicesAsync("fontsGetLocaleFont", payload, b => b.FontsGetLocaleFontJson(payload));
+            return OgsLocaleFontsResult.FromDictionary(OgsJsonHelpers.UnwrapNativeEnvelopeObject(raw, "fontsGetLocaleFont"));
+        }
+    }
+
+    public sealed class OgsI18nNamespace
+    {
+        private readonly OgsClient _c;
+        internal OgsI18nNamespace(OgsClient client) { _c = client; }
+
+        public async Task<OgsI18nBundleResult> LoadBundleAsync(string locale = null, string gameSlug = null, string cachedETag = null)
+        {
+            var dict = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["locale"] = string.IsNullOrEmpty(locale) ? _c.Options.Locale : locale
+            };
+            string slug = !string.IsNullOrEmpty(gameSlug) ? gameSlug : _c.Options.GameSlug;
+            if (!string.IsNullOrEmpty(slug)) dict["game_slug"] = slug;
+            if (!string.IsNullOrEmpty(cachedETag)) dict["cached_etag"] = cachedETag;
+            string payload = OgsMiniJson.Serialize(dict);
+            string raw = await _c.RunGameServicesAsync("i18nLoadBundle", payload, b => b.I18nLoadBundleJson(payload));
+            return OgsI18nBundleResult.FromDictionary(OgsJsonHelpers.UnwrapNativeEnvelopeObject(raw, "i18nLoadBundle"));
+        }
+    }
+
+    public sealed class OgsAnalyticsNamespace
+    {
+        private readonly OgsClient _c;
+        private readonly object _pendingTrackLock = new object();
+        private readonly List<Task> _pendingTrackTasks = new List<Task>();
+        internal OgsAnalyticsNamespace(OgsClient client) { _c = client; }
+
+        public OgsTelemetryEvent Track(string eventName, Dictionary<string, object> props = null)
+        {
+            var ev = _c.Telemetry.Track(eventName, props);
+            if (ev != null)
+            {
+                Task trackTask = _c.TrackEventBridgeAsync(ev.@event, ev.props);
+                lock (_pendingTrackLock)
+                {
+                    _pendingTrackTasks.RemoveAll(t => t.IsCompleted);
+                    _pendingTrackTasks.Add(trackTask);
+                }
+            }
+            return ev;
+        }
+
+        public async Task<OgsAnalyticsIngestResponse> FlushAsync(string sessionId = null)
+        {
+            Task[] pending;
+            lock (_pendingTrackLock)
+            {
+                pending = _pendingTrackTasks.ToArray();
+                _pendingTrackTasks.Clear();
+            }
+            for (int i = 0; i < pending.Length; i++)
+            {
+                try
+                {
+                    await pending[i];
+                }
+                catch
+                {
+                    // Ignore individual bridge track failures so queued events still flush.
+                }
+            }
+            var dict = new Dictionary<string, object>(StringComparer.Ordinal);
+            if (!string.IsNullOrEmpty(sessionId)) dict["session_id"] = sessionId;
+            string payload = OgsMiniJson.Serialize(dict);
+            string raw = await _c.RunGameServicesAsync("analyticsFlush", payload, b => b.AnalyticsFlushJson(payload));
+            return OgsAnalyticsIngestResponse.FromDictionary(OgsJsonHelpers.UnwrapNativeEnvelopeObject(raw, "analyticsFlush"));
+        }
+
+        public void OnError(Action<OgsErrorReport> listener) => _c.Telemetry.OnError(listener);
+        public OgsErrorReport ReportError(Exception error, Dictionary<string, object> context = null) => _c.Telemetry.ReportError(error, context);
+    }
+
+    public sealed class OgsConfigNamespace
+    {
+        private readonly OgsClient _c;
+        internal OgsConfigNamespace(OgsClient client) { _c = client; }
+
+        public Dictionary<string, object> GetPublicFlags() => _c.GetPublicFlags();
+        public bool GetFlagBool(string key, bool defaultValue = false) => _c.GetFlagBool(key, defaultValue);
+        public string GetFlagString(string key, string defaultValue = "") => _c.GetFlagString(key, defaultValue);
+        public int GetFlagInt(string key, int defaultValue = 0) => _c.GetFlagInt(key, defaultValue);
+        public Task<OgsRuntimeConfigResponse> FetchRuntimeConfigAsync(string locale = null) => _c.FetchRuntimeConfigAsync(locale);
+        public void OnMaintenance(Action<OgsMaintenanceInfo> listener) => _c.OnMaintenance(listener);
+        public void OnForceUpdate(Action<string, string> listener) => _c.OnForceUpdate(listener);
+        public void OnKillSwitch(Action<string, string> listener) => _c.OnKillSwitch(listener);
     }
 }

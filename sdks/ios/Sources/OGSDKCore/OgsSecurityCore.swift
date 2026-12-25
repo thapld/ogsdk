@@ -612,13 +612,15 @@ public final class OGSTrustedDeviceCrypto: @unchecked Sendable {
         memoryKeys.removeValue(forKey: deviceId)
         lock.unlock()
         #if canImport(Security)
-        let tag = Data("\(keyTagPrefix)\(deviceId)".utf8)
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassKey,
-            kSecAttrApplicationTag as String: tag,
-            kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom
-        ]
-        _ = SecItemDelete(query as CFDictionary)
+        if useKeychain {
+            let tag = Data("\(keyTagPrefix)\(deviceId)".utf8)
+            let query: [String: Any] = [
+                kSecClass as String: kSecClassKey,
+                kSecAttrApplicationTag as String: tag,
+                kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom
+            ]
+            _ = SecItemDelete(query as CFDictionary)
+        }
         #endif
     }
 
@@ -798,8 +800,9 @@ public struct OGSErrorReport: Sendable, Equatable {
 }
 
 public final class OGSTelemetryClient: @unchecked Sendable {
+    private static let eventNamePattern = "^[a-zA-Z0-9._:-]{1,64}$"
     private static let sensitiveKeyPattern =
-        "(?i)(token|secret|password|passwd|otp|phone|email|authorization|cookie|credential|private_key|init_data|recovery_code|step_up|api_key|app_key|jwt|session)"
+        "(?i)(token|secret|password|passwd|otp|phone|email|authorization|cookie|credential|private_key|init_data|recovery_code|step_up|api_key|app_key|jwt|session|(?:^|[._-])ip(?:$|[._-])|(?:client|remote|user|source|src|peer)_?ip|ip_?addr(?:ess)?)"
     private static let phoneValuePattern = "^\\+[1-9][0-9]{6,14}$"
 
     private let appId: String
@@ -827,9 +830,11 @@ public final class OGSTelemetryClient: @unchecked Sendable {
 
     @discardableResult
     public func track(_ event: String, props: [String: OGSJSONValue] = [:]) -> OGSTelemetryEvent? {
-        let trimmed = event.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        let cleanName = String(trimmed.prefix(64))
+        let cleanName = event.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanName.isEmpty,
+              cleanName.range(of: Self.eventNamePattern, options: .regularExpression) != nil else {
+            return nil
+        }
         let redacted = Self.redactDictionary(props)
         let entry = OGSTelemetryEvent(
             event: cleanName,
@@ -851,6 +856,26 @@ public final class OGSTelemetryClient: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return queue.count
+    }
+
+    public func takeBatch(maxCount: Int = 50) -> [OGSTelemetryEvent] {
+        lock.withLock {
+            let cap = max(1, min(maxCount, 50))
+            let count = min(cap, queue.count)
+            let taken = Array(queue.prefix(count))
+            queue.removeFirst(count)
+            return taken
+        }
+    }
+
+    public func requeueFront(_ events: [OGSTelemetryEvent]) {
+        guard !events.isEmpty else { return }
+        lock.withLock {
+            let available = max(0, maxQueueSize - queue.count)
+            if available > 0 {
+                queue.insert(contentsOf: events.prefix(available), at: 0)
+            }
+        }
     }
 
     public func flush() async -> [OGSTelemetryEvent] {

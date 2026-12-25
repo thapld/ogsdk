@@ -838,8 +838,8 @@ class OgsTelemetryClient @JvmOverloads constructor(
 
     @JvmOverloads
     fun track(event: String, props: Map<String, Any?> = emptyMap()): OgsTelemetryEvent? {
-        val clean = event.trim().take(64)
-        if (clean.isEmpty()) return null
+        val clean = event.trim()
+        if (!EVENT_NAME_RE.matches(clean)) return null
         val entry = OgsTelemetryEvent(
             event = clean,
             timestampMs = System.currentTimeMillis(),
@@ -857,6 +857,25 @@ class OgsTelemetryClient @JvmOverloads constructor(
     }
 
     fun pendingCount(): Int = synchronized(lock) { queue.size }
+
+    fun takeBatch(maxCount: Int = 50): List<OgsTelemetryEvent> = synchronized(lock) {
+        val cap = maxCount.coerceIn(1, 50)
+        val out = ArrayList<OgsTelemetryEvent>(minOf(cap, queue.size))
+        while (out.size < cap && queue.isNotEmpty()) {
+            out.add(queue.removeFirst())
+        }
+        out
+    }
+
+    fun requeueFront(events: List<OgsTelemetryEvent>) {
+        synchronized(lock) {
+            for (i in events.size - 1 downTo 0) {
+                if (queue.size < maxQueueSize) {
+                    queue.addFirst(events[i])
+                }
+            }
+        }
+    }
 
     fun flush(): List<OgsTelemetryEvent> {
         val batch = synchronized(lock) {
@@ -917,8 +936,9 @@ class OgsTelemetryClient @JvmOverloads constructor(
     }
 
     companion object {
+        private val EVENT_NAME_RE = Regex("^[a-zA-Z0-9._:-]{1,64}$")
         private val SENSITIVE_KEY_RE = Regex(
-            "(?i)(token|secret|password|passwd|otp|phone|email|authorization|cookie|credential|private_key|init_data|recovery_code|step_up|api_key|app_key|jwt|session)"
+            "(?i)(token|secret|password|passwd|otp|phone|email|authorization|cookie|credential|private_key|init_data|recovery_code|step_up|api_key|app_key|jwt|session|(?:^|[._-])ip(?:$|[._-])|(?:client|remote|user|source|src|peer)_?ip|ip_?addr(?:ess)?)"
         )
         private val PHONE_E164_RE = Regex("^\\+[1-9][0-9]{6,14}$")
 
@@ -936,7 +956,10 @@ class OgsTelemetryClient @JvmOverloads constructor(
         }
 
         private fun redactValue(v: Any?): Any? = when (v) {
-            null, is Number, is Boolean -> v
+            null, is Boolean -> v
+            is Double -> if (v.isFinite()) v else null
+            is Float -> if (v.isFinite()) v else null
+            is Number -> v
             is String -> redactString(v)
             is Map<*, *> -> {
                 val m = LinkedHashMap<String, Any?>()

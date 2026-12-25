@@ -15,6 +15,7 @@ namespace OgsStudio.Sdk
     {
         public string BaseUrl = "https://api.ogs.example.com";
         public string AppId = "";
+        public string GameSlug = "";
         public string AppKey = "";
         public string TenantId = "";
         public string TenantHint = "";
@@ -71,6 +72,11 @@ namespace OgsStudio.Sdk
             {
                 dict["device_id"] = DeviceId;
                 dict["deviceId"] = DeviceId;
+            }
+            if (!string.IsNullOrEmpty(GameSlug))
+            {
+                dict["game_slug"] = GameSlug;
+                dict["gameSlug"] = GameSlug;
             }
             if (OtaPublicKeys != null && OtaPublicKeys.Count > 0)
             {
@@ -176,6 +182,23 @@ namespace OgsStudio.Sdk
     public sealed class OgsOtaVerificationException : OgsSdkException
     {
         public OgsOtaVerificationException(string code, string message) : base(code, message, 0) { }
+    }
+
+    /// <summary>
+    /// Structured HTTP 409 SAVE_REVISION_CONFLICT error carrying the current server slot so games can merge cleanly.
+    /// </summary>
+    public sealed class OgsSaveConflictException : OgsSdkException
+    {
+        public OgsCloudSaveSlot Current { get; }
+
+        public OgsSaveConflictException(
+            OgsCloudSaveSlot current,
+            string message = "Cloud save expected_revision does not match current server revision.",
+            string requestId = null)
+            : base("SAVE_REVISION_CONFLICT", message, 409, requestId)
+        {
+            Current = current;
+        }
     }
 
     public static class OgsContractValidator

@@ -173,6 +173,8 @@ import Foundation
             path: "/v1/manifest/\(gameSlug)",
             query: [
                 "tenant": config.tenantHint.isEmpty ? (config.tenantId.isEmpty ? nil : config.tenantId) : config.tenantHint,
+                "appId": config.appId,
+                "buildProfile": adapter.buildProfile,
                 "locale": locale ?? config.locale,
                 "platform": platform
             ],
@@ -1067,16 +1069,29 @@ private struct OGSObjCBillingAdapterBridge: OgsBillingAdapter {
 }
 
 @objc public final class OGSDK: NSObject, Sendable {
-    @objc public let config: OGSConfig
+    @objc public let initConfig: OGSConfig
+    @objc public let config: OGSConfigClient
     public let adapter: OgsBillingAdapter
     public let sessionStore: OGSSessionStore
     public let http: OGSHttpClient
     @objc public let manifest: OGSManifestClient
     @objc public let auth: OGSAuthClient
     @objc public let billing: OGSBillingClient
+    @objc public let iap: OGSBillingClient
     @objc public let ads: OGSAdsClient
     @objc public let ota: OGSOTAClient
     public let telemetry: OGSTelemetryClient
+    // Wave 7B: All 14 ergonomic Game Services namespaces
+    @objc public let players: OGSPlayersClient
+    @objc public let saves: OGSSavesClient
+    @objc public let catalog: OGSCatalogClient
+    @objc public let liveops: OGSLiveOpsClient
+    @objc public let mail: OGSMailClient
+    @objc public let leaderboards: OGSLeaderboardsClient
+    @objc public let art: OGSArtClient
+    @objc public let fonts: OGSFontsClient
+    @objc public let i18n: OGSI18nClient
+    @objc public let analytics: OGSAnalyticsClient
 
     @objc public var buildProfile: String { adapter.buildProfile }
     @objc public var allowedProviders: [String] { adapter.allowedProviders }
@@ -1141,15 +1156,31 @@ private struct OGSObjCBillingAdapterBridge: OgsBillingAdapter {
                 }
             }
         )
-        self.config = config
+        let manifestClient = OGSManifestClient(config: config, adapter: adapter, http: httpClient)
+        let billingClient = OGSBillingClient(adapter: adapter, http: httpClient)
+        let telemetryClient = OGSTelemetryClient(appId: config.appId, buildProfile: adapter.buildProfile)
+
+        self.initConfig = config
+        self.config = OGSConfigClient(initConfig: config, manifest: manifestClient)
         self.adapter = adapter
         self.sessionStore = resolvedSessionStore
         self.http = httpClient
-        self.manifest = OGSManifestClient(config: config, adapter: adapter, http: httpClient)
+        self.manifest = manifestClient
         self.auth = authClient
-        self.billing = OGSBillingClient(adapter: adapter, http: httpClient)
+        self.billing = billingClient
+        self.iap = billingClient
         self.ads = OGSAdsClient(http: httpClient)
-        self.telemetry = OGSTelemetryClient(appId: config.appId, buildProfile: adapter.buildProfile)
+        self.telemetry = telemetryClient
+        self.players = OGSPlayersClient(http: httpClient, auth: authClient)
+        self.saves = OGSSavesClient(http: httpClient)
+        self.catalog = OGSCatalogClient(config: config, adapter: adapter, http: httpClient)
+        self.liveops = OGSLiveOpsClient(config: config, adapter: adapter, http: httpClient)
+        self.mail = OGSMailClient(http: httpClient)
+        self.leaderboards = OGSLeaderboardsClient(http: httpClient)
+        self.art = OGSArtClient(config: config, manifest: manifestClient)
+        self.fonts = OGSFontsClient(config: config, manifest: manifestClient)
+        self.i18n = OGSI18nClient(config: config, manifest: manifestClient, http: httpClient)
+        self.analytics = OGSAnalyticsClient(telemetry: telemetryClient, http: httpClient)
         self.ota = OGSOTAClient(
             config: config,
             adapter: adapter,

@@ -87,6 +87,14 @@ paths:
           in: query
           required: false
           schema: { type: string }
+        - name: appId
+          in: query
+          required: false
+          schema: { type: string }
+        - name: buildProfile
+          in: query
+          required: false
+          schema: { type: string, enum: [STORE_SAFE, WEB_PORTAL_MINIAPP] }
         - name: locale
           in: query
           required: false
@@ -1163,6 +1171,378 @@ paths:
         '400':
           $ref: '#/components/responses/ErrorResponse'
 
+  /v1/player/profile:
+    get:
+      tags: [GameServices]
+      operationId: getPlayerProfile
+      summary: Fetch authenticated player profile, linked providers, MFA status, roles, and read-only managed wallet balances
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Player profile summary
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PlayerProfileResponse' }
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+    put:
+      tags: [GameServices]
+      operationId: updatePlayerProfile
+      summary: Update player display_name, HTTPS avatar_url, locale, and safe metadata
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdateProfileRequest' }
+      responses:
+        '200':
+          description: Updated player profile
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PlayerProfileResponse' }
+        '400':
+          $ref: '#/components/responses/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /v1/saves:
+    get:
+      tags: [GameServices]
+      operationId: listCloudSaves
+      summary: List cloud save slot summaries for the authenticated player (max 20 slots)
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Player cloud save summaries
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [slots]
+                properties:
+                  slots:
+                    type: array
+                    items: { $ref: '#/components/schemas/CloudSaveSummary' }
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /v1/saves/{slotKey}:
+    get:
+      tags: [GameServices]
+      operationId: getCloudSave
+      summary: Read a cloud save slot with current revision and payload
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: slotKey
+          in: path
+          required: true
+          schema: { type: string, pattern: '^[a-zA-Z0-9._-]{1,64}$' }
+      responses:
+        '200':
+          description: Cloud save slot
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CloudSaveSlot' }
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+        '404':
+          $ref: '#/components/responses/ErrorResponse'
+    put:
+      tags: [GameServices]
+      operationId: putCloudSave
+      summary: Create or atomically update a cloud save slot using optimistic revision CAS (max 256 KB)
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: slotKey
+          in: path
+          required: true
+          schema: { type: string, pattern: '^[a-zA-Z0-9._-]{1,64}$' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PutCloudSaveRequest' }
+      responses:
+        '200':
+          description: Saved slot with incremented revision
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CloudSaveSlot' }
+        '409':
+          description: Optimistic CAS revision conflict returning current server slot for merge
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SaveRevisionConflictResponse' }
+        '413':
+          $ref: '#/components/responses/ErrorResponse'
+        '422':
+          $ref: '#/components/responses/ErrorResponse'
+    delete:
+      tags: [GameServices]
+      operationId: deleteCloudSave
+      summary: Delete a cloud save slot owned by the authenticated player
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: slotKey
+          in: path
+          required: true
+          schema: { type: string, pattern: '^[a-zA-Z0-9._-]{1,64}$' }
+      responses:
+        '204':
+          description: Cloud save slot deleted
+        '404':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /v1/catalog/items:
+    get:
+      tags: [GameServices]
+      operationId: listCatalogItems
+      summary: List active localized catalog items filtered fail-closed by buildProfile (defaults to STORE_SAFE)
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: locale
+          in: query
+          schema: { type: string, default: en }
+        - name: buildProfile
+          in: query
+          schema: { $ref: '#/components/schemas/BuildProfile' }
+      responses:
+        '200':
+          description: Active catalog items
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CatalogItemsResponse' }
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /v1/liveops/offers:
+    get:
+      tags: [GameServices]
+      operationId: getLiveOpsOffers
+      summary: Fetch active LiveOps offers and daily check-in cycle status for the authenticated player
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: locale
+          in: query
+          schema: { type: string, default: en }
+        - name: buildProfile
+          in: query
+          schema: { $ref: '#/components/schemas/BuildProfile' }
+      responses:
+        '200':
+          description: LiveOps offers and check-in progress
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LiveOpsOffersResponse' }
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /v1/liveops/checkin/claim:
+    post:
+      tags: [GameServices]
+      operationId: claimLiveOpsCheckin
+      summary: Atomically claim a sequential daily check-in reward (idempotent managed wallet credit)
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ClaimCheckinRequest' }
+      responses:
+        '200':
+          description: Check-in reward claimed
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ClaimCheckinResponse' }
+        '409':
+          $ref: '#/components/responses/ErrorResponse'
+        '422':
+          $ref: '#/components/responses/ErrorResponse'
+        '503':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /v1/liveops/promo/redeem:
+    post:
+      tags: [GameServices]
+      operationId: redeemLiveOpsPromo
+      summary: Atomically redeem a promo code with per-user/global caps and brute-force throttling
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RedeemPromoRequest' }
+      responses:
+        '200':
+          description: Promo code redeemed
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RedeemPromoResponse' }
+        '404':
+          $ref: '#/components/responses/ErrorResponse'
+        '409':
+          $ref: '#/components/responses/ErrorResponse'
+        '410':
+          $ref: '#/components/responses/ErrorResponse'
+        '429':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /v1/mail:
+    get:
+      tags: [GameServices]
+      operationId: listPlayerMail
+      summary: List non-expired inbox messages for the authenticated player (newest first, max 50)
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 50, default: 20 }
+      responses:
+        '200':
+          description: Player inbox messages
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/MailMessage' }
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /v1/mail/{mailId}/read:
+    post:
+      tags: [GameServices]
+      operationId: markPlayerMailRead
+      summary: Mark a player inbox message as read
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: mailId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Updated mail message
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MailMessage' }
+        '404':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /v1/mail/{mailId}/claim:
+    post:
+      tags: [GameServices]
+      operationId: claimPlayerMail
+      summary: Atomically claim attachments from a player inbox message (single-claim with idempotent ledger credit)
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: mailId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Mail attachments claimed
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ClaimMailResponse' }
+        '404':
+          $ref: '#/components/responses/ErrorResponse'
+        '409':
+          $ref: '#/components/responses/ErrorResponse'
+        '410':
+          $ref: '#/components/responses/ErrorResponse'
+        '503':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /v1/leaderboards/{boardKey}/submit:
+    post:
+      tags: [GameServices]
+      operationId: submitLeaderboardScore
+      summary: Submit a score with server-side anti-cheat rate validation, optional HMAC proof, and best-score-wins upsert
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: boardKey
+          in: path
+          required: true
+          schema: { type: string, pattern: '^[a-zA-Z0-9._-]{1,64}$' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SubmitScoreRequest' }
+      responses:
+        '200':
+          description: Score accepted
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SubmitScoreResponse' }
+        '404':
+          $ref: '#/components/responses/ErrorResponse'
+        '409':
+          $ref: '#/components/responses/ErrorResponse'
+        '422':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /v1/leaderboards/{boardKey}:
+    get:
+      tags: [GameServices]
+      operationId: getLeaderboard
+      summary: Query ranked leaderboard entries and caller rank for a board and season
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: boardKey
+          in: path
+          required: true
+          schema: { type: string, pattern: '^[a-zA-Z0-9._-]{1,64}$' }
+        - name: season
+          in: query
+          schema: { type: string }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+        - name: aroundMe
+          in: query
+          schema: { type: boolean, default: false }
+      responses:
+        '200':
+          description: Ranked leaderboard response
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LeaderboardResponse' }
+        '404':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /v1/analytics/events:
+    post:
+      tags: [GameServices]
+      operationId: ingestAnalyticsEvents
+      summary: Ingest up to 50 gameplay analytics events per batch (max 64 KB) with strict server-side zero-PII redaction
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AnalyticsIngestRequest' }
+      responses:
+        '202':
+          description: Events accepted for storage
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [accepted]
+                properties:
+                  accepted: { type: integer, minimum: 1, maximum: 50 }
+        '400':
+          $ref: '#/components/responses/ErrorResponse'
+        '413':
+          $ref: '#/components/responses/ErrorResponse'
+
 components:
   securitySchemes:
     bearerAuth:
@@ -1356,6 +1736,7 @@ components:
         tenant_id: { type: string }
         app_id: { type: string }
         label: { type: string, maxLength: 64 }
+        device_id: { type: string, maxLength: 128 }
         credential: { type: object }
 
     PasskeySummary:
@@ -1695,3 +2076,291 @@ components:
         signature: { type: string }
         risk_tier: { type: string, enum: [low, medium, high] }
         expires_at: { type: integer, format: int64 }
+
+    RewardItem:
+      type: object
+      required: [type]
+      properties:
+        type: { type: string, enum: [CURRENCY, ITEM] }
+        currency: { type: string }
+        amount_dec: { $ref: '#/components/schemas/DecimalAmount' }
+        item_id: { type: string, maxLength: 64 }
+        quantity: { type: integer, format: int64, minimum: 1 }
+
+    PlayerBalance:
+      type: object
+      required: [currency, balance_dec]
+      properties:
+        currency: { type: string }
+        balance_dec: { $ref: '#/components/schemas/DecimalAmount' }
+
+    PlayerProfileResponse:
+      type: object
+      required: [openid, tenant_id, app_id, display_name, avatar_url, locale, linked_providers, mfa_enabled, roles, balances]
+      properties:
+        openid: { type: string }
+        tenant_id: { type: string }
+        app_id: { type: string }
+        display_name: { type: string, maxLength: 64 }
+        avatar_url: { type: string, maxLength: 512 }
+        locale: { type: string, maxLength: 16 }
+        linked_providers:
+          type: array
+          items: { type: string }
+        mfa_enabled: { type: boolean }
+        roles:
+          type: array
+          items: { $ref: '#/components/schemas/PlayerRoleReport' }
+        balances:
+          type: array
+          items: { $ref: '#/components/schemas/PlayerBalance' }
+
+    UpdateProfileRequest:
+      type: object
+      properties:
+        display_name: { type: string, maxLength: 64 }
+        avatar_url: { type: string, maxLength: 512 }
+        locale: { type: string, maxLength: 16 }
+        metadata: { type: object }
+
+    CloudSaveSummary:
+      type: object
+      required: [slot_key, revision, payload_sha256, size_bytes, updated_at]
+      properties:
+        slot_key: { type: string, pattern: '^[a-zA-Z0-9._-]{1,64}$' }
+        revision: { type: integer, format: int64, minimum: 1 }
+        payload_sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+        size_bytes: { type: integer, minimum: 0, maximum: 262144 }
+        updated_at: { type: string, format: date-time }
+
+    CloudSaveSlot:
+      type: object
+      required: [slot_key, revision, payload, payload_sha256, size_bytes, updated_at]
+      properties:
+        slot_key: { type: string, pattern: '^[a-zA-Z0-9._-]{1,64}$' }
+        revision: { type: integer, format: int64, minimum: 1 }
+        payload: { type: object }
+        payload_sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+        size_bytes: { type: integer, minimum: 0, maximum: 262144 }
+        updated_at: { type: string, format: date-time }
+
+    PutCloudSaveRequest:
+      type: object
+      required: [payload]
+      properties:
+        expected_revision: { type: integer, format: int64, minimum: 0 }
+        payload: { type: object }
+
+    SaveRevisionConflictResponse:
+      type: object
+      required: [code, message]
+      properties:
+        code: { type: string, enum: [SAVE_REVISION_CONFLICT] }
+        message: { type: string }
+        current: { $ref: '#/components/schemas/CloudSaveSlot' }
+
+    CatalogItemView:
+      type: object
+      required: [offer_id, title, currency, price_dec, tags, rewards, max_per_user, store_safe]
+      properties:
+        offer_id: { type: string }
+        sku_id: { type: string }
+        title: { type: string }
+        art_slot: { type: string }
+        currency: { type: string }
+        price_dec: { $ref: '#/components/schemas/DecimalAmount' }
+        tags:
+          type: array
+          items: { type: string }
+        rewards:
+          type: array
+          items: { $ref: '#/components/schemas/RewardItem' }
+        max_per_user: { type: integer, minimum: 0 }
+        store_safe: { type: boolean }
+        starts_at: { type: string, format: date-time }
+        expires_at: { type: string, format: date-time }
+
+    CatalogItemsResponse:
+      type: object
+      required: [build_profile, locale, items]
+      properties:
+        build_profile: { $ref: '#/components/schemas/BuildProfile' }
+        locale: { type: string }
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/CatalogItemView' }
+
+    CheckinDayReward:
+      type: object
+      required: [day, rewards]
+      properties:
+        day: { type: integer, minimum: 1 }
+        rewards:
+          type: array
+          items: { $ref: '#/components/schemas/RewardItem' }
+
+    CheckinStatusView:
+      type: object
+      required: [cycle_key, days, claimed_days, current_streak, can_claim_today, next_day]
+      properties:
+        cycle_key: { type: string }
+        days:
+          type: array
+          items: { $ref: '#/components/schemas/CheckinDayReward' }
+        claimed_days:
+          type: array
+          items: { type: integer, minimum: 1 }
+        current_streak: { type: integer, minimum: 0 }
+        can_claim_today: { type: boolean }
+        next_day: { type: integer, minimum: 0 }
+        last_claimed_at: { type: string, format: date-time }
+
+    LiveOpsOffersResponse:
+      type: object
+      required: [build_profile, locale, offers]
+      properties:
+        build_profile: { $ref: '#/components/schemas/BuildProfile' }
+        locale: { type: string }
+        offers:
+          type: array
+          items: { $ref: '#/components/schemas/CatalogItemView' }
+        checkin: { $ref: '#/components/schemas/CheckinStatusView' }
+
+    ClaimCheckinRequest:
+      type: object
+      required: [day]
+      properties:
+        cycle_key: { type: string }
+        day: { type: integer, minimum: 1 }
+
+    ClaimCheckinResponse:
+      type: object
+      required: [cycle_key, day, streak_count, rewards, claimed_at]
+      properties:
+        cycle_key: { type: string }
+        day: { type: integer, minimum: 1 }
+        streak_count: { type: integer, minimum: 1 }
+        rewards:
+          type: array
+          items: { $ref: '#/components/schemas/RewardItem' }
+        ledger_tx_id: { type: string }
+        claimed_at: { type: string, format: date-time }
+
+    RedeemPromoRequest:
+      type: object
+      required: [code]
+      properties:
+        code: { type: string, minLength: 3, maxLength: 64 }
+
+    RedeemPromoResponse:
+      type: object
+      required: [redemption_id, rewards, redeemed_at]
+      properties:
+        redemption_id: { type: string }
+        code_prefix: { type: string }
+        rewards:
+          type: array
+          items: { $ref: '#/components/schemas/RewardItem' }
+        ledger_tx_id: { type: string }
+        redeemed_at: { type: string, format: date-time }
+
+    MailMessage:
+      type: object
+      required: [mail_id, tenant_id, app_id, openid, title, body, attachments, created_at]
+      properties:
+        mail_id: { type: string }
+        tenant_id: { type: string }
+        app_id: { type: string }
+        openid: { type: string }
+        title: { type: string }
+        body: { type: string }
+        attachments:
+          type: array
+          items: { $ref: '#/components/schemas/RewardItem' }
+        expires_at: { type: string, format: date-time }
+        read_at: { type: string, format: date-time }
+        claimed_at: { type: string, format: date-time }
+        claim_tx_id: { type: string }
+        created_at: { type: string, format: date-time }
+
+    ClaimMailResponse:
+      type: object
+      required: [mail_id, claimed_at, rewards]
+      properties:
+        mail_id: { type: string }
+        claimed_at: { type: string, format: date-time }
+        rewards:
+          type: array
+          items: { $ref: '#/components/schemas/RewardItem' }
+        ledger_tx_id: { type: string }
+
+    SubmitScoreRequest:
+      type: object
+      required: [score, duration_sec]
+      properties:
+        score: { type: integer, format: int64, minimum: 0 }
+        duration_sec: { type: integer, minimum: 0 }
+        season_id: { type: string }
+        nonce: { type: string, minLength: 8, maxLength: 128 }
+        proof_hmac: { type: string, pattern: '^[0-9a-f]{64}$' }
+        metadata: { type: object }
+
+    SubmitScoreResponse:
+      type: object
+      required: [board_key, season_id, accepted, best_score, improved, rank]
+      properties:
+        board_key: { type: string }
+        season_id: { type: string }
+        accepted: { type: boolean }
+        best_score: { type: integer, format: int64 }
+        improved: { type: boolean }
+        rank: { type: integer, format: int64, minimum: 1 }
+
+    LeaderboardEntryView:
+      type: object
+      required: [rank, openid, display_name, score, duration_sec, submitted_at]
+      properties:
+        rank: { type: integer, format: int64, minimum: 1 }
+        openid: { type: string }
+        display_name: { type: string }
+        score: { type: integer, format: int64 }
+        duration_sec: { type: integer, minimum: 0 }
+        submitted_at: { type: string, format: date-time }
+
+    LeaderboardMeView:
+      type: object
+      required: [rank, score, total_players]
+      properties:
+        rank: { type: integer, format: int64, minimum: 0 }
+        score: { type: integer, format: int64 }
+        total_players: { type: integer, format: int64, minimum: 0 }
+
+    LeaderboardResponse:
+      type: object
+      required: [board_key, season_id, entries, me]
+      properties:
+        board_key: { type: string }
+        season_id: { type: string }
+        entries:
+          type: array
+          items: { $ref: '#/components/schemas/LeaderboardEntryView' }
+        me: { $ref: '#/components/schemas/LeaderboardMeView' }
+
+    AnalyticsEventInput:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string, pattern: '^[a-zA-Z0-9._:-]{1,64}$' }
+        props: { type: object }
+        client_ts: { type: integer, format: int64 }
+        session_id: { type: string, maxLength: 128 }
+
+    AnalyticsIngestRequest:
+      type: object
+      required: [events]
+      properties:
+        events:
+          type: array
+          minItems: 1
+          maxItems: 50
+          items: { $ref: '#/components/schemas/AnalyticsEventInput' }

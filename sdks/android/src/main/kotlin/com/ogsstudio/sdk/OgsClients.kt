@@ -188,6 +188,8 @@ class OgsManifestClient @JvmOverloads constructor(
             path = "/v1/manifest/$gameSlug",
             query = mapOf(
                 "tenant" to config.tenantHint.ifEmpty { config.tenantId.ifEmpty { null } },
+                "appId" to config.appId,
+                "buildProfile" to billingBridge.buildProfile(),
                 "locale" to locale,
                 "platform" to platform
             ),
@@ -862,7 +864,7 @@ class OgsAdsClient(private val http: OgsHttpClient) {
  * Exposes both direct Kotlin/Java APIs and @JvmStatic JSON delegators forwarding to OgsUnityBridge.
  */
 class OgsSdk @JvmOverloads constructor(
-    val config: OgsConfig,
+    config: OgsConfig,
     val billingBridge: OgsBillingBridge,
     transport: OgsHttpTransport = OgsUrlConnectionTransport(config.timeoutMs),
     sessionStore: OgsSessionStore? = null,
@@ -872,32 +874,48 @@ class OgsSdk @JvmOverloads constructor(
     telemetryExecutor: Executor? = null,
     onBootRollback: ((OgsOtaRollbackEvent) -> Unit)? = null
 ) {
+    val initConfig: OgsConfig = config
+
     val sessionStore: OgsSessionStore = sessionStore
-        ?: context?.let { OgsKeystoreSessionStore(it, config.appId) }
+        ?: context?.let { OgsKeystoreSessionStore(it, initConfig.appId) }
         ?: OgsInMemorySessionStore()
 
     val http: OgsHttpClient = OgsHttpClient(
-        baseUrl = config.baseUrl,
-        appKey = config.appKey,
+        baseUrl = initConfig.baseUrl,
+        appKey = initConfig.appKey,
         transport = transport,
         sessionStore = this.sessionStore,
-        allowInsecureLocalhost = config.allowInsecureLocalhost,
-        maxSafeRetries = config.maxSafeRetries
+        allowInsecureLocalhost = initConfig.allowInsecureLocalhost,
+        maxSafeRetries = initConfig.maxSafeRetries
     )
     private val resolvedConfigCacheStore: OgsConfigCacheStore? =
-        config.configCacheStore ?: context?.let { SharedPreferencesConfigCacheStore(it) }
-    val manifest: OgsManifestClient = OgsManifestClient(config, billingBridge, http, resolvedConfigCacheStore)
-    val auth: OgsAuthClient = OgsAuthClient(config, http, this.sessionStore)
+        initConfig.configCacheStore ?: context?.let { SharedPreferencesConfigCacheStore(it) }
+    val manifest: OgsManifestClient = OgsManifestClient(initConfig, billingBridge, http, resolvedConfigCacheStore)
+    val auth: OgsAuthClient = OgsAuthClient(initConfig, http, this.sessionStore)
     val billing: OgsBillingClient = OgsBillingClient(billingBridge, http)
+    val iap: OgsBillingClient = billing
     val ads: OgsAdsClient = OgsAdsClient(http)
-    val telemetry: OgsTelemetryClient = OgsTelemetryClient(config.appId, billingBridge.buildProfile())
+    val telemetry: OgsTelemetryClient = OgsTelemetryClient(initConfig.appId, billingBridge.buildProfile())
+
+    // Wave 7B: All 14 ergonomic Game Services namespaces
+    val players: OgsPlayersClient = OgsPlayersClient(http, auth)
+    val saves: OgsSavesClient = OgsSavesClient(http)
+    val catalog: OgsCatalogClient = OgsCatalogClient(initConfig, billingBridge, http)
+    val liveops: OgsLiveOpsClient = OgsLiveOpsClient(initConfig, billingBridge, http)
+    val mail: OgsMailClient = OgsMailClient(http)
+    val leaderboards: OgsLeaderboardsClient = OgsLeaderboardsClient(http)
+    val art: OgsArtClient = OgsArtClient(initConfig, manifest)
+    val fonts: OgsFontsClient = OgsFontsClient(initConfig, manifest)
+    val i18n: OgsI18nClient = OgsI18nClient(initConfig, manifest, http)
+    val analytics: OgsAnalyticsClient = OgsAnalyticsClient(telemetry, http)
+    val config: OgsConfigClient = OgsConfigClient(initConfig, manifest)
 
     init {
         http.configureSessionHooks(
             onServerTime = { hdr -> auth.sessionClock.observeServerTimeHeader(hdr) },
             ensureFreshSession = {
                 val rt = this.sessionStore.get()?.refreshToken
-                if (!rt.isNullOrEmpty() && rt.length >= 16 && auth.sessionClock.isExpiringSoon(config.proactiveRefreshThresholdSec)) {
+                if (!rt.isNullOrEmpty() && rt.length >= 16 && auth.sessionClock.isExpiringSoon(initConfig.proactiveRefreshThresholdSec)) {
                     auth.refreshToken()
                 }
             },
@@ -918,19 +936,19 @@ class OgsSdk @JvmOverloads constructor(
     }
 
     private val resolvedOtaStateStore: OgsOtaStateStore = otaStateStore
-        ?: config.otaStateStore
+        ?: initConfig.otaStateStore
         ?: context?.let { SharedPreferencesOtaStateStore(it) }
         ?: OgsInMemoryOtaStateStore()
 
     val ota: OgsOtaClient = if (telemetryExecutor != null) {
         OgsOtaClient(
-            config = config,
+            config = initConfig,
             billingBridge = billingBridge,
             http = http,
             binaryTransport = binaryTransport,
             watchdog = OgsOtaWatchdog(
-                timeoutMs = config.otaWatchdogTimeoutMs,
-                initialVersion = config.initialBundleVersion,
+                timeoutMs = initConfig.otaWatchdogTimeoutMs,
+                initialVersion = initConfig.initialBundleVersion,
                 stateStore = resolvedOtaStateStore
             ),
             telemetryExecutor = telemetryExecutor,
@@ -938,13 +956,13 @@ class OgsSdk @JvmOverloads constructor(
         )
     } else {
         OgsOtaClient(
-            config = config,
+            config = initConfig,
             billingBridge = billingBridge,
             http = http,
             binaryTransport = binaryTransport,
             watchdog = OgsOtaWatchdog(
-                timeoutMs = config.otaWatchdogTimeoutMs,
-                initialVersion = config.initialBundleVersion,
+                timeoutMs = initConfig.otaWatchdogTimeoutMs,
+                initialVersion = initConfig.initialBundleVersion,
                 stateStore = resolvedOtaStateStore
             ),
             onBootRollback = onBootRollback

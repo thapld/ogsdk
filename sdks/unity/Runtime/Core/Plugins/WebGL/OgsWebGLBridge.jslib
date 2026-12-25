@@ -43,7 +43,28 @@ mergeInto(LibraryManager.library, {
     revokeDevice: true,
     signDeviceProof: true,
     fetchCaptchaChallenge: true,
-    trackEvent: true
+    trackEvent: true,
+    getProfile: true,
+    updateProfile: true,
+    listRoles: true,
+    savesList: true,
+    savesGet: true,
+    savesPut: true,
+    savesDelete: true,
+    catalogListItems: true,
+    liveopsGetOffers: true,
+    liveopsClaimCheckin: true,
+    liveopsRedeemPromo: true,
+    mailList: true,
+    mailMarkRead: true,
+    mailClaim: true,
+    leaderboardsSubmit: true,
+    leaderboardsGet: true,
+    artGetActiveManifest: true,
+    fontsGetLocaleFont: true,
+    i18nLoadBundle: true,
+    analyticsFlush: true,
+    configGetPublicFlags: true
   },
 
   $OgsWebGL_ReservedNames: {
@@ -213,21 +234,171 @@ mergeInto(LibraryManager.library, {
     if (err.challenge && typeof err.challenge === "object") {
       out.challenge = err.challenge;
     }
+    if (err.current && typeof err.current === "object") {
+      out.current = err.current;
+    }
     return out;
+  },
+
+  $OgsWebGL_ExtractRawJsonField: function (jsonText, fieldName) {
+    if (typeof jsonText !== "string" || !jsonText || !fieldName) {
+      return null;
+    }
+    var len = jsonText.length;
+    var i = 0;
+    function skipWs() {
+      while (i < len) {
+        var ch = jsonText.charCodeAt(i);
+        if (ch === 32 || ch === 9 || ch === 10 || ch === 13) {
+          i += 1;
+        } else {
+          break;
+        }
+      }
+    }
+    function readString() {
+      if (i >= len || jsonText.charCodeAt(i) !== 34) return null;
+      var start = i;
+      i += 1;
+      while (i < len) {
+        var ch = jsonText.charCodeAt(i);
+        if (ch === 92) {
+          i += 2;
+        } else if (ch === 34) {
+          i += 1;
+          try {
+            return JSON.parse(jsonText.slice(start, i));
+          } catch (_e) {
+            return null;
+          }
+        } else {
+          i += 1;
+        }
+      }
+      return null;
+    }
+    function skipValue() {
+      skipWs();
+      if (i >= len) return -1;
+      var ch = jsonText.charCodeAt(i);
+      if (ch === 34) {
+        i += 1;
+        while (i < len) {
+          var c = jsonText.charCodeAt(i);
+          if (c === 92) {
+            i += 2;
+          } else if (c === 34) {
+            i += 1;
+            return i;
+          } else {
+            i += 1;
+          }
+        }
+        return -1;
+      }
+      if (ch === 123 || ch === 91) {
+        var depth = 0;
+        var inStr = false;
+        while (i < len) {
+          var cc = jsonText.charCodeAt(i);
+          if (inStr) {
+            if (cc === 92) {
+              i += 2;
+              continue;
+            }
+            if (cc === 34) inStr = false;
+          } else {
+            if (cc === 34) inStr = true;
+            else if (cc === 123 || cc === 91) depth += 1;
+            else if (cc === 125 || cc === 93) {
+              depth -= 1;
+              if (depth === 0) {
+                i += 1;
+                return i;
+              }
+            }
+          }
+          i += 1;
+        }
+        return -1;
+      }
+      while (i < len) {
+        var d = jsonText.charCodeAt(i);
+        if (d === 44 || d === 125 || d === 93 || d === 32 || d === 9 || d === 10 || d === 13) break;
+        i += 1;
+      }
+      return i;
+    }
+    skipWs();
+    if (i >= len || jsonText.charCodeAt(i) !== 123) return null;
+    i += 1;
+    while (i < len) {
+      skipWs();
+      if (i >= len || jsonText.charCodeAt(i) === 125) return null;
+      var key = readString();
+      if (key === null) return null;
+      skipWs();
+      if (i >= len || jsonText.charCodeAt(i) !== 58) return null;
+      i += 1;
+      skipWs();
+      var valStart = i;
+      var valEnd = skipValue();
+      if (valEnd < 0) return null;
+      if (key === fieldName) {
+        return jsonText.slice(valStart, valEnd);
+      }
+      skipWs();
+      if (i < len && jsonText.charCodeAt(i) === 44) {
+        i += 1;
+      } else {
+        return null;
+      }
+    }
+    return null;
   },
 
   $OgsWebGL_SendCallback__deps: ["$OgsWebGL_NormalizeError"],
   $OgsWebGL_SendCallback: function (gameObjectName, callbackMethod, requestId, ok, data, err) {
+    var rawSplices = [];
+    function prepareSlotForRaw(obj) {
+      if (!obj || typeof obj !== "object" || typeof obj.rawPayloadJson !== "string") {
+        return obj;
+      }
+      var sentinel = "__OGS_RAW_PAYLOAD_" + requestId + "_" + rawSplices.length + "__";
+      rawSplices.push({ token: JSON.stringify(sentinel), raw: obj.rawPayloadJson });
+      var copy = {};
+      var keys = Object.keys(obj);
+      for (var i = 0; i < keys.length; i++) {
+        var k = keys[i];
+        if (k !== "rawPayloadJson") {
+          copy[k] = obj[k];
+        }
+      }
+      copy.payload = sentinel;
+      copy.payload_json = obj.rawPayloadJson;
+      return copy;
+    }
+
     var envelope = {
       request_id: requestId,
       ok: Boolean(ok)
     };
     if (ok) {
-      envelope.data = data === undefined ? null : data;
+      envelope.data = data === undefined ? null : prepareSlotForRaw(data);
     } else {
-      envelope.error = OgsWebGL_NormalizeError(err);
+      var normErr = OgsWebGL_NormalizeError(err);
+      if (normErr && normErr.current && typeof normErr.current === "object") {
+        normErr.current = prepareSlotForRaw(normErr.current);
+      }
+      envelope.error = normErr;
     }
-    SendMessage(gameObjectName, callbackMethod, JSON.stringify(envelope));
+    var serialized = JSON.stringify(envelope);
+    for (var s = 0; s < rawSplices.length; s++) {
+      (function (token, rawVal) {
+        serialized = serialized.replace(token, function () { return rawVal; });
+      })(rawSplices[s].token, rawSplices[s].raw);
+    }
+    SendMessage(gameObjectName, callbackMethod, serialized);
   },
 
   $OgsWebGL_BuildInitConfig: function (src, fallbackProfile) {
@@ -272,6 +443,10 @@ mergeInto(LibraryManager.library, {
     var deviceId = p.deviceId || p.device_id || p.DeviceId;
     if (typeof deviceId === "string" && deviceId.length > 0) {
       cfg.deviceId = deviceId;
+    }
+    var gameSlug = p.gameSlug || p.game_slug || p.GameSlug;
+    if (typeof gameSlug === "string" && gameSlug.length > 0) {
+      cfg.gameSlug = gameSlug;
     }
     return cfg;
   },
@@ -452,6 +627,149 @@ mergeInto(LibraryManager.library, {
 
       case "trackEvent":
         return Promise.resolve({ tracked: sdk.track(p.event || "", p.props || {}) !== null });
+
+      case "getProfile":
+        return Promise.resolve(sdk.players.getProfile());
+
+      case "updateProfile":
+        return Promise.resolve(sdk.players.updateProfile(p));
+
+      case "listRoles":
+        return Promise.resolve(sdk.players.listRoles(p.server_id || p.serverId || undefined));
+
+      case "savesList":
+        return Promise.resolve(sdk.saves.list()).then(function (slots) {
+          return { slots: slots };
+        });
+
+      case "savesGet":
+        return Promise.resolve(sdk.saves.get(p.slot_key || p.slotKey || ""));
+
+      case "savesPut":
+        var putSlotKey = p.slot_key || p.slotKey || "";
+        var putExpRev = p.expected_revision !== undefined ? p.expected_revision : p.expectedRevision;
+        var rawSaveJson =
+          typeof p.payload_json === "string"
+            ? p.payload_json
+            : typeof p.payloadJson === "string"
+              ? p.payloadJson
+              : typeof p.__raw_payload_json === "string"
+                ? p.__raw_payload_json
+                : null;
+        if (rawSaveJson !== null) {
+          if (typeof sdk.saves.putRaw === "function") {
+            return Promise.resolve(sdk.saves.putRaw(putSlotKey, rawSaveJson, putExpRev));
+          }
+          return Promise.resolve(sdk.saves.put(putSlotKey, rawSaveJson, putExpRev));
+        }
+        return Promise.resolve(sdk.saves.put(putSlotKey, p.payload || {}, putExpRev));
+
+      case "savesDelete":
+        return Promise.resolve(sdk.saves.delete(p.slot_key || p.slotKey || "")).then(function () {
+          return { deleted: true };
+        });
+
+      case "catalogListItems":
+        return Promise.resolve(
+          sdk.catalog.listItems({
+            locale: p.locale || undefined,
+            buildProfile: p.build_profile || p.buildProfile || undefined
+          })
+        );
+
+      case "liveopsGetOffers":
+        return Promise.resolve(
+          sdk.liveops.getOffers({
+            locale: p.locale || undefined,
+            buildProfile: p.build_profile || p.buildProfile || undefined
+          })
+        );
+
+      case "liveopsClaimCheckin":
+        return Promise.resolve(
+          sdk.liveops.claimCheckin(p.day, p.cycle_key || p.cycleKey || undefined)
+        );
+
+      case "liveopsRedeemPromo":
+        return Promise.resolve(sdk.liveops.redeemPromo(p.code || ""));
+
+      case "mailList":
+        return Promise.resolve(sdk.mail.list(p.limit !== undefined ? p.limit : undefined)).then(function (items) {
+          return { items: items };
+        });
+
+      case "mailMarkRead":
+        return Promise.resolve(sdk.mail.markRead(p.mail_id || p.mailId || ""));
+
+      case "mailClaim":
+        return Promise.resolve(sdk.mail.claim(p.mail_id || p.mailId || ""));
+
+      case "leaderboardsSubmit":
+        return Promise.resolve(
+          sdk.leaderboards.submit(
+            p.board_key || p.boardKey || "",
+            p.score,
+            p.duration_sec !== undefined ? p.duration_sec : p.durationSec || 0,
+            {
+              season_id: p.season_id || p.seasonId || undefined,
+              nonce: p.nonce || undefined,
+              proof_hmac: p.proof_hmac || p.proofHmac || undefined,
+              metadata: p.metadata || undefined
+            }
+          )
+        );
+
+      case "leaderboardsGet":
+        return Promise.resolve(
+          sdk.leaderboards.get(p.board_key || p.boardKey || "", {
+            season: p.season || undefined,
+            limit: p.limit !== undefined ? p.limit : undefined,
+            aroundMe: Boolean(p.aroundMe || p.around_me)
+          })
+        );
+
+      case "artGetActiveManifest":
+        return Promise.resolve(
+          sdk.art.getActiveManifest(p.game_slug || p.gameSlug || undefined, {
+            locale: p.locale || undefined,
+            platform: p.platform || "WEB",
+            cachedETag: p.cached_etag || p.cachedETag || undefined
+          })
+        );
+
+      case "fontsGetLocaleFont":
+        return Promise.resolve(
+          sdk.fonts.getLocaleFont(
+            p.locale || undefined,
+            p.game_slug || p.gameSlug || undefined,
+            {
+              platform: p.platform || "WEB",
+              cachedETag: p.cached_etag || p.cachedETag || undefined
+            }
+          )
+        );
+
+      case "i18nLoadBundle":
+        return Promise.resolve(
+          sdk.i18n.loadBundle(
+            p.locale || undefined,
+            p.game_slug || p.gameSlug || undefined,
+            {
+              platform: p.platform || "WEB",
+              cachedETag: p.cached_etag || p.cachedETag || undefined
+            }
+          )
+        );
+
+      case "analyticsFlush":
+        return Promise.resolve(
+          sdk.analytics.flush(
+            p.session_id || p.sessionId ? { sessionId: p.session_id || p.sessionId } : undefined
+          )
+        );
+
+      case "configGetPublicFlags":
+        return Promise.resolve({ flags: sdk.config.getPublicFlags() });
 
       case "upsertRole":
         return Promise.resolve(sdk.upsertPlayerRole(p));
@@ -651,7 +969,7 @@ mergeInto(LibraryManager.library, {
     }
   },
 
-  OgsWebGL_InvokeAsync__deps: ["$OgsWebGL_DispatchMethod", "$OgsWebGL_SendCallback"],
+  OgsWebGL_InvokeAsync__deps: ["$OgsWebGL_DispatchMethod", "$OgsWebGL_SendCallback", "$OgsWebGL_ExtractRawJsonField"],
   OgsWebGL_InvokeAsync: function (requestIdPtr, methodPtr, payloadJsonPtr, gameObjectNamePtr, callbackMethodPtr) {
     var requestId = UTF8ToString(requestIdPtr);
     var method = UTF8ToString(methodPtr);
@@ -659,6 +977,7 @@ mergeInto(LibraryManager.library, {
     var gameObjectName = UTF8ToString(gameObjectNamePtr);
     var callbackMethod = UTF8ToString(callbackMethodPtr);
 
+    var rawSavePayload = method === "savesPut" ? OgsWebGL_ExtractRawJsonField(payloadText, "payload") : null;
     var payload;
     try {
       payload = payloadText ? JSON.parse(payloadText) : {};
@@ -668,6 +987,17 @@ mergeInto(LibraryManager.library, {
         message: "Invalid JSON payload for '" + method + "': " + String(parseErr)
       });
       return;
+    }
+    if (
+      method === "savesPut" &&
+      payload &&
+      typeof payload === "object" &&
+      typeof payload.payload_json !== "string" &&
+      typeof payload.payloadJson !== "string" &&
+      typeof rawSavePayload === "string" &&
+      rawSavePayload.charAt(0) === "{"
+    ) {
+      payload.__raw_payload_json = rawSavePayload;
     }
 
     try {

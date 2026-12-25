@@ -1,5 +1,32 @@
 import { assertDecimalAmount } from "./decimal.ts";
 import { OgsPolicyError, OgsValidationError } from "./errors.ts";
+import {
+  createAnalyticsNamespace,
+  createArtNamespace,
+  createCatalogNamespace,
+  createFontsNamespace,
+  createI18nNamespace,
+  createLeaderboardsNamespace,
+  createLiveOpsNamespace,
+  createMailNamespace,
+  createPlayersNamespace,
+  createSavesNamespace,
+  type GameServicesDeps,
+  type OgsAdsNamespace,
+  type OgsAnalyticsNamespace,
+  type OgsArtNamespace,
+  type OgsAuthNamespace,
+  type OgsCatalogNamespace,
+  type OgsConfigNamespace,
+  type OgsFontsNamespace,
+  type OgsI18nNamespace,
+  type OgsIapNamespace,
+  type OgsLeaderboardsNamespace,
+  type OgsLiveOpsNamespace,
+  type OgsMailNamespace,
+  type OgsPlayersNamespace,
+  type OgsSavesNamespace,
+} from "./gameservices.ts";
 import { OgsHttpTransport } from "./http.ts";
 import {
   OgsOtaClient,
@@ -96,7 +123,21 @@ export class OgsCoreClient {
   readonly ota: OgsOtaClient;
   readonly telemetry: OgsTelemetryClient;
   readonly trustedDevice: OgsTrustedDeviceManager;
-  protected readonly config: OgsInitConfig;
+  readonly auth: OgsAuthNamespace;
+  readonly players: OgsPlayersNamespace;
+  readonly saves: OgsSavesNamespace;
+  readonly catalog: OgsCatalogNamespace;
+  readonly iap: OgsIapNamespace;
+  readonly ads: OgsAdsNamespace;
+  readonly liveops: OgsLiveOpsNamespace;
+  readonly mail: OgsMailNamespace;
+  readonly leaderboards: OgsLeaderboardsNamespace;
+  readonly art: OgsArtNamespace;
+  readonly fonts: OgsFontsNamespace;
+  readonly i18n: OgsI18nNamespace;
+  readonly analytics: OgsAnalyticsNamespace;
+  readonly config: OgsConfigNamespace;
+  protected readonly initConfig: OgsInitConfig;
   protected readonly sessionStore: OgsSessionStore;
   protected readonly sessionClock: MonotonicSessionClock;
   protected readonly refreshCoordinator: CrossTabRefreshCoordinator;
@@ -121,7 +162,7 @@ export class OgsCoreClient {
       throw new OgsValidationError("A Fetch API implementation is required.");
     }
     this.profile = profile;
-    this.config = config;
+    this.initConfig = config;
     this.sessionStore = config.sessionStore ?? new InMemorySessionStore();
     this.sessionClock = new MonotonicSessionClock(config.monotonicNowMs);
     this.proactiveRefreshThresholdSec =
@@ -201,6 +242,89 @@ export class OgsCoreClient {
       fetchImpl,
       transport: this.transport,
     });
+
+    const gsDeps: GameServicesDeps = {
+      transport: this.transport,
+      telemetry: this.telemetry,
+      fetchImpl,
+      buildProfile: profile.buildProfile,
+      defaultLocale: config.locale ?? "en",
+      defaultGameSlug: config.gameSlug ?? config.appId,
+      allowInsecureLocalhost: config.allowInsecureLocalhost,
+      timeoutMs: config.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+      upsertPlayerRole: (report) => this.upsertPlayerRole(report),
+      fetchManifest: (slug, opts) => this.fetchManifest(slug, opts),
+      getCachedRuntimeConfig: () => this.getCachedRuntimeConfig(),
+    };
+
+    this.auth = this.createBaseAuthNamespace();
+    this.players = createPlayersNamespace(gsDeps);
+    this.saves = createSavesNamespace(gsDeps);
+    this.catalog = createCatalogNamespace(gsDeps);
+    this.iap = this.createBaseIapNamespace();
+    this.ads = {
+      createIntent: (req) => this.createAdIntent(req),
+      createAdIntent: (req) => this.createAdIntent(req),
+    };
+    this.liveops = createLiveOpsNamespace(gsDeps);
+    this.mail = createMailNamespace(gsDeps);
+    this.leaderboards = createLeaderboardsNamespace(gsDeps);
+    this.art = createArtNamespace(gsDeps);
+    this.fonts = createFontsNamespace(gsDeps);
+    this.i18n = createI18nNamespace(gsDeps);
+    this.analytics = createAnalyticsNamespace(gsDeps);
+    this.config = {
+      getPublicFlags: () => this.getPublicFlags(),
+      getFlagBool: (key, defaultValue) => this.getFlagBool(key, defaultValue),
+      getFlagString: (key, defaultValue) => this.getFlagString(key, defaultValue),
+      getFlagInt: (key, defaultValue) => this.getFlagInt(key, defaultValue),
+      getCachedRuntimeConfig: () => this.getCachedRuntimeConfig(),
+      fetchRuntimeConfig: (opts) => this.fetchRuntimeConfig(opts),
+      onMaintenance: (listener) => this.onMaintenance(listener),
+      onForceUpdate: (listener) => this.onForceUpdate(listener),
+      onKillSwitch: (listener) => this.onKillSwitch(listener),
+    };
+  }
+
+  protected createBaseAuthNamespace(): OgsAuthNamespace {
+    return {
+      getSession: () => this.getSession(),
+      clearSession: () => this.clearSession(),
+      fetchJwks: () => this.fetchJwks(),
+      loginGuest: (req) => this.loginGuest(req),
+      loginOidc: (provider, req) => this.loginOidc(provider, req),
+      passkeyRegisterBegin: (label, stepUpToken) => this.passkeyRegisterBegin(label, stepUpToken),
+      passkeyRegisterFinish: (req, stepUpToken) => this.passkeyRegisterFinish(req, stepUpToken),
+      registerPasskeyNative: (opts) => this.registerPasskeyNative(opts),
+      passkeyLoginBegin: (username) => this.passkeyLoginBegin(username),
+      passkeyLoginFinish: (req) => this.passkeyLoginFinish(req),
+      loginPasskeyNative: (opts) => this.loginPasskeyNative(opts),
+      listPasskeys: () => this.listPasskeys(),
+      deletePasskey: (credentialId, stepUpToken) => this.deletePasskey(credentialId, stepUpToken),
+      refreshToken: (override, deviceId) => this.refreshToken(override, deviceId),
+      logout: (override) => this.logout(override),
+      logoutAll: (stepUpToken) => this.logoutAll(stepUpToken),
+      deleteAccount: (opts) => this.deleteAccount(opts),
+      listSessions: () => this.listSessions(),
+      enrollTotp: (issuer, stepUpToken) => this.enrollTotp(issuer, stepUpToken),
+      activateTotp: (code) => this.activateTotp(code),
+      disableTotp: (stepUpToken) => this.disableTotp(stepUpToken),
+      regenerateRecoveryCodes: (stepUpToken) => this.regenerateRecoveryCodes(stepUpToken),
+      verifyStepUp: (req) => this.verifyStepUp(req),
+      trustDevice: (req, stepUpToken) => this.trustDevice(req, stepUpToken),
+      listDevices: () => this.listDevices(),
+      revokeDevice: (deviceId, stepUpToken) => this.revokeDevice(deviceId, stepUpToken),
+      signDeviceProof: (nonce, tenantId, deviceId) => this.signDeviceProof(nonce, tenantId, deviceId),
+      fetchCaptchaChallenge: (action, tenantId) => this.fetchCaptchaChallenge(action, tenantId),
+      solveAltchaChallenge: (challenge, opts) => this.solveAltchaChallenge(challenge, opts),
+    };
+  }
+
+  protected createBaseIapNamespace(): OgsIapNamespace {
+    return {
+      getCheckoutSheet: (req) => this.getCheckoutSheet(req),
+      verifyIap: (req, idempotencyKey) => this.verifyIap(req, idempotencyKey),
+    };
   }
 
   getSession(): OgsSession | null {
@@ -248,7 +372,7 @@ export class OgsCoreClient {
         return parts[0];
       }
     }
-    return this.config.deviceId;
+    return this.initConfig.deviceId;
   }
 
   protected persistSession(
@@ -266,7 +390,7 @@ export class OgsCoreClient {
   }
 
   private canRefreshSession(): boolean {
-    if (this.config.useCookieRefresh) {
+    if (this.initConfig.useCookieRefresh) {
       return this.sessionStore.get() !== null;
     }
     const rt = this.sessionStore.get()?.refresh_token;
@@ -274,7 +398,7 @@ export class OgsCoreClient {
   }
 
   protected resolveTenantId(override?: string): string {
-    const tenantId = override ?? this.config.tenantId;
+    const tenantId = override ?? this.initConfig.tenantId;
     if (!tenantId) {
       throw new OgsValidationError("tenant_id is required either in init config or request payload.");
     }
@@ -337,6 +461,10 @@ export class OgsCoreClient {
 
   getCachedRuntimeConfig(): RuntimeConfigResponse | null {
     return this.cachedRuntimeConfig;
+  }
+
+  getPublicFlags(): Readonly<Record<string, boolean | string | number>> {
+    return this.cachedRuntimeConfig?.featureFlags ?? {};
   }
 
   getFlagBool(key: string, defaultValue = false): boolean {
@@ -469,12 +597,12 @@ export class OgsCoreClient {
     const result = await this.transport.getCachedJson<RuntimeConfigResponse>({
       path: "/v1/runtime-config",
       query: {
-        appId: this.config.appId,
-        tenantHint: options?.tenantHint ?? this.config.tenantHint,
-        platform: options?.platform ?? this.config.platform ?? "WEB",
+        appId: this.initConfig.appId,
+        tenantHint: options?.tenantHint ?? this.initConfig.tenantHint,
+        platform: options?.platform ?? this.initConfig.platform ?? "WEB",
         buildProfile: this.profile.buildProfile,
-        version: this.config.version,
-        locale: options?.locale ?? this.config.locale ?? "en",
+        version: this.initConfig.version,
+        locale: options?.locale ?? this.initConfig.locale ?? "en",
       },
     });
 
@@ -514,9 +642,11 @@ export class OgsCoreClient {
         path: `/v1/manifest/${encodeURIComponent(safeSlug)}`,
         includeAppKey: true,
         query: {
-          tenant: options?.tenant ?? this.config.tenantHint ?? this.config.tenantId,
-          locale: options?.locale ?? this.config.locale ?? "en",
-          platform: options?.platform ?? this.config.manifestPlatform ?? "WEB",
+          tenant: options?.tenant ?? this.initConfig.tenantHint ?? this.initConfig.tenantId,
+          appId: this.initConfig.appId,
+          buildProfile: this.profile.buildProfile,
+          locale: options?.locale ?? this.initConfig.locale ?? "en",
+          platform: options?.platform ?? this.initConfig.manifestPlatform ?? "WEB",
         },
         extraHeaders: options?.cachedETag ? { "If-None-Match": options.cachedETag } : undefined,
       },
@@ -557,7 +687,7 @@ export class OgsCoreClient {
     if (request.device_id_hash.length < 16 || request.device_id_hash.length > 128) {
       throw new OgsValidationError("device_id_hash must be between 16 and 128 characters.");
     }
-    const useCookie = request.use_cookie ?? this.config.useCookieRefresh ?? false;
+    const useCookie = request.use_cookie ?? this.initConfig.useCookieRefresh ?? false;
     const boundDeviceId = this.resolveBoundDeviceId(request.device_id, request.device_proof);
     const session = await this.transport.requestJson<AuthTokenPairResponse>({
       method: "POST",
@@ -566,13 +696,13 @@ export class OgsCoreClient {
       extraHeaders: this.buildSecurityHeaders({ captcha: request }),
       body: {
         tenant_id: this.resolveTenantId(request.tenant_id),
-        app_id: request.app_id ?? this.config.appId,
+        app_id: request.app_id ?? this.initConfig.appId,
         device_id_hash: request.device_id_hash,
         ...(boundDeviceId ? { device_id: boundDeviceId } : {}),
-        ...(request.platform ?? this.config.platform
-          ? { platform: request.platform ?? this.config.platform }
+        ...(request.platform ?? this.initConfig.platform
+          ? { platform: request.platform ?? this.initConfig.platform }
           : {}),
-        locale: request.locale ?? this.config.locale,
+        locale: request.locale ?? this.initConfig.locale,
         ...(useCookie ? { use_cookie: true } : {}),
         ...(request.captcha_provider ? { captcha_provider: request.captcha_provider } : {}),
         ...(request.captcha_token ? { captcha_token: request.captcha_token } : {}),
@@ -588,7 +718,7 @@ export class OgsCoreClient {
     if (!request.id_token) {
       throw new OgsValidationError("id_token is required for OIDC authentication.");
     }
-    const useCookie = request.use_cookie ?? this.config.useCookieRefresh ?? false;
+    const useCookie = request.use_cookie ?? this.initConfig.useCookieRefresh ?? false;
     const boundDeviceId = this.resolveBoundDeviceId(request.device_id, request.device_proof);
     const session = await this.transport.requestJson<AuthTokenPairResponse>({
       method: "POST",
@@ -597,13 +727,13 @@ export class OgsCoreClient {
       extraHeaders: this.buildSecurityHeaders({ captcha: request }),
       body: {
         tenant_id: this.resolveTenantId(request.tenant_id),
-        app_id: request.app_id ?? this.config.appId,
+        app_id: request.app_id ?? this.initConfig.appId,
         id_token: request.id_token,
         nonce: request.nonce,
         display_name: request.display_name,
         ...(boundDeviceId ? { device_id: boundDeviceId } : {}),
-        ...(request.platform ?? this.config.platform
-          ? { platform: request.platform ?? this.config.platform }
+        ...(request.platform ?? this.initConfig.platform
+          ? { platform: request.platform ?? this.initConfig.platform }
           : {}),
         ...(useCookie ? { use_cookie: true } : {}),
       },
@@ -632,8 +762,8 @@ export class OgsCoreClient {
       extraHeaders: this.buildSecurityHeaders({ stepUpToken }),
       body: {
         ...request,
-        tenant_id: request.tenant_id ?? this.config.tenantId,
-        app_id: request.app_id ?? this.config.appId,
+        tenant_id: request.tenant_id ?? this.initConfig.tenantId,
+        app_id: request.app_id ?? this.initConfig.appId,
       },
     });
   }
@@ -667,14 +797,14 @@ export class OgsCoreClient {
       path: "/v1/auth/passkey/login/begin",
       body: {
         tenant_id: this.resolveTenantId(),
-        app_id: this.config.appId,
+        app_id: this.initConfig.appId,
         ...(username ? { username } : {}),
       },
     });
   }
 
   async passkeyLoginFinish(request: PasskeyFinishRequest): Promise<AuthTokenPairResponse> {
-    const useCookie = request.use_cookie ?? this.config.useCookieRefresh ?? false;
+    const useCookie = request.use_cookie ?? this.initConfig.useCookieRefresh ?? false;
     const boundDeviceId = this.resolveBoundDeviceId(request.device_id);
     const session = await this.transport.requestJson<AuthTokenPairResponse>({
       method: "POST",
@@ -683,10 +813,10 @@ export class OgsCoreClient {
       body: {
         ...request,
         tenant_id: this.resolveTenantId(request.tenant_id),
-        app_id: request.app_id ?? this.config.appId,
+        app_id: request.app_id ?? this.initConfig.appId,
         ...(boundDeviceId ? { device_id: boundDeviceId } : {}),
-        ...(request.platform ?? this.config.platform
-          ? { platform: request.platform ?? this.config.platform }
+        ...(request.platform ?? this.initConfig.platform
+          ? { platform: request.platform ?? this.initConfig.platform }
           : {}),
         ...(useCookie ? { use_cookie: true } : {}),
       },
@@ -745,7 +875,7 @@ export class OgsCoreClient {
   ): Promise<AuthTokenPairResponse> {
     return this.refreshCoordinator.runSingleFlight(async () => {
       const current = this.sessionStore.get();
-      const useCookie = Boolean(this.config.useCookieRefresh && !refreshTokenOverride);
+      const useCookie = Boolean(this.initConfig.useCookieRefresh && !refreshTokenOverride);
       const token = refreshTokenOverride ?? current?.refresh_token;
       if (!useCookie && (!token || token.length < 16)) {
         throw new OgsValidationError("A valid refresh_token (>= 16 chars) is required.");
@@ -753,7 +883,7 @@ export class OgsCoreClient {
       const boundDeviceId =
         (deviceIdOverride && deviceIdOverride.length > 0 ? deviceIdOverride : undefined) ??
         (current?.device_id && current.device_id.length > 0 ? current.device_id : undefined) ??
-        this.config.deviceId;
+        this.initConfig.deviceId;
       const body: Record<string, unknown> = {};
       if (!useCookie && token) {
         body.refresh_token = token;
@@ -761,8 +891,8 @@ export class OgsCoreClient {
       if (boundDeviceId) {
         body.device_id = boundDeviceId;
       }
-      if (this.config.platform) {
-        body.platform = this.config.platform;
+      if (this.initConfig.platform) {
+        body.platform = this.initConfig.platform;
       }
       const session = await this.transport.requestJson<AuthTokenPairResponse>({
         method: "POST",
@@ -784,7 +914,7 @@ export class OgsCoreClient {
       method: "POST",
       path: "/v1/auth/logout",
       auth: Boolean(session?.access_token),
-      includeCredentials: this.config.useCookieRefresh,
+      includeCredentials: this.initConfig.useCookieRefresh,
       skipAutoRefresh: true,
       body: token ? { refresh_token: token } : {},
     });
@@ -797,7 +927,7 @@ export class OgsCoreClient {
       method: "POST",
       path: "/v1/auth/logout-all",
       auth: true,
-      includeCredentials: this.config.useCookieRefresh,
+      includeCredentials: this.initConfig.useCookieRefresh,
       extraHeaders: this.buildSecurityHeaders({ stepUpToken }),
       body: {},
     });
@@ -813,7 +943,7 @@ export class OgsCoreClient {
       method: "POST",
       path: "/v1/auth/account-delete",
       auth: true,
-      includeCredentials: this.config.useCookieRefresh,
+      includeCredentials: this.initConfig.useCookieRefresh,
       extraHeaders: this.buildSecurityHeaders({ stepUpToken: options?.stepUpToken }),
       body: options?.reason ? { reason: options.reason } : {},
     });
@@ -897,7 +1027,7 @@ export class OgsCoreClient {
     request?: TrustDeviceRequest,
     stepUpToken?: string,
   ): Promise<TrustedDeviceSummary> {
-    const deviceId = request?.device_id ?? this.config.deviceId ?? `dev_${randomHex(12)}`;
+    const deviceId = request?.device_id ?? this.initConfig.deviceId ?? `dev_${randomHex(12)}`;
     let jwk = request?.public_key_jwk;
     if (!jwk) {
       const record = await this.trustedDevice.getOrCreateKeyPair(deviceId);
@@ -912,8 +1042,8 @@ export class OgsCoreClient {
         device_id: deviceId,
         public_key_jwk: jwk,
         ...(request?.device_name ? { device_name: request.device_name } : {}),
-        ...(request?.platform ?? this.config.platform
-          ? { platform: request?.platform ?? this.config.platform }
+        ...(request?.platform ?? this.initConfig.platform
+          ? { platform: request?.platform ?? this.initConfig.platform }
           : {}),
         ...(request?.trust_days !== undefined ? { trust_days: request.trust_days } : {}),
       },
@@ -948,7 +1078,7 @@ export class OgsCoreClient {
     deviceId?: string,
   ): Promise<string> {
     const resolvedTenant = this.resolveTenantId(tenantId);
-    const resolvedDevice = deviceId ?? this.config.deviceId;
+    const resolvedDevice = deviceId ?? this.initConfig.deviceId;
     if (!resolvedDevice) {
       throw new OgsValidationError("deviceId is required to sign X-OGS-Device-Proof.");
     }
@@ -966,7 +1096,7 @@ export class OgsCoreClient {
       method: "GET",
       path: "/v1/auth/captcha/challenge",
       query: {
-        tenant_id: tenantId ?? this.config.tenantId,
+        tenant_id: tenantId ?? this.initConfig.tenantId,
         action,
       },
     });
@@ -988,13 +1118,14 @@ export class OgsCoreClient {
       path: "/v1/player/role",
       auth: true,
       body: {
-        app_id: report.app_id ?? this.config.appId,
+        app_id: report.app_id ?? this.initConfig.appId,
         server_id: report.server_id,
         server_name: report.server_name,
         role_id: report.role_id,
         role_name: report.role_name,
         role_level: report.role_level,
         ...(report.vip_level !== undefined ? { vip_level: report.vip_level } : {}),
+        ...(report.extra_meta !== undefined ? { extra_meta: report.extra_meta } : {}),
       },
     });
   }
@@ -1130,6 +1261,7 @@ export function normalizeInitConfig(
   return {
     baseUrl,
     appId,
+    gameSlug: pickField<string>(rec, ["gameSlug", "game_slug", "GameSlug"]),
     appKey: pickField<string>(rec, ["appKey", "app_key", "AppKey"]),
     tenantId: pickField<string>(rec, ["tenantId", "tenant_id", "TenantId"]),
     tenantHint: pickField<string>(rec, ["tenantHint", "tenant_hint", "TenantHint"]),
@@ -1460,6 +1592,20 @@ export interface OgsGlobalBridge<T extends OgsCoreClient = OgsCoreClient> {
     idempotencyKey?: string,
   ): Promise<unknown>;
   readonly ota: OgsGlobalOtaBridge;
+  readonly auth: OgsAuthNamespace;
+  readonly players: OgsPlayersNamespace;
+  readonly saves: OgsSavesNamespace;
+  readonly catalog: OgsCatalogNamespace;
+  readonly iap: OgsIapNamespace;
+  readonly ads: OgsAdsNamespace;
+  readonly liveops: OgsLiveOpsNamespace;
+  readonly mail: OgsMailNamespace;
+  readonly leaderboards: OgsLeaderboardsNamespace;
+  readonly art: OgsArtNamespace;
+  readonly fonts: OgsFontsNamespace;
+  readonly i18n: OgsI18nNamespace;
+  readonly analytics: OgsAnalyticsNamespace;
+  readonly config: OgsConfigNamespace;
 }
 
 /**
@@ -1778,6 +1924,117 @@ export function createCoreGlobalOgsBridge<T extends OgsCoreClient>(
       );
     },
     ota: otaBridge,
+    auth: {
+      getSession: () => requireClient().auth.getSession(),
+      clearSession: () => requireClient().auth.clearSession(),
+      fetchJwks: () => requireClient().auth.fetchJwks(),
+      loginGuest: (req) => requireClient().auth.loginGuest(req),
+      loginOidc: (provider, req) => requireClient().auth.loginOidc(provider, req),
+      passkeyRegisterBegin: (label, stepUpToken) =>
+        requireClient().auth.passkeyRegisterBegin(label, stepUpToken),
+      passkeyRegisterFinish: (req, stepUpToken) =>
+        requireClient().auth.passkeyRegisterFinish(req, stepUpToken),
+      registerPasskeyNative: (opts) => requireClient().auth.registerPasskeyNative(opts),
+      passkeyLoginBegin: (username) => requireClient().auth.passkeyLoginBegin(username),
+      passkeyLoginFinish: (req) => requireClient().auth.passkeyLoginFinish(req),
+      loginPasskeyNative: (opts) => requireClient().auth.loginPasskeyNative(opts),
+      listPasskeys: () => requireClient().auth.listPasskeys(),
+      deletePasskey: (credentialId, stepUpToken) =>
+        requireClient().auth.deletePasskey(credentialId, stepUpToken),
+      refreshToken: (override, deviceId) =>
+        requireClient().auth.refreshToken(override, deviceId),
+      logout: (override) => requireClient().auth.logout(override),
+      logoutAll: (stepUpToken) => requireClient().auth.logoutAll(stepUpToken),
+      deleteAccount: (opts) => requireClient().auth.deleteAccount(opts),
+      listSessions: () => requireClient().auth.listSessions(),
+      enrollTotp: (issuer, stepUpToken) => requireClient().auth.enrollTotp(issuer, stepUpToken),
+      activateTotp: (code) => requireClient().auth.activateTotp(code),
+      disableTotp: (stepUpToken) => requireClient().auth.disableTotp(stepUpToken),
+      regenerateRecoveryCodes: (stepUpToken) =>
+        requireClient().auth.regenerateRecoveryCodes(stepUpToken),
+      verifyStepUp: (req) => requireClient().auth.verifyStepUp(req),
+      trustDevice: (req, stepUpToken) => requireClient().auth.trustDevice(req, stepUpToken),
+      listDevices: () => requireClient().auth.listDevices(),
+      revokeDevice: (deviceId, stepUpToken) =>
+        requireClient().auth.revokeDevice(deviceId, stepUpToken),
+      signDeviceProof: (nonce, tenantId, deviceId) =>
+        requireClient().auth.signDeviceProof(nonce, tenantId, deviceId),
+      fetchCaptchaChallenge: (action, tenantId) =>
+        requireClient().auth.fetchCaptchaChallenge(action, tenantId),
+      solveAltchaChallenge: (challenge, opts) =>
+        requireClient().auth.solveAltchaChallenge(challenge, opts),
+    },
+    players: {
+      getProfile: () => requireClient().players.getProfile(),
+      updateProfile: (req) => requireClient().players.updateProfile(req),
+      syncRole: (report) => requireClient().players.syncRole(report),
+      listRoles: (serverId) => requireClient().players.listRoles(serverId),
+    },
+    saves: {
+      list: () => requireClient().saves.list(),
+      get: (slotKey) => requireClient().saves.get(slotKey),
+      put: (slotKey, payload, expectedRevision) =>
+        requireClient().saves.put(slotKey, payload, expectedRevision),
+      putRaw: (slotKey, payloadJson, expectedRevision) =>
+        requireClient().saves.putRaw(slotKey, payloadJson, expectedRevision),
+      delete: (slotKey) => requireClient().saves.delete(slotKey),
+    },
+    catalog: {
+      listItems: (opts) => requireClient().catalog.listItems(opts),
+    },
+    iap: {
+      getCheckoutSheet: (req) => requireClient().iap.getCheckoutSheet(req),
+      verifyIap: (req, idempotencyKey) => requireClient().iap.verifyIap(req, idempotencyKey),
+    },
+    ads: {
+      createIntent: (req) => requireClient().ads.createIntent(req),
+      createAdIntent: (req) => requireClient().ads.createAdIntent(req),
+    },
+    liveops: {
+      getOffers: (opts) => requireClient().liveops.getOffers(opts),
+      claimCheckin: (day, cycleKey) => requireClient().liveops.claimCheckin(day, cycleKey),
+      redeemPromo: (code) => requireClient().liveops.redeemPromo(code),
+    },
+    mail: {
+      list: (limit) => requireClient().mail.list(limit),
+      markRead: (mailId) => requireClient().mail.markRead(mailId),
+      claim: (mailId) => requireClient().mail.claim(mailId),
+    },
+    leaderboards: {
+      submit: (boardKey, score, durationSec, opts) =>
+        requireClient().leaderboards.submit(boardKey, score, durationSec, opts),
+      get: (boardKey, opts) => requireClient().leaderboards.get(boardKey, opts),
+    },
+    art: {
+      getActiveManifest: (gameSlug, opts) =>
+        requireClient().art.getActiveManifest(gameSlug, opts),
+    },
+    fonts: {
+      getLocaleFont: (locale, gameSlug, opts) =>
+        requireClient().fonts.getLocaleFont(locale, gameSlug, opts),
+    },
+    i18n: {
+      loadBundle: (locale, gameSlug, opts) =>
+        requireClient().i18n.loadBundle(locale, gameSlug, opts),
+    },
+    analytics: {
+      track: (eventName, props) => requireClient().analytics.track(eventName, props),
+      flush: (opts) => requireClient().analytics.flush(opts),
+      pendingCount: () => requireClient().analytics.pendingCount(),
+      onError: (listener) => requireClient().analytics.onError(listener),
+      reportError: (error, context) => requireClient().analytics.reportError(error, context),
+    },
+    config: {
+      getPublicFlags: () => requireClient().config.getPublicFlags(),
+      getFlagBool: (key, defaultValue) => requireClient().config.getFlagBool(key, defaultValue),
+      getFlagString: (key, defaultValue) => requireClient().config.getFlagString(key, defaultValue),
+      getFlagInt: (key, defaultValue) => requireClient().config.getFlagInt(key, defaultValue),
+      getCachedRuntimeConfig: () => requireClient().config.getCachedRuntimeConfig(),
+      fetchRuntimeConfig: (opts) => requireClient().config.fetchRuntimeConfig(opts),
+      onMaintenance: (listener) => requireClient().config.onMaintenance(listener),
+      onForceUpdate: (listener) => requireClient().config.onForceUpdate(listener),
+      onKillSwitch: (listener) => requireClient().config.onKillSwitch(listener),
+    },
   };
 }
 
