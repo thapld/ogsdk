@@ -27,6 +27,7 @@ import {
   type OgsPlayersNamespace,
   type OgsSavesNamespace,
 } from "./gameservices.ts";
+import { createAssetsNamespace, type OgsAssetsNamespace } from "./assets.ts";
 import { OgsHttpTransport } from "./http.ts";
 import { createLobbyNamespace, type OgsLobbyNamespace } from "./lobby.ts";
 import {
@@ -140,6 +141,7 @@ export class OgsCoreClient {
   readonly analytics: OgsAnalyticsNamespace;
   readonly config: OgsConfigNamespace;
   readonly lobby: OgsLobbyNamespace;
+  readonly assets: OgsAssetsNamespace;
   protected readonly initConfig: OgsInitConfig;
   protected readonly sessionStore: OgsSessionStore;
   protected readonly sessionClock: MonotonicSessionClock;
@@ -300,6 +302,13 @@ export class OgsCoreClient {
       getSession: () => this.getSession(),
       cacheStore: config.lobbyCacheStore,
       metadataStorage: config.otaStateStorage,
+    });
+    this.assets = createAssetsNamespace({
+      transport: this.transport,
+      fetchImpl,
+      tenantId: config.tenantId,
+      defaultTimeoutMs: config.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+      allowInsecureLocalhost: config.allowInsecureLocalhost,
     });
   }
 
@@ -1692,6 +1701,7 @@ export interface OgsGlobalBridge<T extends OgsCoreClient = OgsCoreClient> {
   readonly analytics: OgsAnalyticsNamespace;
   readonly config: OgsConfigNamespace;
   readonly lobby: OgsLobbyNamespace;
+  readonly assets: OgsAssetsNamespace;
 }
 
 /**
@@ -2150,6 +2160,11 @@ export function createCoreGlobalOgsBridge<T extends OgsCoreClient>(
       readCachedGameBundle: (gameSlug) => requireClient().lobby.readCachedGameBundle(gameSlug),
       createBundleBlobUrl: (gameSlug) => requireClient().lobby.createBundleBlobUrl(gameSlug),
       revokeBundleBlobUrl: (blobUrl) => requireClient().lobby.revokeBundleBlobUrl(blobUrl),
+    },
+    assets: {
+      listAssets: (filter) => requireClient().assets.listAssets(filter),
+      resolveAsset: (assetId, opts) => requireClient().assets.resolveAsset(assetId, opts),
+      downloadAsset: (assetId, opts) => requireClient().assets.downloadAsset(assetId, opts),
     },
   };
 }

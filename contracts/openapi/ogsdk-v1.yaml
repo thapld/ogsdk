@@ -1856,6 +1856,87 @@ paths:
         '429':
           $ref: '#/components/responses/ErrorResponse'
 
+  /v1/cdn/assets:
+    get:
+      tags: [Assets]
+      operationId: listPublicCDNAssets
+      summary: List active PUBLIC_CACHEABLE assets for the caller's (tenant_id, app_id) with dynamic Multi-CDN URLs
+      parameters:
+        - name: X-OGS-Tenant-Id
+          in: header
+          required: true
+          description: Studio tenant identifier matching X-OGS-App-Key
+          schema: { type: string, minLength: 1, maxLength: 64 }
+        - name: X-OGS-App-Key
+          in: header
+          required: true
+          description: App key strictly scoping (tenant_id, app_id, build_profile)
+          schema: { type: string, minLength: 8, maxLength: 128 }
+        - name: kind
+          in: query
+          schema: { $ref: '#/components/schemas/CDNAssetKind' }
+        - name: cursor
+          in: query
+          schema: { type: string }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 200 }
+      responses:
+        '200':
+          description: Active PUBLIC_CACHEABLE assets with primary and fallback CDN URLs
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PublicCDNAssetListResponse' }
+        '400':
+          $ref: '#/components/responses/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+        '403':
+          $ref: '#/components/responses/ErrorResponse'
+        '429':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /v1/cdn/assets/{asset_id}/access:
+    get:
+      tags: [Assets]
+      operationId: resolveCDNAssetAccess
+      summary: Resolve dynamic Multi-CDN URLs (or short-lived signed URLs for PRIVATE_PROTECTED assets) with SHA-256 digest
+      parameters:
+        - name: asset_id
+          in: path
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 128 }
+        - name: X-OGS-Tenant-Id
+          in: header
+          required: true
+          description: Studio tenant identifier matching X-OGS-App-Key
+          schema: { type: string, minLength: 1, maxLength: 64 }
+        - name: X-OGS-App-Key
+          in: header
+          required: true
+          description: App key strictly scoping (tenant_id, app_id, build_profile)
+          schema: { type: string, minLength: 8, maxLength: 128 }
+        - name: ttl_seconds
+          in: query
+          description: Optional signed URL lifetime in seconds (60..3600, default 300) for PRIVATE_PROTECTED assets
+          schema: { type: integer, minimum: 60, maximum: 3600 }
+      responses:
+        '200':
+          description: Resolved asset access descriptor with SHA-256 digest and Multi-CDN failover URLs
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CDNAssetAccessResponse' }
+        '400':
+          $ref: '#/components/responses/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+        '403':
+          $ref: '#/components/responses/ErrorResponse'
+        '404':
+          $ref: '#/components/responses/ErrorResponse'
+        '429':
+          $ref: '#/components/responses/ErrorResponse'
+
 components:
   securitySchemes:
     bearerAuth:
@@ -2773,3 +2854,58 @@ components:
         device_id_hash: { type: string }
         display_name: { type: string }
         use_cookie: { type: boolean, description: 'When true, delivers refresh_token via HttpOnly Secure SameSite=Lax cookie and omits it from JSON body' }
+
+    CDNAssetKind:
+      type: string
+      enum: [ART, COVER, FONT, AUDIO, I18N, SUBTITLE, OTA_BUNDLE, VIDEO_HLS, RAW_BINARY]
+
+    CDNVisibility:
+      type: string
+      enum: [PUBLIC_CACHEABLE, PRIVATE_PROTECTED]
+
+    CDNAssetAccessResponse:
+      type: object
+      required: [asset_id, asset_kind, visibility, sha256, size_bytes, mime_type, original_filename, cdn_url, fallback_cdn_urls, cache_control]
+      properties:
+        asset_id: { type: string }
+        asset_kind: { $ref: '#/components/schemas/CDNAssetKind' }
+        visibility: { $ref: '#/components/schemas/CDNVisibility' }
+        sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+        size_bytes: { type: integer, format: int64, minimum: 0 }
+        mime_type: { type: string }
+        original_filename: { type: string }
+        metadata: { type: object, additionalProperties: true }
+        cdn_url: { type: string, format: uri }
+        fallback_cdn_urls:
+          type: array
+          items: { type: string, format: uri }
+        cache_control: { type: string }
+        expires_at: { type: string, format: date-time }
+
+    PublicCDNAssetSummary:
+      type: object
+      required: [asset_id, asset_kind, visibility, sha256, size_bytes, mime_type, original_filename, cdn_url, fallback_cdn_urls, cache_control, created_at]
+      properties:
+        asset_id: { type: string }
+        asset_kind: { $ref: '#/components/schemas/CDNAssetKind' }
+        visibility: { $ref: '#/components/schemas/CDNVisibility' }
+        sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+        size_bytes: { type: integer, format: int64, minimum: 0 }
+        mime_type: { type: string }
+        original_filename: { type: string }
+        metadata: { type: object, additionalProperties: true }
+        cdn_url: { type: string, format: uri }
+        fallback_cdn_urls:
+          type: array
+          items: { type: string, format: uri }
+        cache_control: { type: string }
+        created_at: { type: string, format: date-time }
+
+    PublicCDNAssetListResponse:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/PublicCDNAssetSummary' }
+        next_cursor: { type: string }

@@ -177,7 +177,10 @@ namespace OgsStudio.Sdk
             "lobbyGetLaunchSpec",
             "lobbyPrepareGame",
             "lobbyGetInstalledGames",
-            "lobbyClearGameCache"
+            "lobbyClearGameCache",
+            "assetsList",
+            "assetsResolve",
+            "assetsDownload"
         };
 
         private static readonly HashSet<string> ForbiddenReservedMethodNames = new HashSet<string>(StringComparer.Ordinal)
@@ -217,7 +220,7 @@ namespace OgsStudio.Sdk
     }
 
 #if UNITY_IOS && !UNITY_EDITOR
-    internal sealed class OgsIosNativeBridge : IOgsNativeBridge, IOgsSecurityNativeBridge, IOgsGameServicesNativeBridge, IOgsLobbyNativeBridge
+    internal sealed class OgsIosNativeBridge : IOgsNativeBridge, IOgsSecurityNativeBridge, IOgsGameServicesNativeBridge, IOgsLobbyNativeBridge, IOgsAssetsNativeBridge
     {
         [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_initialize(string requestJson);
         [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_login_guest(string requestJson);
@@ -283,6 +286,9 @@ namespace OgsStudio.Sdk
         [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_lobby_prepare_game(string requestJson);
         [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_lobby_get_installed_games(string requestJson);
         [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_lobby_clear_game_cache(string requestJson);
+        [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_assets_list(string requestJson);
+        [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_assets_resolve(string requestJson);
+        [DllImport("__Internal")] private static extern IntPtr ogsdk_ios_assets_download(string requestJson);
         [DllImport("__Internal")] private static extern void ogsdk_ios_free_string(IntPtr ptr);
 
         private static string ConsumeOwnedUtf8String(IntPtr ptr)
@@ -376,11 +382,14 @@ namespace OgsStudio.Sdk
         public string LobbyPrepareGameJson(string requestJson) => ConsumeOwnedUtf8String(ogsdk_ios_lobby_prepare_game(requestJson ?? "{}"));
         public string LobbyGetInstalledGamesJson(string requestJson) => ConsumeOwnedUtf8String(ogsdk_ios_lobby_get_installed_games(requestJson ?? "{}"));
         public string LobbyClearGameCacheJson(string requestJson) => ConsumeOwnedUtf8String(ogsdk_ios_lobby_clear_game_cache(requestJson ?? "{}"));
+        public string AssetsListJson(string requestJson) => ConsumeOwnedUtf8String(ogsdk_ios_assets_list(requestJson ?? "{}"));
+        public string AssetsResolveJson(string requestJson) => ConsumeOwnedUtf8String(ogsdk_ios_assets_resolve(requestJson ?? "{}"));
+        public string AssetsDownloadJson(string requestJson) => ConsumeOwnedUtf8String(ogsdk_ios_assets_download(requestJson ?? "{}"));
     }
 #endif
 
 #if UNITY_ANDROID && !UNITY_EDITOR
-    internal sealed class OgsAndroidNativeBridge : IOgsNativeBridge, IOgsSecurityNativeBridge, IOgsGameServicesNativeBridge, IOgsLobbyNativeBridge
+    internal sealed class OgsAndroidNativeBridge : IOgsNativeBridge, IOgsSecurityNativeBridge, IOgsGameServicesNativeBridge, IOgsLobbyNativeBridge, IOgsAssetsNativeBridge
     {
         private const string BridgeClassName = "com.ogsstudio.sdk.OgsUnityBridge";
 
@@ -581,6 +590,9 @@ namespace OgsStudio.Sdk
         public string LobbyPrepareGameJson(string requestJson) => CallStatic("lobbyPrepareGameJson", requestJson);
         public string LobbyGetInstalledGamesJson(string requestJson) => CallStatic("lobbyGetInstalledGamesJson", requestJson);
         public string LobbyClearGameCacheJson(string requestJson) => CallStatic("lobbyClearGameCacheJson", requestJson);
+        public string AssetsListJson(string requestJson) => CallStatic("assetsListJson", requestJson);
+        public string AssetsResolveJson(string requestJson) => CallStatic("assetsResolveJson", requestJson);
+        public string AssetsDownloadJson(string requestJson) => CallStatic("assetsDownloadJson", requestJson);
     }
 #endif
 
@@ -782,7 +794,7 @@ namespace OgsStudio.Sdk
     /// Deterministic Play Mode Editor mock bridge so Unity Editor sessions work smoothly
     /// without throwing PlatformNotSupportedException. Keeps all tokens strictly in memory.
     /// </summary>
-    public sealed class OgsEditorMockBridge : IOgsNativeBridge, IOgsSecurityNativeBridge, IOgsGameServicesNativeBridge, IOgsLobbyNativeBridge
+    public sealed class OgsEditorMockBridge : IOgsNativeBridge, IOgsSecurityNativeBridge, IOgsGameServicesNativeBridge, IOgsLobbyNativeBridge, IOgsAssetsNativeBridge
     {
         private string _buildProfile = "STORE_SAFE";
         private string _appId = "editor_demo_app";
@@ -1531,6 +1543,87 @@ namespace OgsStudio.Sdk
             string slug = OgsJsonHelpers.GetString(req, "game_slug", "");
             if (!string.IsNullOrEmpty(slug)) _installedGames.Remove(slug);
             return Ok(new Dictionary<string, object>(StringComparer.Ordinal) { ["cleared"] = true });
+        }
+
+        public string AssetsListJson(string requestJson)
+        {
+            byte[] sample = Encoding.UTF8.GetBytes("ogs-editor-mock-asset-bytes-v2.1.0");
+            string sha = OgsAssetsNamespace.ComputeSha256Hex(sample);
+            var item = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["asset_id"] = "ast_editor_demo",
+                ["asset_kind"] = "ART",
+                ["visibility"] = "PUBLIC_CACHEABLE",
+                ["sha256"] = sha,
+                ["size_bytes"] = (long)sample.Length,
+                ["mime_type"] = "application/octet-stream",
+                ["original_filename"] = "hero.webp",
+                ["metadata"] = new Dictionary<string, object>(StringComparer.Ordinal) { ["locale"] = "en", ["width"] = 1024L },
+                ["cdn_url"] = $"https://cdn.example.com/public/a/{_tenantId}/{_appId}/art/{sha.Substring(0, 2)}/{sha}-hero.webp",
+                ["fallback_cdn_urls"] = new List<object> { $"https://cdn-fb.example.com/public/a/{_tenantId}/{_appId}/art/{sha.Substring(0, 2)}/{sha}-hero.webp" },
+                ["cache_control"] = "public, max-age=31536000, immutable",
+                ["created_at"] = "2026-12-26T00:00:00Z"
+            };
+            return Ok(new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["items"] = new List<object> { item }
+            });
+        }
+
+        public string AssetsResolveJson(string requestJson)
+        {
+            var req = OgsMiniJson.DeserializeObject(requestJson ?? "{}");
+            string assetId = OgsJsonHelpers.GetString(req, "asset_id", "ast_editor_demo");
+            byte[] sample = Encoding.UTF8.GetBytes("ogs-editor-mock-asset-bytes-v2.1.0");
+            string sha = OgsAssetsNamespace.ComputeSha256Hex(sample);
+            return Ok(new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["asset_id"] = assetId,
+                ["asset_kind"] = "ART",
+                ["visibility"] = "PUBLIC_CACHEABLE",
+                ["sha256"] = sha,
+                ["size_bytes"] = (long)sample.Length,
+                ["mime_type"] = "application/octet-stream",
+                ["original_filename"] = "hero.webp",
+                ["metadata"] = new Dictionary<string, object>(StringComparer.Ordinal) { ["locale"] = "en", ["width"] = 1024L },
+                ["cdn_url"] = $"https://cdn.example.com/public/a/{_tenantId}/{_appId}/art/{sha.Substring(0, 2)}/{sha}-hero.webp",
+                ["fallback_cdn_urls"] = new List<object> { $"https://cdn-fb.example.com/public/a/{_tenantId}/{_appId}/art/{sha.Substring(0, 2)}/{sha}-hero.webp" },
+                ["cache_control"] = "public, max-age=31536000, immutable"
+            });
+        }
+
+        public string AssetsDownloadJson(string requestJson)
+        {
+            var req = OgsMiniJson.DeserializeObject(requestJson ?? "{}");
+            string assetId = OgsJsonHelpers.GetString(req, "asset_id", "ast_editor_demo");
+            byte[] sample = Encoding.UTF8.GetBytes("ogs-editor-mock-asset-bytes-v2.1.0");
+            string sha = OgsAssetsNamespace.ComputeSha256Hex(sample);
+            string primaryUrl = $"https://cdn.example.com/public/a/{_tenantId}/{_appId}/art/{sha.Substring(0, 2)}/{sha}-hero.webp";
+            var access = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["asset_id"] = assetId,
+                ["asset_kind"] = "ART",
+                ["visibility"] = "PUBLIC_CACHEABLE",
+                ["sha256"] = sha,
+                ["size_bytes"] = (long)sample.Length,
+                ["mime_type"] = "application/octet-stream",
+                ["original_filename"] = "hero.webp",
+                ["metadata"] = new Dictionary<string, object>(StringComparer.Ordinal) { ["locale"] = "en", ["width"] = 1024L },
+                ["cdn_url"] = primaryUrl,
+                ["fallback_cdn_urls"] = new List<object> { $"https://cdn-fb.example.com/public/a/{_tenantId}/{_appId}/art/{sha.Substring(0, 2)}/{sha}-hero.webp" },
+                ["cache_control"] = "public, max-age=31536000, immutable"
+            };
+            return Ok(new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["asset_id"] = assetId,
+                ["sha256"] = sha,
+                ["size_bytes"] = (long)sample.Length,
+                ["mime_type"] = "application/octet-stream",
+                ["bytes_b64"] = Convert.ToBase64String(sample),
+                ["resolved_url"] = primaryUrl,
+                ["attempts"] = 1L,
+                ["access"] = access
+            });
         }
     }
 

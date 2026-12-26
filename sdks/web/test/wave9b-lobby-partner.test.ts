@@ -1512,3 +1512,68 @@ test("Wave 9B v2.0.1 R2: custom lobbyCacheStore preserves returned localBundlePa
   assert.equal(second.localBundlePath, "opfs://games/card-demo/1.1.0.zip");
   assert.equal(second.bundlePath, "opfs://games/card-demo/1.1.0.zip");
 });
+
+test("Wave 10B R3 nit: prepareGame preserves custom lobbyCacheStore localBundlePath when server omits ota_bundle", async () => {
+  const storedRecords = new Map<string, import("../src/profiles/store-safe/index.ts").InstalledGameRecord>();
+  storedRecords.set("portal-omit-ota:card-demo", {
+    appId: "portal-omit-ota",
+    gameSlug: "card-demo",
+    version: "1.1.0",
+    sha256: "a".repeat(64),
+    sizeBytes: 128,
+    pointerVersion: 3,
+    installedAt: "2026-12-26T00:00:00Z",
+    localBundlePath: "opfs://custom-store/card-demo/1.1.0.zip",
+  });
+
+  const customStore: import("../src/profiles/store-safe/index.ts").OgsLobbyCacheStore = {
+    getRecord: (appId, slug) => storedRecords.get(`${appId}:${slug}`) ?? null,
+    listRecords: (appId) => [...storedRecords.values()].filter((r) => r.appId === appId),
+    saveBundle: (_appId, _slug, record) => record.localBundlePath,
+    getBundleBytes: () => new Uint8Array([1, 2, 3]),
+    deleteGame: (appId, slug) => {
+      storedRecords.delete(`${appId}:${slug}`);
+    },
+  };
+
+  const mockFetch: typeof fetch = async (input) => {
+    const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
+    if (url.pathname === "/v1/lobby/games/card-demo/launch") {
+      return new Response(
+        JSON.stringify({
+          game_slug: "card-demo",
+          platform: "WEB",
+          build_profile: "STORE_SAFE",
+          locale: "en",
+          launch_mode: "WEB_BUNDLE",
+          maintenance: false,
+          min_native_version: "1.0.0",
+          asset_version: "1.1.0",
+          config_hash: "omit1",
+          metadata: { title: "Card Demo" },
+          assets: {},
+          endpoints: { api_url: "https://api.card.example.net" },
+          custom_meta: {},
+          // Server omits ota_bundle because client is already on current version.
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    return new Response(JSON.stringify({ accepted: true }), { status: 200 });
+  };
+
+  const client = createStoreSafeClient({
+    baseUrl: "https://api.example.test",
+    appId: "portal-omit-ota",
+    appKey: "appk_omit_valid",
+    tenantId: "tnt_portal",
+    version: "1.0.0",
+    lobbyCacheStore: customStore,
+    fetchImpl: mockFetch,
+  });
+
+  const res = await client.lobby.prepareGame("card-demo");
+  assert.equal(res.fromCache, true);
+  assert.equal(res.localBundlePath, "opfs://custom-store/card-demo/1.1.0.zip");
+  assert.equal(res.bundlePath, "opfs://custom-store/card-demo/1.1.0.zip");
+});

@@ -1,6 +1,16 @@
+pub mod cdn;
 pub mod jwks;
 pub mod transport;
 pub mod webhook;
+
+pub use cdn::{
+    CdnAdminClient, CdnAdminError, CdnAssetView, CdnStorageProfile, CompleteMultipartUploadRequest,
+    CompletedPart, DeleteCdnAssetRequest, DeleteCdnAssetResult, DeleteCdnProfileRequest,
+    GcAbandonedUploadsResult, InitMultipartUploadResult, ListCdnAssetsFilter, ListCdnAssetsResult,
+    PresignMultipartPartsRequest, PresignMultipartPartsResult, PresignUploadRequest,
+    PresignUploadResult, PresignedPart, SignedCdnUrlError, TestCdnProfileResult,
+    UpsertCdnProfileRequest, VerifiedSignedCdnUrl, verify_signed_cdn_url,
+};
 
 pub use jwks::{
     AccessClaims, DEFAULT_ISSUER, DEFAULT_JWKS_CACHE_TTL_SECS, DEFAULT_JWT_LEEWAY_SECS, JwksError,

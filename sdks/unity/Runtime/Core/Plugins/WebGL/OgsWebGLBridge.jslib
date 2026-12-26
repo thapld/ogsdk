@@ -70,7 +70,10 @@ mergeInto(LibraryManager.library, {
     lobbyGetLaunchSpec: true,
     lobbyPrepareGame: true,
     lobbyGetInstalledGames: true,
-    lobbyClearGameCache: true
+    lobbyClearGameCache: true,
+    assetsList: true,
+    assetsResolve: true,
+    assetsDownload: true
   },
 
   $OgsWebGL_ReservedNames: {
@@ -861,6 +864,59 @@ mergeInto(LibraryManager.library, {
         return Promise.resolve(sdk.lobby.clearGameCache(p.game_slug || p.gameSlug || "")).then(function () {
           return { cleared: true };
         });
+
+      case "assetsList":
+        return Promise.resolve(
+          sdk.assets.listAssets({
+            kind: p.kind || p.asset_kind || undefined,
+            cursor: p.cursor || undefined,
+            limit: typeof p.limit === "number" ? p.limit : undefined
+          })
+        );
+
+      case "assetsResolve":
+        return Promise.resolve(
+          sdk.assets.resolveAsset(p.asset_id || p.assetId || "", {
+            ttlSeconds: typeof p.ttl_seconds === "number" ? p.ttl_seconds : (typeof p.ttlSeconds === "number" ? p.ttlSeconds : undefined)
+          })
+        );
+
+      case "assetsDownload": {
+        var resumeU8;
+        var resumeB64 = p.resume_bytes_b64 || p.resumeBytesB64 || "";
+        if (resumeB64 && typeof atob === "function") {
+          var binStr = atob(resumeB64);
+          resumeU8 = new Uint8Array(binStr.length);
+          for (var ri = 0; ri < binStr.length; ri++) {
+            resumeU8[ri] = binStr.charCodeAt(ri);
+          }
+        }
+        return Promise.resolve(
+          sdk.assets.downloadAsset(p.asset_id || p.assetId || "", {
+            ttlSeconds: typeof p.ttl_seconds === "number" ? p.ttl_seconds : (typeof p.ttlSeconds === "number" ? p.ttlSeconds : undefined),
+            resumeBytes: resumeU8
+          })
+        ).then(function (res) {
+          var b64 = "";
+          if (res && res.bytes && res.bytes.length > 0) {
+            var chars = [];
+            for (var bi = 0; bi < res.bytes.length; bi++) {
+              chars.push(String.fromCharCode(res.bytes[bi]));
+            }
+            b64 = typeof btoa === "function" ? btoa(chars.join("")) : "";
+          }
+          return {
+            asset_id: res.assetId,
+            sha256: res.sha256,
+            size_bytes: res.sizeBytes,
+            mime_type: res.mimeType,
+            bytes_b64: b64,
+            resolved_url: res.resolvedUrl,
+            attempts: res.attempts,
+            access: res.access
+          };
+        });
+      }
 
       case "upsertRole":
         return Promise.resolve(sdk.upsertPlayerRole(p));

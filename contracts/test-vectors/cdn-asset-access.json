@@ -1,0 +1,52 @@
+{
+  "description": "Shared golden JSON vectors generated from ogs-core GET /v1/cdn/assets/{asset_id}/access and GET /v1/cdn/assets responses, ensuring Web, Android, iOS, and Unity preserve every field including metadata and fallback_cdn_urls.",
+  "schema_version": "2.1.0",
+  "payload_utf8": "ogs-golden-cdn-asset-v2.1.0",
+  "public_asset_access": {
+    "asset_id": "ast_golden_cover_01",
+    "asset_kind": "COVER",
+    "visibility": "PUBLIC_CACHEABLE",
+    "sha256": "e03f38e82737842c95a2b10c184c729413577eb826891efebb39a97148d1c909",
+    "size_bytes": 27,
+    "mime_type": "image/webp",
+    "original_filename": "hero-cover.webp",
+    "metadata": {
+      "animated": true,
+      "height": 512,
+      "locale": "en",
+      "tag": "season-1",
+      "width": 1024
+    },
+    "cdn_url": "https://cdn.your-domain.com/public/a/studio-demo/app-demo/cover/e0/e03f38e82737842c95a2b10c184c729413577eb826891efebb39a97148d1c909-hero-cover.webp",
+    "fallback_cdn_urls": [
+      "https://cdn-fb.your-domain.com/public/a/studio-demo/app-demo/cover/e0/e03f38e82737842c95a2b10c184c729413577eb826891efebb39a97148d1c909-hero-cover.webp"
+    ],
+    "cache_control": "public, max-age=31536000, immutable"
+  },
+  "public_asset_list": {
+    "items": [
+      {
+        "asset_id": "ast_golden_cover_01",
+        "asset_kind": "COVER",
+        "visibility": "PUBLIC_CACHEABLE",
+        "sha256": "e03f38e82737842c95a2b10c184c729413577eb826891efebb39a97148d1c909",
+        "size_bytes": 27,
+        "mime_type": "image/webp",
+        "original_filename": "hero-cover.webp",
+        "metadata": {
+          "animated": true,
+          "height": 512,
+          "locale": "en",
+          "tag": "season-1",
+          "width": 1024
+        },
+        "cdn_url": "https://cdn.your-domain.com/public/a/studio-demo/app-demo/cover/e0/e03f38e82737842c95a2b10c184c729413577eb826891efebb39a97148d1c909-hero-cover.webp",
+        "fallback_cdn_urls": [
+          "https://cdn-fb.your-domain.com/public/a/studio-demo/app-demo/cover/e0/e03f38e82737842c95a2b10c184c729413577eb826891efebb39a97148d1c909-hero-cover.webp"
+        ],
+        "cache_control": "public, max-age=31536000, immutable",
+        "created_at": "2026-12-26T12:00:00Z"
+      }
+    ]
+  }
+}

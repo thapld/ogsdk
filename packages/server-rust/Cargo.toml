@@ -1,9 +1,9 @@
 [package]
 name = "ogs-server-sdk"
-version = "2.0.1"
+version = "2.1.0"
 edition = "2024"
 license = "Apache-2.0"
-description = "Lightweight OGS Server Helper SDK v2.0.1 for Rust: EdDSA JWKS Verifier with sv revocation and S2S Outbox Webhook Verifier (Ed25519 + HMAC-SHA256, pure APP_OWNED_LEDGER + LiveOps)."
+description = "Lightweight OGS Server Helper SDK v2.1.0 for Rust: EdDSA JWKS Verifier, S2S Outbox Webhook Verifier, Multi-Bucket CDN Admin Client, and Signed CDN URL Verifier."
 
 [dependencies]
 async-trait = "0.1"

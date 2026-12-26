@@ -39,11 +39,14 @@ namespace OgsStudio.Sdk
         public OgsConfigNamespace Config { get; }
         // Wave 9B: Namespace #15 Multi-Release Lobby & Per-Game OTA
         public OgsLobbyNamespace Lobby { get; }
+        // Wave 10B-2: Namespace #16 Multi-Bucket / Multi-CDN Assets
+        public OgsAssetsNamespace Assets { get; }
         protected IOgsNativeBridge Bridge { get; }
         protected IOgsAsyncNativeBridge AsyncBridge { get; }
         protected IOgsSecurityNativeBridge SecurityBridge { get; }
         protected IOgsGameServicesNativeBridge GameServicesBridge { get; }
         protected IOgsLobbyNativeBridge LobbyBridge { get; }
+        protected IOgsAssetsNativeBridge AssetsBridge { get; }
 
         private readonly IOgsConfigCacheStore _configCacheStore;
         private readonly string _configCacheKey;
@@ -75,6 +78,7 @@ namespace OgsStudio.Sdk
             SecurityBridge = Bridge as IOgsSecurityNativeBridge;
             GameServicesBridge = Bridge as IOgsGameServicesNativeBridge;
             LobbyBridge = Bridge as IOgsLobbyNativeBridge;
+            AssetsBridge = Bridge as IOgsAssetsNativeBridge;
             SecureStorage = options.SecureStorage ?? new OgsInMemorySecureStorage();
             SessionClock = new OgsMonotonicSessionClock();
             RefreshCoordinator = new OgsSingleFlightRefreshCoordinator();
@@ -108,6 +112,7 @@ namespace OgsStudio.Sdk
             Analytics = new OgsAnalyticsNamespace(this);
             Config = new OgsConfigNamespace(this);
             Lobby = new OgsLobbyNamespace(this);
+            Assets = new OgsAssetsNamespace(this);
         }
 
         private void LoadCachedRuntimeConfig()
@@ -1134,6 +1139,28 @@ namespace OgsStudio.Sdk
                 asyncMethodName,
                 payloadJson,
                 () => blocking(RequireLobbyBridge(asyncMethodName)));
+        }
+
+        private IOgsAssetsNativeBridge RequireAssetsBridge(string methodName)
+        {
+            if (AssetsBridge == null)
+            {
+                throw new OgsException(
+                    "OGS_BRIDGE_UNSUPPORTED",
+                    $"Active native bridge does not implement IOgsAssetsNativeBridge required for '{methodName}'.",
+                    0);
+            }
+            return AssetsBridge;
+        }
+
+        internal Task<string> RunAssetsAsync(string asyncMethodName, string payloadJson, Func<IOgsAssetsNativeBridge, string> blocking)
+        {
+            OgsNativeBridgeSecurity.AssertProfileMethodAllowed(Profile.BuildProfile, asyncMethodName);
+            return OgsNativeAsyncExecutor.RunAsync(
+                AsyncBridge,
+                asyncMethodName,
+                payloadJson,
+                () => blocking(RequireAssetsBridge(asyncMethodName)));
         }
 
         internal string ResolveCatalogBuildProfile(string requested)

@@ -1057,6 +1057,11 @@ class OgsSdk @JvmOverloads constructor(
             java.io.File(initConfig.otaCacheDir ?: context?.cacheDir ?: java.io.File(System.getProperty("java.io.tmpdir") ?: "/tmp"), "ogs-lobby-cache")
         )
     )
+    val assets: OgsAssetsClient = OgsAssetsClient(
+        config = initConfig,
+        http = http,
+        binaryTransport = binaryTransport
+    )
 
     fun buildProfile(): String = billingBridge.buildProfile()
     fun allowedProviders(): List<String> = billingBridge.allowedStoreProviders()
@@ -1178,6 +1183,18 @@ class OgsSdk @JvmOverloads constructor(
         @JvmStatic
         fun lobbyClearGameCacheJson(requestJson: String): String =
             OgsUnityBridge.lobbyClearGameCacheJson(requestJson)
+
+        @JvmStatic
+        fun assetsListJson(requestJson: String): String =
+            OgsUnityBridge.assetsListJson(requestJson)
+
+        @JvmStatic
+        fun assetsResolveJson(requestJson: String): String =
+            OgsUnityBridge.assetsResolveJson(requestJson)
+
+        @JvmStatic
+        fun assetsDownloadJson(requestJson: String): String =
+            OgsUnityBridge.assetsDownloadJson(requestJson)
 
         @JvmStatic
         fun refreshTokenJson(requestJson: String): String =

@@ -1,8 +1,8 @@
 {
   "name": "com.ogsstudio.ogsdk",
-  "version": "2.0.1",
+  "version": "2.1.0",
   "displayName": "OGSDK Universal for Unity",
-  "description": "Non-invasive OGSDK v2.0.1 Unity C# package with compile-time 2-profile isolation, all 15 ergonomic namespaces (including ogsdk.lobby, Partner SSO, and per-game OTA v2), Editor Play Mode mock bridge, secure token storage, ALTCHA PoW, LiveOps, and Telemetry.",
+  "description": "Non-invasive OGSDK v2.1.0 Unity C# package with compile-time 2-profile isolation, all 16 ergonomic namespaces (including ogsdk.assets Multi-CDN failover + SHA-256 verification, ogsdk.lobby, Partner SSO, and per-game OTA v2), Editor Play Mode mock bridge, secure token storage, ALTCHA PoW, LiveOps, and Telemetry.",
   "unity": "2022.3",
   "author": {
     "name": "OGS Studio"

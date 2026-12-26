@@ -1584,3 +1584,57 @@ public func ogsdk_ios_lobby_clear_game_cache(_ requestJson: UnsafePointer<CChar>
         return OGSJSONValue.object(["cleared": .bool(true), "game_slug": .string(gameSlug)])
     }
 }
+
+// MARK: - Wave 10B-2 v2.1.0 Multi-CDN Assets C Bridge
+
+@_cdecl("ogsdk_ios_assets_list")
+public func ogsdk_ios_assets_list(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeCall(requestJson) { req in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        return try await sdk.assets.listAssets(
+            kind: stringField(req, "kind", "asset_kind"),
+            cursor: stringField(req, "cursor"),
+            limit: intField(req, "limit")
+        )
+    }
+}
+
+@_cdecl("ogsdk_ios_assets_resolve")
+public func ogsdk_ios_assets_resolve(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeCall(requestJson) { req in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        guard let assetId = stringField(req, "asset_id", "assetId"), !assetId.isEmpty else {
+            throw OGSSdkError.validation("asset_id is required.")
+        }
+        return try await sdk.assets.resolveAsset(
+            assetId: assetId,
+            ttlSeconds: intField(req, "ttl_seconds", "ttlSeconds")
+        )
+    }
+}
+
+@_cdecl("ogsdk_ios_assets_download")
+public func ogsdk_ios_assets_download(_ requestJson: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    bridgeCall(requestJson) { req in
+        let sdk = try OGSUnityBridgeRuntime.shared.requireSDK()
+        guard let assetId = stringField(req, "asset_id", "assetId"), !assetId.isEmpty else {
+            throw OGSSdkError.validation("asset_id is required.")
+        }
+        let resumeData = stringField(req, "resume_bytes_b64", "resumeBytesB64").flatMap { Data(base64Encoded: $0) }
+        let dl = try await sdk.assets.downloadAsset(
+            assetId: assetId,
+            ttlSeconds: intField(req, "ttl_seconds", "ttlSeconds"),
+            resumeData: resumeData
+        )
+        return OGSCdnAssetDownloadBridgePayload(
+            assetId: dl.assetId,
+            sha256: dl.sha256,
+            sizeBytes: dl.sizeBytes,
+            mimeType: dl.mimeType,
+            bytesB64: dl.data.base64EncodedString(),
+            resolvedUrl: dl.resolvedUrl,
+            attempts: dl.attempts,
+            access: dl.access
+        )
+    }
+}

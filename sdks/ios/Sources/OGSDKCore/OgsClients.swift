@@ -1180,6 +1180,8 @@ private struct OGSObjCBillingAdapterBridge: OgsBillingAdapter {
     @objc public let analytics: OGSAnalyticsClient
     // Wave 9B: Namespace #15 — Multi-Release Lobby & Per-Game OTA
     @objc public let lobby: OGSLobbyClient
+    // Wave 10B-2: Namespace #16 — Multi-Bucket / Multi-CDN Assets
+    @objc public let assets: OGSAssetsClient
 
     @objc public var buildProfile: String { adapter.buildProfile }
     @objc public var allowedProviders: [String] { adapter.allowedProviders }
@@ -1296,6 +1298,7 @@ private struct OGSObjCBillingAdapterBridge: OgsBillingAdapter {
             sessionStore: resolvedSessionStore,
             cacheStore: config.lobbyCacheStore
         )
+        self.assets = OGSAssetsClient(config: config, http: httpClient)
         super.init()
     }
 

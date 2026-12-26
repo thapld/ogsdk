@@ -679,6 +679,26 @@ export function createLobbyNamespace(deps: LobbyNamespaceDeps): OgsLobbyNamespac
 
     const accessToken = deps.getSession()?.access_token;
 
+    const resolveInstalledBundlePath = (): string | undefined => {
+      if (!installed) {
+        return undefined;
+      }
+      const defaultInstalledPath = `ogs-cache://${deps.appId}/${safeSlug}/${installed.version}`;
+      const remembered = savedPathByGame.get(safeSlug);
+      const rememberedMatches =
+        remembered &&
+        remembered.version === installed.version &&
+        remembered.sha256.toLowerCase() === installed.sha256.toLowerCase();
+      if (installed.localBundlePath && installed.localBundlePath !== defaultInstalledPath) {
+        return installed.localBundlePath;
+      }
+      if (rememberedMatches) {
+        return remembered.path;
+      }
+      return installed.localBundlePath || defaultInstalledPath;
+    };
+    const currentInstalledPath = resolveInstalledBundlePath();
+
     if (launchSpec.maintenance) {
       return {
         gameSlug: safeSlug,
@@ -688,8 +708,8 @@ export function createLobbyNamespace(deps: LobbyNamespaceDeps): OgsLobbyNamespac
         ...(accessToken ? { accessToken } : {}),
         ...(installed
           ? {
-              localBundlePath: installed.localBundlePath,
-              bundlePath: installed.localBundlePath,
+              localBundlePath: currentInstalledPath,
+              bundlePath: currentInstalledPath,
               installedVersion: installed.version,
             }
           : {}),
@@ -713,8 +733,8 @@ export function createLobbyNamespace(deps: LobbyNamespaceDeps): OgsLobbyNamespac
         ...(accessToken ? { accessToken } : {}),
         ...(installed
           ? {
-              localBundlePath: installed.localBundlePath,
-              bundlePath: installed.localBundlePath,
+              localBundlePath: currentInstalledPath,
+              bundlePath: currentInstalledPath,
               installedVersion: installed.version,
             }
           : {}),
@@ -786,22 +806,7 @@ export function createLobbyNamespace(deps: LobbyNamespaceDeps): OgsLobbyNamespac
     }
 
     if (!isNewerOtaBundle(installed, otaBundle)) {
-      const defaultInstalledPath = installed
-        ? `ogs-cache://${deps.appId}/${safeSlug}/${installed.version}`
-        : "";
-      const remembered = savedPathByGame.get(safeSlug);
-      const rememberedMatches =
-        remembered &&
-        installed &&
-        remembered.version === installed.version &&
-        remembered.sha256.toLowerCase() === installed.sha256.toLowerCase();
-      const resolvedBundlePath = installed
-        ? installed.localBundlePath && installed.localBundlePath !== defaultInstalledPath
-          ? installed.localBundlePath
-          : rememberedMatches
-            ? remembered.path
-            : installed.localBundlePath || defaultInstalledPath
-        : undefined;
+      const resolvedBundlePath = resolveInstalledBundlePath();
       options?.onProgress?.({
         phase: "ready",
         downloadedBytes: installed?.sizeBytes ?? 0,

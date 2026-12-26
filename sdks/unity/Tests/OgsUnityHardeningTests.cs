@@ -1150,6 +1150,93 @@ namespace OgsStudio.Sdk.Tests
             AssertTrue((string)prep.endpoints.raw["api_url"] == "https://api.wgl.test", "PreparedGameContext endpoints.raw must unwrap snake_case");
         }
 
+        private static void TestWave10B2V210AssetsNamespaceAndSha256Guard()
+        {
+            var bridge = new OgsEditorMockBridge();
+            var opts = new OgsInitOptions
+            {
+                BaseUrl = "https://api.ogs.example.com",
+                TenantId = "studio-a",
+                AppId = "app-alpha",
+                AppKey = "ogs_live_unity_store_safe_1234",
+                Version = "2.1.0",
+                Locale = "en"
+            };
+            var client = new OgsClient(opts, new TestStoreSafeProfile(), bridge);
+
+            AssertTrue(OgsNativeBridgeSecurity.IsStoreSafeMethodAllowed("assetsList"), "assetsList must be STORE_SAFE allowed");
+            AssertTrue(OgsNativeBridgeSecurity.IsStoreSafeMethodAllowed("assetsResolve"), "assetsResolve must be STORE_SAFE allowed");
+            AssertTrue(OgsNativeBridgeSecurity.IsStoreSafeMethodAllowed("assetsDownload"), "assetsDownload must be STORE_SAFE allowed");
+
+            var list = client.Assets.ListAssetsAsync(kind: "ART", limit: 10).GetAwaiter().GetResult();
+            AssertTrue(list.items.Count == 1, "ListAssetsAsync must return demo asset");
+            AssertTrue(list.items[0].assetId == "ast_editor_demo", "Expected ast_editor_demo");
+            AssertTrue(list.items[0].metadata.ContainsKey("locale") && (string)list.items[0].metadata["locale"] == "en", "ListAssetsAsync must preserve metadata");
+
+            var access = client.Assets.ResolveAssetAsync("ast_editor_demo").GetAwaiter().GetResult();
+            AssertTrue(access.fallbackCdnUrls.Count == 1, "ResolveAssetAsync must include fallback CDN URLs");
+            AssertTrue(access.metadata.ContainsKey("width") && Convert.ToInt64(access.metadata["width"]) == 1024L, "ResolveAssetAsync must preserve metadata");
+
+            // Sev-3 #13: onProgress callback invoked on verified DownloadAssetAsync
+            OgsCdnAssetDownloadProgress capturedProg = null;
+            var dl = client.Assets.DownloadAssetAsync("ast_editor_demo", onProgress: p => capturedProg = p).GetAwaiter().GetResult();
+            AssertTrue(dl.bytes.Length > 0, "DownloadAssetAsync must return verified bytes");
+            AssertTrue(dl.sha256 == OgsAssetsNamespace.ComputeSha256Hex(dl.bytes), "SHA-256 digest must match downloaded bytes");
+            AssertTrue(capturedProg != null && capturedProg.percent == 100 && capturedProg.loadedBytes == dl.bytes.Length, "DownloadAssetAsync must invoke onProgress callback");
+
+            // Sev-2 #6: Golden vector JSON round-trip with metadata (matching contracts/test-vectors/cdn-asset-access.json)
+            const string goldenJson = "{\"asset_id\":\"ast_golden_cover_01\",\"asset_kind\":\"COVER\",\"visibility\":\"PUBLIC_CACHEABLE\",\"sha256\":\"e03f38e82737842c95a2b10c184c729413577eb826891efebb39a97148d1c909\",\"size_bytes\":27,\"mime_type\":\"image/webp\",\"original_filename\":\"hero-cover.webp\",\"metadata\":{\"animated\":true,\"height\":512,\"locale\":\"en\",\"tag\":\"season-1\",\"width\":1024},\"cdn_url\":\"https://cdn.your-domain.com/public/a/studio-demo/app-demo/cover/e0/e03f38e82737842c95a2b10c184c729413577eb826891efebb39a97148d1c909-hero-cover.webp\",\"fallback_cdn_urls\":[\"https://cdn-fb.your-domain.com/public/a/studio-demo/app-demo/cover/e0/e03f38e82737842c95a2b10c184c729413577eb826891efebb39a97148d1c909-hero-cover.webp\"],\"cache_control\":\"public, max-age=31536000, immutable\",\"created_at\":\"2026-12-26T12:00:00Z\"}";
+            var goldenDict = OgsMiniJson.DeserializeObject(goldenJson);
+            var goldenAccess = OgsCdnAssetAccess.FromDictionary(goldenDict);
+            AssertTrue((string)goldenAccess.metadata["locale"] == "en" && Convert.ToInt64(goldenAccess.metadata["width"]) == 1024L && (bool)goldenAccess.metadata["animated"], "Golden OgsCdnAssetAccess metadata must survive");
+            var goldenSummary = OgsCdnAssetSummary.FromDictionary(goldenDict);
+            AssertTrue((string)goldenSummary.metadata["tag"] == "season-1" && Convert.ToInt64(goldenSummary.metadata["height"]) == 512L, "Golden OgsCdnAssetSummary metadata must survive");
+
+            // Sev-3 #14: Fail closed when expected SHA-256 is empty!
+            var emptyShaBridge = new EmptyShaAssetsBridge();
+            var emptyShaClient = new OgsClient(opts, new TestStoreSafeProfile(), emptyShaBridge);
+            bool threwEmptySha = false;
+            try
+            {
+                emptyShaClient.Assets.DownloadAssetAsync("ast_empty_sha").GetAwaiter().GetResult();
+            }
+            catch (OgsException ex)
+            {
+                threwEmptySha = ex.Code == "CDN_INVALID_MANIFEST";
+            }
+            AssertTrue(threwEmptySha, "DownloadAssetAsync MUST fail closed with CDN_INVALID_MANIFEST when sha256 is empty");
+        }
+
+        private sealed class EmptyShaAssetsBridge : IOgsNativeBridge, IOgsAssetsNativeBridge
+        {
+            private readonly OgsEditorMockBridge _inner = new OgsEditorMockBridge();
+            public string InitializeJson(string r) => _inner.InitializeJson(r);
+            public string LoginGuestJson(string r) => _inner.LoginGuestJson(r);
+            public string LoginOidcJson(string r) => _inner.LoginOidcJson(r);
+            public string RefreshTokenJson(string r) => _inner.RefreshTokenJson(r);
+            public string FetchRuntimeConfigJson(string r) => _inner.FetchRuntimeConfigJson(r);
+            public string FetchManifestJson(string r) => _inner.FetchManifestJson(r);
+            public string UpsertRoleJson(string r) => _inner.UpsertRoleJson(r);
+            public string GetCheckoutSheetJson(string r) => _inner.GetCheckoutSheetJson(r);
+            public string VerifyIapJson(string r) => _inner.VerifyIapJson(r);
+            public string CreateAdIntentJson(string r) => _inner.CreateAdIntentJson(r);
+            public string CreateOrderJson(string r) => _inner.CreateOrderJson(r);
+            public string PasskeyRegisterBeginJson(string r) => _inner.PasskeyRegisterBeginJson(r);
+            public string PasskeyRegisterFinishJson(string r) => _inner.PasskeyRegisterFinishJson(r);
+            public string PasskeyLoginBeginJson(string r) => _inner.PasskeyLoginBeginJson(r);
+            public string PasskeyLoginFinishJson(string r) => _inner.PasskeyLoginFinishJson(r);
+            public string InvokeProfileMethodJson(string r) => _inner.InvokeProfileMethodJson(r);
+            public string OtaCheckForUpdateJson(string r) => _inner.OtaCheckForUpdateJson(r);
+            public string OtaDownloadUpdateJson(string r) => _inner.OtaDownloadUpdateJson(r);
+            public string OtaApplyUpdateJson(string r) => _inner.OtaApplyUpdateJson(r);
+            public string OtaMarkReadyJson(string r) => _inner.OtaMarkReadyJson(r);
+            public string OtaSetApplyBlockedJson(string r) => _inner.OtaSetApplyBlockedJson(r);
+            public string OtaReportTelemetryJson(string r) => _inner.OtaReportTelemetryJson(r);
+            public string AssetsListJson(string r) => _inner.AssetsListJson(r);
+            public string AssetsResolveJson(string r) => _inner.AssetsResolveJson(r);
+            public string AssetsDownloadJson(string r) => "{\"ok\":true,\"data\":{\"asset_id\":\"ast_empty_sha\",\"sha256\":\"\",\"size_bytes\":4,\"mime_type\":\"application/octet-stream\",\"bytes_b64\":\"dGVzdA==\",\"resolved_url\":\"https://cdn.example.com/a\",\"attempts\":1}}";
+        }
+
         public static int RunAll()
         {
             var suites = new (string Name, Action Fn)[]
@@ -1164,7 +1251,8 @@ namespace OgsStudio.Sdk.Tests
                 ("Wave 7B Fix R1: Track/FlushAsync Ordering, >2^53 Saves, EditorMockBridge CAS & Mail settlement_state", TestWave7BFixRound1TrackFlushOrderingEditorMockCasAndMailSettlementState),
                 ("Wave 8B: Analytics NUL Guard Rejects Before Enqueueing", TestWave8BAnalyticsNulGuardRejectsBeforeEnqueueing),
                 ("Wave 9B: Namespace #15 Lobby, Partner SSO & Per-Game OTA v2g Canonical Parity", TestWave9BLobbyNamespacePartnerSsoAndPerGameOtaCanonical),
-                ("Wave 9B v2.0.1: Force Store Update, Staged Rollout device_id/openid & WebGL raw Snake_Case Parity", TestWave9BV201ForceStoreUpdateRolloutQueryAndWebGlRawSnakeCaseParity)
+                ("Wave 9B v2.0.1: Force Store Update, Staged Rollout device_id/openid & WebGL raw Snake_Case Parity", TestWave9BV201ForceStoreUpdateRolloutQueryAndWebGlRawSnakeCaseParity),
+                ("Wave 10B-2 v2.1.0: Namespace #16 Assets Multi-CDN, STORE_SAFE Bridge Allowlist & SHA-256 Guard", TestWave10B2V210AssetsNamespaceAndSha256Guard)
             };
 
             int passed = 0;

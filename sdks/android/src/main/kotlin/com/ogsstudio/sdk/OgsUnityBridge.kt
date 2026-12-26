@@ -1182,6 +1182,40 @@ object OgsUnityBridge {
         )
     }
 
+    // ------------------------------------------------------------------------
+    // Wave 10B-2 v2.1.0 Multi-CDN Assets JNI Methods
+    // ------------------------------------------------------------------------
+
+    @JvmStatic
+    fun assetsListJson(requestJson: String): String = runEnvelope {
+        val sdk = OgsSdk.shared()
+        val req = if (requestJson.isBlank()) JSONObject() else parseObject(requestJson)
+        val kind = req.optNullableString("kind") ?: req.optNullableString("asset_kind")
+        val cursor = req.optNullableString("cursor")
+        val limit = if (req.has("limit") && !req.isNull("limit")) req.getInt("limit") else null
+        sdk.assets.listAssets(kind = kind, cursor = cursor, limit = limit).toJson()
+    }
+
+    @JvmStatic
+    fun assetsResolveJson(requestJson: String): String = runEnvelope {
+        val sdk = OgsSdk.shared()
+        val req = parseObject(requestJson)
+        val assetId = req.optNullableString("asset_id") ?: req.optNullableString("assetId") ?: ""
+        val ttl = if (req.has("ttl_seconds") && !req.isNull("ttl_seconds")) req.getInt("ttl_seconds") else null
+        sdk.assets.resolveAsset(assetId = assetId, ttlSeconds = ttl).toJson()
+    }
+
+    @JvmStatic
+    fun assetsDownloadJson(requestJson: String): String = runEnvelope {
+        val sdk = OgsSdk.shared()
+        val req = parseObject(requestJson)
+        val assetId = req.optNullableString("asset_id") ?: req.optNullableString("assetId") ?: ""
+        val ttl = if (req.has("ttl_seconds") && !req.isNull("ttl_seconds")) req.getInt("ttl_seconds") else null
+        val resumeB64 = req.optNullableString("resume_bytes_b64") ?: req.optNullableString("resumeBytesB64")
+        val resumeBytes = if (!resumeB64.isNullOrEmpty()) OgsBase64.decode(resumeB64) else null
+        sdk.assets.downloadAsset(assetId = assetId, ttlSeconds = ttl, resumeBytes = resumeBytes).toJson()
+    }
+
     private fun resolveCompiledBillingBridge(): OgsBillingBridge {
         billingBridgeOverride?.let { return it }
         return try {
