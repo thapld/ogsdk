@@ -210,7 +210,10 @@ data class OgsPreparedGameContext(
     val localBundlePath: String? = null,
     val installedVersion: String? = null,
     val fromCache: Boolean,
-    val maintenance: Boolean
+    val maintenance: Boolean,
+    val installed: Boolean = !localBundlePath.isNullOrEmpty(),
+    val forceStoreUpdate: Boolean = false,
+    val storeUrl: String = ""
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("game_slug", gameSlug)
@@ -220,8 +223,11 @@ data class OgsPreparedGameContext(
         accessToken?.let { put("access_token", it) }
         localBundlePath?.let { put("local_bundle_path", it) }
         installedVersion?.let { put("installed_version", it) }
+        put("installed", installed)
         put("from_cache", fromCache)
         put("maintenance", maintenance)
+        put("force_store_update", forceStoreUpdate)
+        put("store_url", storeUrl)
     }
 }
 
@@ -299,12 +305,33 @@ class OgsFileLobbyCacheStore @JvmOverloads constructor(
         synchronized(lock) {
             val dir = gameDir(appId, gameSlug)
             dir.mkdirs()
-            val tmp = File(dir, "installed.json.tmp")
             val target = metaFile(appId, gameSlug)
+            val prevBundlePath = try {
+                if (target.isFile) {
+                    OgsInstalledGameRecord.fromJson(JSONObject(target.readText(Charsets.UTF_8))).localBundlePath
+                } else {
+                    ""
+                }
+            } catch (_: Exception) {
+                ""
+            }
+            val tmp = File(dir, "installed.json.tmp")
             tmp.writeText(record.toJson().toString(), Charsets.UTF_8)
             if (!tmp.renameTo(target)) {
                 tmp.copyTo(target, overwrite = true)
                 tmp.delete()
+            }
+            if (prevBundlePath.isNotEmpty() && prevBundlePath != record.localBundlePath) {
+                try {
+                    val prevFile = File(prevBundlePath).canonicalFile
+                    val newFile = if (record.localBundlePath.isNotEmpty()) File(record.localBundlePath).canonicalFile else null
+                    val canonDir = dir.canonicalFile
+                    if (prevFile != newFile && prevFile.parentFile == canonDir && prevFile.isFile) {
+                        prevFile.delete()
+                    }
+                } catch (_: Exception) {
+                    // Best-effort cleanup of superseded bundle file after atomic metadata commit.
+                }
             }
         }
     }
@@ -346,7 +373,18 @@ class OgsInMemoryLobbyCacheStore(
     }
 
     override fun commitRecord(appId: String, gameSlug: String, record: OgsInstalledGameRecord) {
-        records[key(appId, gameSlug)] = record
+        val prev = records.put(key(appId, gameSlug), record)
+        if (prev != null && prev.localBundlePath.isNotEmpty() && prev.localBundlePath != record.localBundlePath) {
+            try {
+                val prevFile = File(prev.localBundlePath).canonicalFile
+                val newFile = if (record.localBundlePath.isNotEmpty()) File(record.localBundlePath).canonicalFile else null
+                if (prevFile != newFile && prevFile.isFile) {
+                    prevFile.delete()
+                }
+            } catch (_: Exception) {
+                // Best-effort cleanup of superseded bundle file.
+            }
+        }
     }
 
     override fun deleteGame(appId: String, gameSlug: String) {
@@ -399,9 +437,17 @@ class OgsLobbyClient @JvmOverloads constructor(
         channel: String? = null,
         bundleType: String? = null,
         bundleVersion: String? = null,
-        nativeVersion: String? = null
+        nativeVersion: String? = null,
+        deviceId: String? = null,
+        openid: String? = null
     ): OgsGameLaunchSpec {
         OgsContractValidator.validateGameSlug(gameSlug)
+        val session = sessionStore.get()
+        val resolvedDeviceId = deviceId?.takeIf { it.isNotBlank() }
+            ?: session?.deviceId?.takeIf { it.isNotBlank() }
+            ?: config.deviceId?.takeIf { it.isNotBlank() }
+        val resolvedOpenId = openid?.takeIf { it.isNotBlank() }
+            ?: session?.openid?.takeIf { it.isNotBlank() }
         val cached = http.getCachedJson(
             path = "/v1/lobby/games/$gameSlug/launch",
             query = mapOf(
@@ -410,7 +456,9 @@ class OgsLobbyClient @JvmOverloads constructor(
                 "channel" to channel,
                 "bundle_type" to bundleType,
                 "bundle_version" to bundleVersion,
-                "native_version" to nativeVersion
+                "native_version" to nativeVersion,
+                "device_id" to resolvedDeviceId,
+                "openid" to resolvedOpenId
             ),
             includeAppKey = true,
             parser = { json -> parseLaunchSpec(json) }
@@ -434,6 +482,30 @@ class OgsLobbyClient @JvmOverloads constructor(
         locale: String = config.locale,
         requireSignature: Boolean = true,
         onProgress: ((OgsLobbyPrepareProgress) -> Unit)? = null
+    ): OgsPreparedGameContext = prepareGame(
+        gameSlug = gameSlug,
+        platform = platform,
+        channel = channel,
+        bundleType = bundleType,
+        nativeVersion = nativeVersion,
+        locale = locale,
+        requireSignature = requireSignature,
+        deviceId = null,
+        openid = null,
+        onProgress = onProgress
+    )
+
+    fun prepareGame(
+        gameSlug: String,
+        platform: String = "ANDROID",
+        channel: String = "prod",
+        bundleType: String = "WEB_BUNDLE_ZIP",
+        nativeVersion: String = config.version,
+        locale: String = config.locale,
+        requireSignature: Boolean = true,
+        deviceId: String?,
+        openid: String? = null,
+        onProgress: ((OgsLobbyPrepareProgress) -> Unit)? = null
     ): OgsPreparedGameContext {
         OgsContractValidator.validateGameSlug(gameSlug)
         val installed = cacheStore.getRecord(config.appId, gameSlug)
@@ -446,7 +518,9 @@ class OgsLobbyClient @JvmOverloads constructor(
             channel = channel,
             bundleType = bundleType,
             bundleVersion = installed?.version,
-            nativeVersion = nativeVersion
+            nativeVersion = nativeVersion,
+            deviceId = deviceId,
+            openid = openid
         )
         val accessToken = sessionStore.get()?.accessToken
 
@@ -460,7 +534,10 @@ class OgsLobbyClient @JvmOverloads constructor(
                 localBundlePath = installed?.localBundlePath,
                 installedVersion = installed?.version,
                 fromCache = installed != null,
-                maintenance = true
+                maintenance = true,
+                installed = installed != null,
+                forceStoreUpdate = false,
+                storeUrl = ""
             )
         }
 
@@ -476,7 +553,10 @@ class OgsLobbyClient @JvmOverloads constructor(
                 localBundlePath = installed?.localBundlePath,
                 installedVersion = installed?.version,
                 fromCache = installed != null,
-                maintenance = false
+                maintenance = false,
+                installed = installed != null,
+                forceStoreUpdate = false,
+                storeUrl = ""
             )
         }
 
@@ -500,6 +580,28 @@ class OgsLobbyClient @JvmOverloads constructor(
             requireSignature = requireSignature
         )
 
+        if (otaBundle.forceStoreUpdate) {
+            val storeUrl = otaBundle.storeUrl.trim()
+            if (storeUrl.isNotEmpty()) {
+                OgsUrlValidator.validateStoreUrl(storeUrl, billingBridge.buildProfile())
+            }
+            onProgress?.invoke(OgsLobbyPrepareProgress("ready", 0L, 0L, 100))
+            return OgsPreparedGameContext(
+                gameSlug = gameSlug,
+                launchSpec = launchSpec,
+                assets = launchSpec.assets,
+                endpoints = launchSpec.endpoints,
+                accessToken = accessToken,
+                localBundlePath = "",
+                installedVersion = installed?.version,
+                fromCache = false,
+                maintenance = false,
+                installed = false,
+                forceStoreUpdate = true,
+                storeUrl = storeUrl
+            )
+        }
+
         if (!isNewerBundle(installed, otaBundle)) {
             val cachedSize = installed?.sizeBytes ?: 0L
             onProgress?.invoke(OgsLobbyPrepareProgress("ready", cachedSize, cachedSize, 100))
@@ -512,7 +614,10 @@ class OgsLobbyClient @JvmOverloads constructor(
                 localBundlePath = installed?.localBundlePath,
                 installedVersion = installed?.version,
                 fromCache = true,
-                maintenance = false
+                maintenance = false,
+                installed = true,
+                forceStoreUpdate = false,
+                storeUrl = ""
             )
         }
 
@@ -553,7 +658,10 @@ class OgsLobbyClient @JvmOverloads constructor(
             localBundlePath = dl.file.absolutePath,
             installedVersion = otaBundle.version,
             fromCache = false,
-            maintenance = false
+            maintenance = false,
+            installed = true,
+            forceStoreUpdate = false,
+            storeUrl = ""
         )
     }
 

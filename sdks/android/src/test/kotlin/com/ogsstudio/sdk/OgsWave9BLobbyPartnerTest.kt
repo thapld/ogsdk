@@ -500,4 +500,295 @@ class OgsWave9BLobbyPartnerTest {
         assertEquals(0, sdk.analytics.pendingCount())
         assertEquals(20, accepted.toSet().size)
     }
+
+    @Test
+    fun testV201ForceStoreUpdateStagedRolloutDeviceIdAndUpgradeCleanup() {
+        val kp = KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
+        val rawPub = kp.public.encoded.copyOfRange(kp.public.encoded.size - 32, kp.public.encoded.size)
+        val pubB64 = Base64.getEncoder().encodeToString(rawPub)
+
+        fun signV2(msg: String): String {
+            val sig = Signature.getInstance("Ed25519")
+            sig.initSign(kp.private)
+            sig.update(msg.toByteArray(Charsets.UTF_8))
+            return Base64.getEncoder().encodeToString(sig.sign())
+        }
+
+        val bundleV1 = "PK\u0003\u0004android-v201-upgrade-v1".toByteArray(Charsets.UTF_8)
+        val shaV1 = OgsOtaCanonical.sha256Hex(bundleV1)
+        val bundleV2 = "PK\u0003\u0004android-v201-upgrade-v2".toByteArray(Charsets.UTF_8)
+        val shaV2 = OgsOtaCanonical.sha256Hex(bundleV2)
+
+        var mode = "v1"
+        var lastLaunchUrl = ""
+
+        val transport = object : OgsHttpTransport {
+            override fun send(request: OgsHttpRequest): OgsHttpResponse {
+                val url = request.url
+                if (url.contains("/v1/lobby/games/card-demo/launch")) {
+                    lastLaunchUrl = url
+                    if (mode == "force_store" || mode == "force_store_tampered") {
+                        val canon = OgsOtaCanonical.buildCanonicalStringV2(
+                            tenantId = "tnt_portal",
+                            appId = "portal-global",
+                            platform = "android",
+                            channel = "prod",
+                            bundleType = "WEB_BUNDLE_ZIP",
+                            version = "5.0.0",
+                            minNativeVersion = "5.0.0",
+                            sha256 = "",
+                            sizeBytes = 0L,
+                            forceStoreUpdate = true,
+                            storeUrl = "https://play.google.com/store/apps/details?id=com.ogs.portal",
+                            files = emptyList(),
+                            pointerVersion = 5L,
+                            gameSlug = "card-demo"
+                        )
+                        val sig = if (mode == "force_store") signV2(canon) else Base64.getEncoder().encodeToString(ByteArray(64) { 0x55 })
+                        return OgsHttpResponse(
+                            200,
+                            emptyMap(),
+                            """{"tenant_id":"tnt_portal","app_id":"portal-global","game_slug":"card-demo","platform":"ANDROID","build_profile":"STORE_SAFE","locale":"en","launch_mode":"WEB_BUNDLE","maintenance":false,"min_native_version":"5.0.0","asset_version":"5.0.0","config_hash":"f001","metadata":{"title":"Card"},"assets":{},"endpoints":{"api_url":"https://api.card.test"},"custom_meta":{},"ota_bundle":{"release_id":"rel_fs","tenant_id":"tnt_portal","app_id":"portal-global","game_slug":"card-demo","platform":"android","channel":"prod","bundle_type":"WEB_BUNDLE_ZIP","build_profile":"STORE_SAFE","version":"5.0.0","min_native_version":"5.0.0","url":"","sha256":"","size_bytes":0,"rollout_percent":100,"mandatory":true,"force_store_update":true,"store_url":"https://play.google.com/store/apps/details?id=com.ogs.portal","signature_version":2,"pointer_version":5,"ed25519_key_id":"k1","ed25519_sig_v2_b64":"$sig","published_at":"2026-12-26T00:00:00Z"}}"""
+                        )
+                    }
+                    val isV2 = mode == "v2"
+                    val ver = if (isV2) "1.2.0" else "1.1.0"
+                    val ptr = if (isV2) 2L else 1L
+                    val buf = if (isV2) bundleV2 else bundleV1
+                    val sha = if (isV2) shaV2 else shaV1
+                    val canon = OgsOtaCanonical.buildCanonicalStringV2(
+                        tenantId = "tnt_portal",
+                        appId = "portal-global",
+                        platform = "android",
+                        channel = "prod",
+                        bundleType = "WEB_BUNDLE_ZIP",
+                        version = ver,
+                        minNativeVersion = "1.0.0",
+                        sha256 = sha,
+                        sizeBytes = buf.size.toLong(),
+                        forceStoreUpdate = false,
+                        storeUrl = "",
+                        files = emptyList(),
+                        pointerVersion = ptr,
+                        gameSlug = "card-demo"
+                    )
+                    val sig = signV2(canon)
+                    return OgsHttpResponse(
+                        200,
+                        emptyMap(),
+                        """{"tenant_id":"tnt_portal","app_id":"portal-global","game_slug":"card-demo","platform":"ANDROID","build_profile":"STORE_SAFE","locale":"en","launch_mode":"WEB_BUNDLE","maintenance":false,"min_native_version":"1.0.0","asset_version":"$ver","config_hash":"h$ptr","metadata":{"title":"Card"},"assets":{},"endpoints":{"api_url":"https://api.card.test"},"custom_meta":{},"ota_bundle":{"release_id":"rel_$ptr","tenant_id":"tnt_portal","app_id":"portal-global","game_slug":"card-demo","platform":"android","channel":"prod","bundle_type":"WEB_BUNDLE_ZIP","build_profile":"STORE_SAFE","version":"$ver","min_native_version":"1.0.0","url":"https://cdn.example.net/card-$ver.zip","sha256":"$sha","size_bytes":${buf.size},"rollout_percent":50,"mandatory":false,"force_store_update":false,"store_url":"","signature_version":2,"pointer_version":$ptr,"ed25519_key_id":"k1","ed25519_sig_v2_b64":"$sig","published_at":"2026-12-26T00:00:00Z"}}"""
+                    )
+                }
+                if (url.contains("/v1/ota/telemetry")) {
+                    return OgsHttpResponse(200, emptyMap(), """{"accepted":true}""")
+                }
+                return OgsHttpResponse(404, emptyMap(), """{"code":"NOT_FOUND","message":"not found"}""")
+            }
+        }
+
+        val binaryTransport = object : OgsBinaryHttpTransport {
+            override fun getBytes(url: String, headers: Map<String, String>): OgsBinaryHttpResponse {
+                val payload = if (url.contains("1.2.0")) bundleV2 else bundleV1
+                return OgsBinaryHttpResponse(200, mapOf("Content-Length" to payload.size.toString()), payload)
+            }
+        }
+
+        val tmpDir = Files.createTempDirectory("ogs-android-v201-test").toFile()
+        try {
+            val sessionStore = OgsInMemorySessionStore()
+            sessionStore.set(
+                OgsSession(
+                    accessToken = "at_and_v201",
+                    refreshToken = "rt_and_v201_1234567890123456",
+                    tokenType = "Bearer",
+                    expiresIn = 900,
+                    openid = "ogs_and_rollout_1"
+                )
+            )
+            val sdk = OgsSdk(
+                config = OgsConfig(
+                    baseUrl = "https://api.ogs.example.test",
+                    appId = "portal-global",
+                    appKey = "appk_and_v201",
+                    tenantId = "tnt_portal",
+                    deviceId = "dev_and_d3",
+                    version = "1.0.0",
+                    otaPublicKeys = mapOf("k1" to pubB64),
+                    otaCacheDir = tmpDir,
+                    lobbyCacheStore = OgsFileLobbyCacheStore(File(tmpDir, "lobby"))
+                ),
+                billingBridge = StoreSafeBridge(),
+                transport = transport,
+                binaryTransport = binaryTransport,
+                sessionStore = sessionStore,
+                telemetryExecutor = { r -> r.run() }
+            )
+
+            // 1. Sev-2 #5 + Sev-3 #11: install 1.1.0, verify device_id & openid sent, then upgrade to 1.2.0 and assert old 1.1.0 file is deleted!
+            mode = "v1"
+            val ctx1 = sdk.lobby.prepareGame("card-demo")
+            assertTrue("expected device_id=dev_and_d3 in $lastLaunchUrl", lastLaunchUrl.contains("device_id=dev_and_d3"))
+            assertTrue("expected openid=ogs_and_rollout_1 in $lastLaunchUrl", lastLaunchUrl.contains("openid=ogs_and_rollout_1"))
+            val fileV1 = File(ctx1.localBundlePath!!)
+            assertTrue(fileV1.isFile)
+            assertTrue(ctx1.installed)
+            assertFalse(ctx1.forceStoreUpdate)
+
+            mode = "v2"
+            val ctx2 = sdk.lobby.prepareGame("card-demo")
+            val fileV2 = File(ctx2.localBundlePath!!)
+            assertTrue(fileV2.isFile)
+            assertFalse("superseded 1.1.0 bundle file MUST be deleted after 1.2.0 commit", fileV1.exists())
+
+            // 2. Sev-2 #4: force_store_update: true with empty URL returns typed non-throwing context!
+            mode = "force_store"
+            val fsCtx = sdk.lobby.prepareGame("card-demo")
+            assertTrue(fsCtx.forceStoreUpdate)
+            assertEquals("https://play.google.com/store/apps/details?id=com.ogs.portal", fsCtx.storeUrl)
+            assertFalse(fsCtx.installed)
+            assertFalse(fsCtx.fromCache)
+            assertEquals("", fsCtx.localBundlePath)
+
+            // Tampered signature on force_store_update MUST STILL fail closed!
+            mode = "force_store_tampered"
+            try {
+                sdk.lobby.prepareGame("card-demo")
+                fail("expected OTA_ED25519_INVALID for tampered force_store_update")
+            } catch (e: OgsOtaVerificationException) {
+                assertEquals("OTA_ED25519_INVALID", e.code)
+            }
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun testV201R2ForceStoreUpdateStoreSafeAllowlistAndV200PositionalOverload() {
+        val kp = KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
+        val rawPub = kp.public.encoded.copyOfRange(kp.public.encoded.size - 32, kp.public.encoded.size)
+        val pubB64 = Base64.getEncoder().encodeToString(rawPub)
+
+        fun signV2(msg: String): String {
+            val sig = Signature.getInstance("Ed25519")
+            sig.initSign(kp.private)
+            sig.update(msg.toByteArray(Charsets.UTF_8))
+            return Base64.getEncoder().encodeToString(sig.sign())
+        }
+
+        var currentStoreUrl = "https://evil-sideload.example.net/get/store.html"
+        var currentProfile = "STORE_SAFE"
+
+        val transport = object : OgsHttpTransport {
+            override fun send(request: OgsHttpRequest): OgsHttpResponse {
+                if (request.url.contains("/v1/lobby/games/card-demo/launch")) {
+                    val canon = OgsOtaCanonical.buildCanonicalStringV2(
+                        tenantId = "tnt_portal",
+                        appId = "portal-r2",
+                        platform = "android",
+                        channel = "prod",
+                        bundleType = "WEB_BUNDLE_ZIP",
+                        version = "5.0.0",
+                        minNativeVersion = "5.0.0",
+                        sha256 = "",
+                        sizeBytes = 0L,
+                        forceStoreUpdate = true,
+                        storeUrl = currentStoreUrl,
+                        files = emptyList(),
+                        pointerVersion = 9L,
+                        gameSlug = "card-demo"
+                    )
+                    val sig = signV2(canon)
+                    return OgsHttpResponse(
+                        200,
+                        emptyMap(),
+                        """{"tenant_id":"tnt_portal","app_id":"portal-r2","game_slug":"card-demo","platform":"ANDROID","build_profile":"$currentProfile","locale":"en","launch_mode":"WEB_BUNDLE","maintenance":false,"min_native_version":"5.0.0","asset_version":"5.0.0","config_hash":"r2","metadata":{"title":"Card"},"assets":{},"endpoints":{"api_url":"https://api.card.test"},"custom_meta":{},"ota_bundle":{"release_id":"rel_r2","tenant_id":"tnt_portal","app_id":"portal-r2","game_slug":"card-demo","platform":"android","channel":"prod","bundle_type":"WEB_BUNDLE_ZIP","build_profile":"$currentProfile","version":"5.0.0","min_native_version":"5.0.0","url":"","sha256":"","size_bytes":0,"rollout_percent":100,"mandatory":true,"force_store_update":true,"store_url":"$currentStoreUrl","signature_version":2,"pointer_version":9,"ed25519_key_id":"k1","ed25519_sig_v2_b64":"$sig","published_at":"2026-12-26T00:00:00Z"}}"""
+                    )
+                }
+                return OgsHttpResponse(200, emptyMap(), """{"accepted":true}""")
+            }
+        }
+
+        val webPortalBridge = object : OgsBillingBridge {
+            override fun allowedStoreProviders(): List<String> = listOf("STRIPE", "MOMO")
+            override fun buildProfile(): String = "WEB_PORTAL_MINIAPP"
+        }
+
+        val tmpDir = Files.createTempDirectory("ogs-android-v201-r2").toFile()
+        try {
+            val safeSdk = OgsSdk(
+                config = OgsConfig(
+                    baseUrl = "https://api.ogs.example.test",
+                    appId = "portal-r2",
+                    appKey = "appk_r2_valid",
+                    tenantId = "tnt_portal",
+                    version = "1.0.0",
+                    otaPublicKeys = mapOf("k1" to pubB64),
+                    otaCacheDir = tmpDir,
+                    lobbyCacheStore = OgsFileLobbyCacheStore(File(tmpDir, "lobby-safe"))
+                ),
+                billingBridge = StoreSafeBridge(),
+                transport = transport,
+                sessionStore = OgsInMemorySessionStore(),
+                telemetryExecutor = { r -> r.run() }
+            )
+
+            // 1. Signed untrusted sideload store_url MUST throw OgsPolicyException on STORE_SAFE!
+            currentProfile = "STORE_SAFE"
+            currentStoreUrl = "https://evil-sideload.example.net/get/store.html"
+            try {
+                safeSdk.lobby.prepareGame("card-demo")
+                fail("expected OgsPolicyException for sideload store_url on STORE_SAFE")
+            } catch (e: OgsPolicyException) {
+                assertEquals("OGS_PROFILE_POLICY_DENIED", e.code)
+            }
+
+            // 2. Official Play Store URL passes on STORE_SAFE — invoke via v2.0.0 positional 8-arg overload (Sev-3 #5)!
+            currentStoreUrl = "https://play.google.com/store/apps/details?id=com.ogs.portal"
+            val phases = mutableListOf<String>()
+            val officialCtx = safeSdk.lobby.prepareGame(
+                "card-demo",
+                "ANDROID",
+                "prod",
+                "WEB_BUNDLE_ZIP",
+                "1.0.0",
+                "en",
+                true,
+                { p -> phases.add(p.phase) }
+            )
+            assertTrue(officialCtx.forceStoreUpdate)
+            assertEquals("https://play.google.com/store/apps/details?id=com.ogs.portal", officialCtx.storeUrl)
+            assertTrue("expected progress callback invoked via v2.0.0 positional overload", phases.contains("ready"))
+
+            // 3. Empty store_url (platform=web) remains allowed on STORE_SAFE!
+            currentStoreUrl = ""
+            val emptyCtx = safeSdk.lobby.prepareGame("card-demo")
+            assertTrue(emptyCtx.forceStoreUpdate)
+            assertEquals("", emptyCtx.storeUrl)
+
+            // 4. WEB_PORTAL_MINIAPP allows non-store HTTPS store_url!
+            val portalSdk = OgsSdk(
+                config = OgsConfig(
+                    baseUrl = "https://api.ogs.example.test",
+                    appId = "portal-r2",
+                    appKey = "appk_r2_valid",
+                    tenantId = "tnt_portal",
+                    version = "1.0.0",
+                    otaPublicKeys = mapOf("k1" to pubB64),
+                    otaCacheDir = tmpDir,
+                    lobbyCacheStore = OgsFileLobbyCacheStore(File(tmpDir, "lobby-portal"))
+                ),
+                billingBridge = webPortalBridge,
+                transport = transport,
+                sessionStore = OgsInMemorySessionStore(),
+                telemetryExecutor = { r -> r.run() }
+            )
+            currentProfile = "WEB_PORTAL_MINIAPP"
+            currentStoreUrl = "https://evil-sideload.example.net/get/store.html"
+            val portalCtx = portalSdk.lobby.prepareGame("card-demo")
+            assertTrue(portalCtx.forceStoreUpdate)
+            assertEquals("https://evil-sideload.example.net/get/store.html", portalCtx.storeUrl)
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
 }

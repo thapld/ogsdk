@@ -1127,7 +1127,9 @@ object OgsUnityBridge {
             channel = req.optNullableString("channel"),
             bundleType = req.optNullableString("bundle_type") ?: req.optNullableString("bundleType"),
             bundleVersion = req.optNullableString("bundle_version") ?: req.optNullableString("bundleVersion"),
-            nativeVersion = req.optNullableString("native_version") ?: req.optNullableString("nativeVersion")
+            nativeVersion = req.optNullableString("native_version") ?: req.optNullableString("nativeVersion"),
+            deviceId = req.optNullableString("device_id") ?: req.optNullableString("deviceId"),
+            openid = req.optNullableString("openid")
         ).toJson()
     }
 
@@ -1144,7 +1146,9 @@ object OgsUnityBridge {
             bundleType = req.optNullableString("bundle_type") ?: req.optNullableString("bundleType") ?: "WEB_BUNDLE_ZIP",
             nativeVersion = req.optNullableString("native_version") ?: req.optNullableString("nativeVersion") ?: sdk.config.version,
             locale = req.optNullableString("locale") ?: sdk.config.locale,
-            requireSignature = req.optBoolean("require_signature", req.optBoolean("requireSignature", true))
+            requireSignature = req.optBoolean("require_signature", req.optBoolean("requireSignature", true)),
+            deviceId = req.optNullableString("device_id") ?: req.optNullableString("deviceId"),
+            openid = req.optNullableString("openid")
         ).toJson()
     }
 

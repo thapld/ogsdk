@@ -6,6 +6,7 @@ import Testing
 
 @testable import OGSDKCore
 @testable import OGSDKStoreSafe
+@testable import OGSDKWebPortalMiniApp
 
 #if canImport(Testing)
 
@@ -477,6 +478,305 @@ struct OGSDKWave9BLobbyPartnerTests {
         #expect(res.accepted == 12)
         #expect(sdk.analytics.pendingCount() == 0)
         #expect(Set(await transport.getAcceptedNames()).count == 20)
+    }
+
+    @Test("v2.0.1: forceStoreUpdate, staged rollout device_id/openid, OTA error codes & upgrade old bundle cleanup")
+    func testV201ForceStoreUpdateRolloutErrorCodesAndUpgradeCleanup() async throws {
+        let priv = Curve25519.Signing.PrivateKey()
+        let pubB64 = priv.publicKey.rawRepresentation.base64EncodedString()
+        let bundleV1 = Data("PK\u{03}\u{04}ios-v201-v1".utf8)
+        let bundleV2 = Data("PK\u{03}\u{04}ios-v201-v2-upgraded".utf8)
+        let shaV1 = OGSOTACanonical.sha256Hex(bundleV1)
+        let shaV2 = OGSOTACanonical.sha256Hex(bundleV2)
+
+        actor V201MockTransport: OGSHttpTransport {
+            let priv: Curve25519.Signing.PrivateKey
+            let bundleV1: Data
+            let bundleV2: Data
+            let shaV1: String
+            let shaV2: String
+            var mode = "v1"
+            var lastQuery = ""
+
+            init(priv: Curve25519.Signing.PrivateKey, b1: Data, b2: Data, s1: String, s2: String) {
+                self.priv = priv; self.bundleV1 = b1; self.bundleV2 = b2; self.shaV1 = s1; self.shaV2 = s2
+            }
+            func setMode(_ m: String) { mode = m }
+            func getLastQuery() -> String { lastQuery }
+
+            func send(_ request: OGSHttpRequest) async throws -> OGSHttpResponse {
+                if request.url.path == "/v1/lobby/games/card-demo/launch" {
+                    lastQuery = request.url.query ?? ""
+                    if mode == "force_store" || mode == "force_store_tampered" {
+                        let canon = OGSOTACanonical.buildCanonicalStringV2(
+                            tenantId: "tnt_portal", appId: "portal-global", platform: "ios", channel: "prod",
+                            bundleType: "WEB_BUNDLE_ZIP", version: "5.0.0", minNativeVersion: "5.0.0",
+                            sha256: "", sizeBytes: 0, forceStoreUpdate: true,
+                            storeUrl: "https://apps.apple.com/app/id123456789", files: nil,
+                            pointerVersion: 5, gameSlug: "card-demo"
+                        )
+                        let sig = (mode == "force_store")
+                            ? try priv.signature(for: Data(canon.utf8)).base64EncodedString()
+                            : Data(repeating: 0xAA, count: 64).base64EncodedString()
+                        let json = """
+                        {"tenant_id":"tnt_portal","app_id":"portal-global","game_slug":"card-demo","platform":"IOS","build_profile":"STORE_SAFE","locale":"en","launch_mode":"WEB_BUNDLE","maintenance":false,"min_native_version":"5.0.0","asset_version":"5.0.0","config_hash":"fs1","metadata":{"title":"Card"},"assets":{},"endpoints":{"api_url":"https://api.card.test"},"custom_meta":{},"ota_bundle":{"release_id":"rel_fs","tenant_id":"tnt_portal","app_id":"portal-global","game_slug":"card-demo","platform":"ios","channel":"prod","bundle_type":"WEB_BUNDLE_ZIP","build_profile":"STORE_SAFE","version":"5.0.0","min_native_version":"5.0.0","url":"","sha256":"","size_bytes":0,"rollout_percent":100,"mandatory":true,"force_store_update":true,"store_url":"https://apps.apple.com/app/id123456789","signature_version":2,"pointer_version":5,"ed25519_key_id":"k1","ed25519_sig_v2_b64":"\(sig)","published_at":"2026-12-26T00:00:00Z"}}
+                        """
+                        return OGSHttpResponse(statusCode: 200, headers: [:], body: Data(json.utf8))
+                    }
+                    let isV2 = (mode == "v2")
+                    let channel = (mode == "wrong_channel") ? "dev" : "prod"
+                    let ver = isV2 ? "1.2.0" : "1.1.0"
+                    let ptr: Int64 = isV2 ? 2 : 1
+                    let data = isV2 ? bundleV2 : bundleV1
+                    let sha = isV2 ? shaV2 : shaV1
+                    let canon = OGSOTACanonical.buildCanonicalStringV2(
+                        tenantId: "tnt_portal", appId: "portal-v201-ios", platform: "ios", channel: channel,
+                        bundleType: "WEB_BUNDLE_ZIP", version: ver, minNativeVersion: "1.0.0",
+                        sha256: sha, sizeBytes: Int64(data.count), forceStoreUpdate: false,
+                        storeUrl: "", files: nil, pointerVersion: ptr, gameSlug: "card-demo"
+                    )
+                    let sig = try priv.signature(for: Data(canon.utf8)).base64EncodedString()
+                    let json = """
+                    {"tenant_id":"tnt_portal","app_id":"portal-v201-ios","game_slug":"card-demo","platform":"IOS","build_profile":"STORE_SAFE","locale":"en","launch_mode":"WEB_BUNDLE","maintenance":false,"min_native_version":"1.0.0","asset_version":"\(ver)","config_hash":"h\(ptr)","metadata":{"title":"Card"},"assets":{},"endpoints":{"api_url":"https://api.card.test"},"custom_meta":{},"ota_bundle":{"release_id":"rel_\(ptr)","tenant_id":"tnt_portal","app_id":"portal-v201-ios","game_slug":"card-demo","platform":"ios","channel":"\(channel)","bundle_type":"WEB_BUNDLE_ZIP","build_profile":"STORE_SAFE","version":"\(ver)","min_native_version":"1.0.0","url":"https://cdn.example.net/card-\(ver).zip","sha256":"\(sha)","size_bytes":\(data.count),"rollout_percent":50,"mandatory":false,"force_store_update":false,"store_url":"","signature_version":2,"pointer_version":\(ptr),"ed25519_key_id":"k1","ed25519_sig_v2_b64":"\(sig)","published_at":"2026-12-26T00:00:00Z"}}
+                    """
+                    return OGSHttpResponse(statusCode: 200, headers: [:], body: Data(json.utf8))
+                }
+                if request.url.path.hasPrefix("/card-") {
+                    let payload = request.url.path.contains("1.2.0") ? bundleV2 : bundleV1
+                    let out = (mode == "corrupt_sha") ? Data(repeating: 0x58, count: payload.count) : payload
+                    return OGSHttpResponse(statusCode: 200, headers: ["Content-Length": "\(out.count)"], body: out)
+                }
+                if request.url.path == "/v1/ota/telemetry" {
+                    return OGSHttpResponse(statusCode: 200, headers: [:], body: Data(#"{"accepted":true}"#.utf8))
+                }
+                return OGSHttpResponse(statusCode: 404, headers: [:], body: Data())
+            }
+        }
+
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("ogs-ios-v201-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let transport = V201MockTransport(priv: priv, b1: bundleV1, b2: bundleV2, s1: shaV1, s2: shaV2)
+        let sessionStore = OGSInMemorySessionStore()
+        sessionStore.save(OGSSession(
+            accessToken: "at_ios_v201",
+            refreshToken: "rt_ios_v201_1234567890123456",
+            tokenType: "Bearer",
+            expiresIn: 900,
+            openid: "ogs_ios_rollout_1"
+        ))
+        let config = OGSConfig(
+            baseUrl: "https://api.ogs.example.test",
+            appId: "portal-v201-ios",
+            appKey: "appk_ios_v201",
+            tenantId: "tnt_portal",
+            version: "1.0.0",
+            otaPublicKeys: ["k1": pubB64],
+            otaStateStore: OGSInMemoryOTAStateStore(),
+            deviceId: "dev_ios_d3",
+            lobbyCacheStore: OGSFileLobbyCacheStore(baseDirectory: tmpDir)
+        )
+        let sdk = try OGSDK(
+            config: config,
+            adapter: StoreSafeBillingAdapter(),
+            transport: transport,
+            sessionStore: sessionStore
+        )
+
+        // 1. Sev-3 #9: Scope mismatch MUST expose errorCode == "OTA_SCOPE_MISMATCH"
+        await transport.setMode("wrong_channel")
+        do {
+            _ = try await sdk.lobby.prepareGame(gameSlug: "card-demo")
+            Issue.record("Expected OTA_SCOPE_MISMATCH")
+        } catch let err as OGSSdkError {
+            #expect(err.errorCode == "OTA_SCOPE_MISMATCH")
+        }
+
+        // 2. Sev-3 #9: SHA-256 mismatch MUST expose errorCode == "OTA_SHA256_MISMATCH"
+        await transport.setMode("corrupt_sha")
+        do {
+            _ = try await sdk.lobby.prepareGame(gameSlug: "card-demo")
+            Issue.record("Expected OTA_SHA256_MISMATCH")
+        } catch let err as OGSSdkError {
+            #expect(err.errorCode == "OTA_SHA256_MISMATCH")
+        }
+
+        // 3. Sev-2 #5 + Sev-3 #11: install 1.1.0, check device_id/openid query, upgrade to 1.2.0 & assert old file deleted!
+        await transport.setMode("v1")
+        let ctx1 = try await sdk.lobby.prepareGame(gameSlug: "card-demo")
+        let q = await transport.getLastQuery()
+        #expect(q.contains("device_id=dev_ios_d3"))
+        #expect(q.contains("openid=ogs_ios_rollout_1"))
+        let pathV1 = try #require(ctx1.localBundlePath)
+        #expect(FileManager.default.fileExists(atPath: pathV1))
+        #expect(ctx1.installed == true)
+        #expect(ctx1.forceStoreUpdate == false)
+
+        await transport.setMode("v2")
+        let ctx2 = try await sdk.lobby.prepareGame(gameSlug: "card-demo")
+        let pathV2 = try #require(ctx2.localBundlePath)
+        #expect(FileManager.default.fileExists(atPath: pathV2))
+        #expect(!FileManager.default.fileExists(atPath: pathV1))
+    }
+
+    @Test("v2.0.1: forceStoreUpdate returns typed storeUrl without throwing and rejects tampered signature")
+    func testV201ForceStoreUpdateAndTamperedSignatureFailClosed() async throws {
+        let priv = Curve25519.Signing.PrivateKey()
+        let pubB64 = priv.publicKey.rawRepresentation.base64EncodedString()
+
+        actor ForceStoreMockTransport: OGSHttpTransport {
+            let priv: Curve25519.Signing.PrivateKey
+            var tampered = false
+            init(priv: Curve25519.Signing.PrivateKey) { self.priv = priv }
+            func setTampered(_ v: Bool) { tampered = v }
+            func send(_ request: OGSHttpRequest) async throws -> OGSHttpResponse {
+                if request.url.path == "/v1/lobby/games/card-demo/launch" {
+                    let canon = OGSOTACanonical.buildCanonicalStringV2(
+                        tenantId: "tnt_portal", appId: "portal-v201-fs", platform: "ios", channel: "prod",
+                        bundleType: "WEB_BUNDLE_ZIP", version: "5.0.0", minNativeVersion: "5.0.0",
+                        sha256: "", sizeBytes: 0, forceStoreUpdate: true,
+                        storeUrl: "https://apps.apple.com/app/id123456789", files: nil,
+                        pointerVersion: 5, gameSlug: "card-demo"
+                    )
+                    let sig = tampered
+                        ? Data(repeating: 0xAA, count: 64).base64EncodedString()
+                        : try priv.signature(for: Data(canon.utf8)).base64EncodedString()
+                    let json = """
+                    {"tenant_id":"tnt_portal","app_id":"portal-v201-fs","game_slug":"card-demo","platform":"IOS","build_profile":"STORE_SAFE","locale":"en","launch_mode":"WEB_BUNDLE","maintenance":false,"min_native_version":"5.0.0","asset_version":"5.0.0","config_hash":"fs1","metadata":{"title":"Card"},"assets":{},"endpoints":{"api_url":"https://api.card.test"},"custom_meta":{},"ota_bundle":{"release_id":"rel_fs","tenant_id":"tnt_portal","app_id":"portal-v201-fs","game_slug":"card-demo","platform":"ios","channel":"prod","bundle_type":"WEB_BUNDLE_ZIP","build_profile":"STORE_SAFE","version":"5.0.0","min_native_version":"5.0.0","url":"","sha256":"","size_bytes":0,"rollout_percent":100,"mandatory":true,"force_store_update":true,"store_url":"https://apps.apple.com/app/id123456789","signature_version":2,"pointer_version":5,"ed25519_key_id":"k1","ed25519_sig_v2_b64":"\(sig)","published_at":"2026-12-26T00:00:00Z"}}
+                    """
+                    return OGSHttpResponse(statusCode: 200, headers: [:], body: Data(json.utf8))
+                }
+                return OGSHttpResponse(statusCode: 200, headers: [:], body: Data(#"{"accepted":true}"#.utf8))
+            }
+        }
+
+        let transport = ForceStoreMockTransport(priv: priv)
+        let config = OGSConfig(
+            baseUrl: "https://api.ogs.example.test",
+            appId: "portal-v201-fs",
+            appKey: "appk_ios_v201",
+            tenantId: "tnt_portal",
+            version: "1.0.0",
+            otaPublicKeys: ["k1": pubB64],
+            otaStateStore: OGSInMemoryOTAStateStore(),
+            lobbyCacheStore: OGSInMemoryLobbyCacheStore()
+        )
+        let sdk = try OGSDK(
+            config: config,
+            adapter: StoreSafeBillingAdapter(),
+            transport: transport,
+            sessionStore: OGSInMemorySessionStore()
+        )
+
+        let fsCtx = try await sdk.lobby.prepareGame(gameSlug: "card-demo")
+        #expect(fsCtx.forceStoreUpdate == true)
+        #expect(fsCtx.storeUrl == "https://apps.apple.com/app/id123456789")
+        #expect(fsCtx.installed == false)
+        #expect(fsCtx.fromCache == false)
+        #expect(fsCtx.localBundlePath == "")
+
+        await transport.setTampered(true)
+        do {
+            _ = try await sdk.lobby.prepareGame(gameSlug: "card-demo")
+            Issue.record("Expected OTA_ED25519_INVALID")
+        } catch let err as OGSSdkError {
+            #expect(err.errorCode == "OTA_ED25519_INVALID")
+        }
+    }
+
+    @Test("v2.0.1 R2: forceStoreUpdate enforces STORE_SAFE store_url allowlist and allows WEB_PORTAL_MINIAPP + empty web store_url")
+    func testV201R2ForceStoreUpdateStoreSafeAllowlist() async throws {
+        let priv = Curve25519.Signing.PrivateKey()
+        let pubB64 = priv.publicKey.rawRepresentation.base64EncodedString()
+
+        actor AllowlistMockTransport: OGSHttpTransport {
+            let priv: Curve25519.Signing.PrivateKey
+            var storeUrl = "https://evil-sideload.example.net/get/store.html"
+            var buildProfile = "STORE_SAFE"
+            init(priv: Curve25519.Signing.PrivateKey) { self.priv = priv }
+            func configure(storeUrl: String, buildProfile: String) {
+                self.storeUrl = storeUrl
+                self.buildProfile = buildProfile
+            }
+            func send(_ request: OGSHttpRequest) async throws -> OGSHttpResponse {
+                if request.url.path == "/v1/lobby/games/card-demo/launch" {
+                    let canon = OGSOTACanonical.buildCanonicalStringV2(
+                        tenantId: "tnt_portal", appId: "portal-v201-r2", platform: "ios", channel: "prod",
+                        bundleType: "WEB_BUNDLE_ZIP", version: "5.0.0", minNativeVersion: "5.0.0",
+                        sha256: "", sizeBytes: 0, forceStoreUpdate: true,
+                        storeUrl: storeUrl, files: nil,
+                        pointerVersion: 9, gameSlug: "card-demo"
+                    )
+                    let sig = try priv.signature(for: Data(canon.utf8)).base64EncodedString()
+                    let json = """
+                    {"tenant_id":"tnt_portal","app_id":"portal-v201-r2","game_slug":"card-demo","platform":"IOS","build_profile":"\(buildProfile)","locale":"en","launch_mode":"WEB_BUNDLE","maintenance":false,"min_native_version":"5.0.0","asset_version":"5.0.0","config_hash":"r2","metadata":{"title":"Card"},"assets":{},"endpoints":{"api_url":"https://api.card.test"},"custom_meta":{},"ota_bundle":{"release_id":"rel_r2","tenant_id":"tnt_portal","app_id":"portal-v201-r2","game_slug":"card-demo","platform":"ios","channel":"prod","bundle_type":"WEB_BUNDLE_ZIP","build_profile":"\(buildProfile)","version":"5.0.0","min_native_version":"5.0.0","url":"","sha256":"","size_bytes":0,"rollout_percent":100,"mandatory":true,"force_store_update":true,"store_url":"\(storeUrl)","signature_version":2,"pointer_version":9,"ed25519_key_id":"k1","ed25519_sig_v2_b64":"\(sig)","published_at":"2026-12-26T00:00:00Z"}}
+                    """
+                    return OGSHttpResponse(statusCode: 200, headers: [:], body: Data(json.utf8))
+                }
+                return OGSHttpResponse(statusCode: 200, headers: [:], body: Data(#"{"accepted":true}"#.utf8))
+            }
+        }
+
+        let transport = AllowlistMockTransport(priv: priv)
+        let safeConfig = OGSConfig(
+            baseUrl: "https://api.ogs.example.test",
+            appId: "portal-v201-r2",
+            appKey: "appk_ios_r2",
+            tenantId: "tnt_portal",
+            version: "1.0.0",
+            otaPublicKeys: ["k1": pubB64],
+            otaStateStore: OGSInMemoryOTAStateStore(),
+            lobbyCacheStore: OGSInMemoryLobbyCacheStore()
+        )
+        let safeSdk = try OGSDK(
+            config: safeConfig,
+            adapter: StoreSafeBillingAdapter(),
+            transport: transport,
+            sessionStore: OGSInMemorySessionStore()
+        )
+
+        // 1. Signed untrusted sideload store_url MUST throw policyDenied on STORE_SAFE!
+        await transport.configure(storeUrl: "https://evil-sideload.example.net/get/store.html", buildProfile: "STORE_SAFE")
+        do {
+            _ = try await safeSdk.lobby.prepareGame(gameSlug: "card-demo")
+            Issue.record("Expected OGS_POLICY_DENIED for sideload store_url on STORE_SAFE")
+        } catch let err as OGSSdkError {
+            #expect(err.errorCode == "OGS_POLICY_DENIED")
+        }
+
+        // 2. Official App Store URL passes on STORE_SAFE!
+        await transport.configure(storeUrl: "https://apps.apple.com/app/id123456789", buildProfile: "STORE_SAFE")
+        let officialCtx = try await safeSdk.lobby.prepareGame(gameSlug: "card-demo")
+        #expect(officialCtx.forceStoreUpdate == true)
+        #expect(officialCtx.storeUrl == "https://apps.apple.com/app/id123456789")
+
+        // 3. Empty store_url (platform=web) passes on STORE_SAFE!
+        await transport.configure(storeUrl: "", buildProfile: "STORE_SAFE")
+        let emptyCtx = try await safeSdk.lobby.prepareGame(gameSlug: "card-demo")
+        #expect(emptyCtx.forceStoreUpdate == true)
+        #expect(emptyCtx.storeUrl == "")
+
+        // 4. WEB_PORTAL_MINIAPP allows non-store HTTPS store_url!
+        let portalConfig = OGSConfig(
+            baseUrl: "https://api.ogs.example.test",
+            appId: "portal-v201-r2",
+            appKey: "appk_ios_r2",
+            tenantId: "tnt_portal",
+            version: "1.0.0",
+            otaPublicKeys: ["k1": pubB64],
+            otaStateStore: OGSInMemoryOTAStateStore(),
+            lobbyCacheStore: OGSInMemoryLobbyCacheStore()
+        )
+        let portalSdk = try OGSDK(
+            config: portalConfig,
+            adapter: WebPortalMiniAppBillingAdapter(),
+            transport: transport,
+            sessionStore: OGSInMemorySessionStore()
+        )
+        await transport.configure(storeUrl: "https://evil-sideload.example.net/get/store.html", buildProfile: "WEB_PORTAL_MINIAPP")
+        let portalCtx = try await portalSdk.lobby.prepareGame(gameSlug: "card-demo")
+        #expect(portalCtx.forceStoreUpdate == true)
+        #expect(portalCtx.storeUrl == "https://evil-sideload.example.net/get/store.html")
     }
 }
 

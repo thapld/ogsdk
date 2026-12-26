@@ -45,36 +45,64 @@ export function isNonFiatFulfillmentSource(source: string): boolean {
 }
 
 export function validateFulfillmentEvent(evt: FulfillmentEvent): void {
-  if (!VALID_WALLET_OWNERSHIP_MODES.includes(evt.wallet_ownership_mode as WalletOwnershipMode)) {
+  if (!evt || typeof evt !== "object" || Array.isArray(evt)) {
+    throw new OgsServerAuthError(
+      "WEBHOOK_INVALID_PAYLOAD",
+      "Fulfillment webhook payload must be a JSON object.",
+    );
+  }
+  if (
+    typeof evt.wallet_ownership_mode !== "string" ||
+    !VALID_WALLET_OWNERSHIP_MODES.includes(evt.wallet_ownership_mode as WalletOwnershipMode)
+  ) {
     throw new OgsServerAuthError(
       "WEBHOOK_INVALID_PAYLOAD",
       `Unsupported wallet_ownership_mode '${String(evt.wallet_ownership_mode)}'.`,
     );
   }
-  if (!VALID_FULFILLMENT_SOURCES.includes(evt.source as FulfillmentSource)) {
+  if (
+    typeof evt.source !== "string" ||
+    !VALID_FULFILLMENT_SOURCES.includes(evt.source as FulfillmentSource)
+  ) {
     throw new OgsServerAuthError(
       "WEBHOOK_INVALID_PAYLOAD",
       `Unsupported fulfillment source '${String(evt.source)}'.`,
     );
   }
   if (!isNonFiatFulfillmentSource(evt.source)) {
-    if (!evt.currency || evt.currency.trim().length === 0) {
+    if (typeof evt.currency !== "string" || evt.currency.trim().length === 0) {
       throw new OgsServerAuthError(
         "WEBHOOK_INVALID_PAYLOAD",
         `currency is required for monetary fulfillment source '${evt.source}'.`,
       );
     }
-    if (!evt.gross_fiat_dec || !CANONICAL_DECIMAL_RE.test(evt.gross_fiat_dec.trim())) {
+    if (typeof evt.gross_fiat_dec !== "string" || !CANONICAL_DECIMAL_RE.test(evt.gross_fiat_dec.trim())) {
       throw new OgsServerAuthError(
         "WEBHOOK_INVALID_PAYLOAD",
         `Valid canonical gross_fiat_dec is required for monetary fulfillment source '${evt.source}'.`,
       );
     }
-  } else if (evt.gross_fiat_dec !== undefined && evt.gross_fiat_dec !== "" && !CANONICAL_DECIMAL_RE.test(evt.gross_fiat_dec.trim())) {
-    throw new OgsServerAuthError(
-      "WEBHOOK_INVALID_PAYLOAD",
-      "gross_fiat_dec must be a canonical decimal string.",
-    );
+  } else {
+    if (evt.currency !== undefined && evt.currency !== null && typeof evt.currency !== "string") {
+      throw new OgsServerAuthError(
+        "WEBHOOK_INVALID_PAYLOAD",
+        "currency must be a string when present.",
+      );
+    }
+    if (evt.gross_fiat_dec !== undefined && evt.gross_fiat_dec !== null) {
+      if (typeof evt.gross_fiat_dec !== "string") {
+        throw new OgsServerAuthError(
+          "WEBHOOK_INVALID_PAYLOAD",
+          "gross_fiat_dec must be a canonical decimal string.",
+        );
+      }
+      if (evt.gross_fiat_dec !== "" && !CANONICAL_DECIMAL_RE.test(evt.gross_fiat_dec.trim())) {
+        throw new OgsServerAuthError(
+          "WEBHOOK_INVALID_PAYLOAD",
+          "gross_fiat_dec must be a canonical decimal string.",
+        );
+      }
+    }
   }
 }
 
@@ -383,11 +411,16 @@ export class WebhookVerifier {
   ): Promise<T> {
     await this.verify(headers, rawBody);
     const text = typeof rawBody === "string" ? rawBody : Buffer.from(rawBody).toString("utf8");
+    let parsed: unknown;
     try {
-      return JSON.parse(text) as T;
+      parsed = JSON.parse(text);
     } catch {
       throw new OgsServerAuthError("WEBHOOK_INVALID_PAYLOAD", "Webhook body is not valid JSON.");
     }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new OgsServerAuthError("WEBHOOK_INVALID_PAYLOAD", "Webhook JSON payload must be a JSON object.");
+    }
+    return parsed as T;
   }
 
   verifySessionRevoked(

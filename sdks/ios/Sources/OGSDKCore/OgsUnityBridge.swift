@@ -1533,7 +1533,9 @@ public func ogsdk_ios_lobby_get_launch_spec(_ requestJson: UnsafePointer<CChar>?
             channel: stringField(req, "channel"),
             bundleType: stringField(req, "bundle_type", "bundleType"),
             bundleVersion: stringField(req, "bundle_version", "bundleVersion"),
-            nativeVersion: stringField(req, "native_version", "nativeVersion")
+            nativeVersion: stringField(req, "native_version", "nativeVersion"),
+            deviceId: stringField(req, "device_id", "deviceId"),
+            openid: stringField(req, "openid")
         )
     }
 }
@@ -1552,7 +1554,9 @@ public func ogsdk_ios_lobby_prepare_game(_ requestJson: UnsafePointer<CChar>?) -
             bundleType: stringField(req, "bundle_type", "bundleType") ?? "WEB_BUNDLE_ZIP",
             nativeVersion: stringField(req, "native_version", "nativeVersion"),
             locale: stringField(req, "locale"),
-            requireSignature: boolField(req, "require_signature", "requireSignature") ?? true
+            requireSignature: boolField(req, "require_signature", "requireSignature") ?? true,
+            deviceId: stringField(req, "device_id", "deviceId"),
+            openid: stringField(req, "openid")
         )
     }
 }

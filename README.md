@@ -1,4 +1,4 @@
-# OGSDK v2.0.0 — Universal Thin Native Client SDKs & Thin Server Helpers
+# OGSDK v2.0.1 — Universal Thin Native Client SDKs & Thin Server Helpers
 
 Thin Native Client SDKs (15 ergonomic namespaces including `ogsdk.lobby`, Pluggable Partner SSO, and Per-Game OTA v2g) and lightweight `APP_OWNED_LEDGER` Server Helper packages for integrating games and apps with an OGS Gateway:
 

@@ -3,6 +3,8 @@ plugins {
     kotlin("android")
 }
 
+version = "2.0.1"
+
 android {
     namespace = "com.ogsstudio.sdk"
     compileSdk = 35
@@ -10,6 +12,7 @@ android {
     defaultConfig {
         minSdk = 24
         consumerProguardFiles("consumer-rules.pro")
+        buildConfigField("String", "OGS_SDK_VERSION", "\"2.0.1\"")
     }
 
     compileOptions {

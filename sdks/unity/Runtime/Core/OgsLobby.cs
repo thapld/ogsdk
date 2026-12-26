@@ -189,21 +189,47 @@ namespace OgsStudio.Sdk
         public static OgsGameLaunchAssets FromDictionary(Dictionary<string, object> dict)
         {
             if (dict == null) return new OgsGameLaunchAssets();
-            dict.TryGetValue("fonts", out object fontsVal);
-            dict.TryGetValue("i18n", out object i18nVal);
+            var rawDict = OgsJsonHelpers.GetObject(dict, "raw") ?? dict;
+            if (!dict.TryGetValue("fonts", out object fontsVal))
+            {
+                rawDict.TryGetValue("fonts", out fontsVal);
+            }
+            if (!dict.TryGetValue("i18n", out object i18nVal))
+            {
+                rawDict.TryGetValue("i18n", out i18nVal);
+            }
             return new OgsGameLaunchAssets
             {
-                cdn_base_url = OgsJsonHelpers.GetString(dict, "cdn_base_url", OgsJsonHelpers.GetString(dict, "cdnBaseUrl", "")),
-                asset_variant = OgsJsonHelpers.GetString(dict, "asset_variant", OgsJsonHelpers.GetString(dict, "assetVariant", "")),
+                cdn_base_url = OgsJsonHelpers.GetString(
+                    dict,
+                    "cdn_base_url",
+                    OgsJsonHelpers.GetString(
+                        dict,
+                        "cdnBaseUrl",
+                        OgsJsonHelpers.GetString(rawDict, "cdn_base_url", ""))),
+                asset_variant = OgsJsonHelpers.GetString(
+                    dict,
+                    "asset_variant",
+                    OgsJsonHelpers.GetString(
+                        dict,
+                        "assetVariant",
+                        OgsJsonHelpers.GetString(rawDict, "asset_variant", ""))),
                 manifest_urls = OgsJsonHelpers.GetObject(dict, "manifest_urls")
                     ?? OgsJsonHelpers.GetObject(dict, "manifestUrls")
+                    ?? OgsJsonHelpers.GetObject(rawDict, "manifest_urls")
                     ?? new Dictionary<string, object>(StringComparer.Ordinal),
-                art = OgsJsonHelpers.GetObject(dict, "art") ?? new Dictionary<string, object>(StringComparer.Ordinal),
+                art = OgsJsonHelpers.GetObject(dict, "art")
+                    ?? OgsJsonHelpers.GetObject(rawDict, "art")
+                    ?? new Dictionary<string, object>(StringComparer.Ordinal),
                 fonts = fontsVal,
                 i18n = i18nVal,
-                audio = OgsJsonHelpers.GetObject(dict, "audio") ?? new Dictionary<string, object>(StringComparer.Ordinal),
-                theme = OgsJsonHelpers.GetObject(dict, "theme") ?? new Dictionary<string, object>(StringComparer.Ordinal),
-                raw = dict
+                audio = OgsJsonHelpers.GetObject(dict, "audio")
+                    ?? OgsJsonHelpers.GetObject(rawDict, "audio")
+                    ?? new Dictionary<string, object>(StringComparer.Ordinal),
+                theme = OgsJsonHelpers.GetObject(dict, "theme")
+                    ?? OgsJsonHelpers.GetObject(rawDict, "theme")
+                    ?? new Dictionary<string, object>(StringComparer.Ordinal),
+                raw = rawDict
             };
         }
     }
@@ -219,12 +245,31 @@ namespace OgsStudio.Sdk
         public static OgsGameLaunchEndpoints FromDictionary(Dictionary<string, object> dict)
         {
             if (dict == null) return new OgsGameLaunchEndpoints();
+            var rawDict = OgsJsonHelpers.GetObject(dict, "raw") ?? dict;
             return new OgsGameLaunchEndpoints
             {
-                api_url = OgsJsonHelpers.GetString(dict, "api_url", OgsJsonHelpers.GetString(dict, "apiUrl", "")),
-                ws_url = OgsJsonHelpers.GetString(dict, "ws_url", OgsJsonHelpers.GetString(dict, "wsUrl", "")),
-                event_feed_url = OgsJsonHelpers.GetString(dict, "event_feed_url", OgsJsonHelpers.GetString(dict, "eventFeedUrl", "")),
-                raw = dict
+                api_url = OgsJsonHelpers.GetString(
+                    dict,
+                    "api_url",
+                    OgsJsonHelpers.GetString(
+                        dict,
+                        "apiUrl",
+                        OgsJsonHelpers.GetString(rawDict, "api_url", ""))),
+                ws_url = OgsJsonHelpers.GetString(
+                    dict,
+                    "ws_url",
+                    OgsJsonHelpers.GetString(
+                        dict,
+                        "wsUrl",
+                        OgsJsonHelpers.GetString(rawDict, "ws_url", ""))),
+                event_feed_url = OgsJsonHelpers.GetString(
+                    dict,
+                    "event_feed_url",
+                    OgsJsonHelpers.GetString(
+                        dict,
+                        "eventFeedUrl",
+                        OgsJsonHelpers.GetString(rawDict, "event_feed_url", ""))),
+                raw = rawDict
             };
         }
     }
@@ -334,8 +379,11 @@ namespace OgsStudio.Sdk
         public string access_token = "";
         public string local_bundle_path = "";
         public string installed_version = "";
+        public bool installed = false;
         public bool from_cache = false;
         public bool maintenance = false;
+        public bool force_store_update = false;
+        public string store_url = "";
 
         public static OgsPreparedGameContext FromDictionary(Dictionary<string, object> dict)
         {
@@ -344,6 +392,19 @@ namespace OgsStudio.Sdk
             var spec = OgsGameLaunchSpec.FromDictionary(specObj);
             var assetsObj = OgsJsonHelpers.GetObject(dict, "assets");
             var endpointsObj = OgsJsonHelpers.GetObject(dict, "endpoints");
+            string bundlePath = OgsJsonHelpers.GetString(
+                dict,
+                "local_bundle_path",
+                OgsJsonHelpers.GetString(
+                    dict,
+                    "localBundlePath",
+                    OgsJsonHelpers.GetString(dict, "bundle_path", OgsJsonHelpers.GetString(dict, "bundlePath", ""))));
+            bool forceStore = OgsJsonHelpers.GetBool(
+                dict,
+                "force_store_update",
+                OgsJsonHelpers.GetBool(dict, "forceStoreUpdate", false));
+            bool defaultInstalled = !forceStore && !string.IsNullOrEmpty(bundlePath);
+            bool hasInstalled = dict.ContainsKey("installed");
             return new OgsPreparedGameContext
             {
                 game_slug = OgsJsonHelpers.GetString(dict, "game_slug", OgsJsonHelpers.GetString(dict, "gameSlug", spec.game_slug)),
@@ -351,10 +412,13 @@ namespace OgsStudio.Sdk
                 assets = assetsObj != null ? OgsGameLaunchAssets.FromDictionary(assetsObj) : spec.assets,
                 endpoints = endpointsObj != null ? OgsGameLaunchEndpoints.FromDictionary(endpointsObj) : spec.endpoints,
                 access_token = OgsJsonHelpers.GetString(dict, "access_token", OgsJsonHelpers.GetString(dict, "accessToken", "")),
-                local_bundle_path = OgsJsonHelpers.GetString(dict, "local_bundle_path", OgsJsonHelpers.GetString(dict, "localBundlePath", "")),
+                local_bundle_path = bundlePath,
                 installed_version = OgsJsonHelpers.GetString(dict, "installed_version", OgsJsonHelpers.GetString(dict, "installedVersion", "")),
+                installed = hasInstalled ? OgsJsonHelpers.GetBool(dict, "installed", defaultInstalled) : defaultInstalled,
                 from_cache = OgsJsonHelpers.GetBool(dict, "from_cache", OgsJsonHelpers.GetBool(dict, "fromCache", false)),
-                maintenance = OgsJsonHelpers.GetBool(dict, "maintenance", spec.maintenance)
+                maintenance = OgsJsonHelpers.GetBool(dict, "maintenance", spec.maintenance),
+                force_store_update = forceStore,
+                store_url = OgsJsonHelpers.GetString(dict, "store_url", OgsJsonHelpers.GetString(dict, "storeUrl", ""))
             };
         }
     }
@@ -400,7 +464,9 @@ namespace OgsStudio.Sdk
             string channel = null,
             string bundleType = null,
             string bundleVersion = null,
-            string nativeVersion = null)
+            string nativeVersion = null,
+            string deviceId = null,
+            string openid = null)
         {
             OgsContractValidator.ValidateGameSlug(gameSlug);
             var dict = new Dictionary<string, object>(StringComparer.Ordinal)
@@ -413,6 +479,10 @@ namespace OgsStudio.Sdk
             if (!string.IsNullOrEmpty(bundleType)) dict["bundle_type"] = bundleType;
             if (!string.IsNullOrEmpty(bundleVersion)) dict["bundle_version"] = bundleVersion;
             if (!string.IsNullOrEmpty(nativeVersion)) dict["native_version"] = nativeVersion;
+            string resolvedDeviceId = !string.IsNullOrEmpty(deviceId) ? deviceId : _c.Options.DeviceId;
+            if (!string.IsNullOrEmpty(resolvedDeviceId)) dict["device_id"] = resolvedDeviceId;
+            string resolvedOpenId = !string.IsNullOrEmpty(openid) ? openid : _c.CurrentOpenId;
+            if (!string.IsNullOrEmpty(resolvedOpenId)) dict["openid"] = resolvedOpenId;
             string payload = OgsMiniJson.Serialize(dict);
             string raw = await _c.RunLobbyAsync("lobbyGetLaunchSpec", payload, b => b.LobbyGetLaunchSpecJson(payload));
             return OgsGameLaunchSpec.FromDictionary(OgsJsonHelpers.UnwrapNativeEnvelopeObject(raw, "lobbyGetLaunchSpec"));
@@ -425,7 +495,9 @@ namespace OgsStudio.Sdk
             string bundleType = OgsOtaBundleTypes.WebBundleZip,
             string nativeVersion = null,
             string locale = null,
-            Action<OgsLobbyPrepareProgress> onProgress = null)
+            Action<OgsLobbyPrepareProgress> onProgress = null,
+            string deviceId = null,
+            string openid = null)
         {
             OgsContractValidator.ValidateGameSlug(gameSlug);
             _c.Ota.AssertBundleTypeAllowed(bundleType);
@@ -439,6 +511,10 @@ namespace OgsStudio.Sdk
                 ["native_version"] = string.IsNullOrEmpty(nativeVersion) ? _c.Options.Version : nativeVersion,
                 ["locale"] = string.IsNullOrEmpty(locale) ? _c.Options.Locale : locale
             };
+            string resolvedDeviceId = !string.IsNullOrEmpty(deviceId) ? deviceId : _c.Options.DeviceId;
+            if (!string.IsNullOrEmpty(resolvedDeviceId)) dict["device_id"] = resolvedDeviceId;
+            string resolvedOpenId = !string.IsNullOrEmpty(openid) ? openid : _c.CurrentOpenId;
+            if (!string.IsNullOrEmpty(resolvedOpenId)) dict["openid"] = resolvedOpenId;
             string payload = OgsMiniJson.Serialize(dict);
             string raw = await _c.RunLobbyAsync("lobbyPrepareGame", payload, b => b.LobbyPrepareGameJson(payload));
             var ctx = OgsPreparedGameContext.FromDictionary(OgsJsonHelpers.UnwrapNativeEnvelopeObject(raw, "lobbyPrepareGame"));

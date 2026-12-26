@@ -5,10 +5,13 @@ import http from "node:http";
 import { resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import vm from "node:vm";
 
 import {
+  attachWindowOgsGlobal,
   buildOtaCanonicalString,
   buildOtaCanonicalStringV2,
+  createGlobalOgsBridge,
   createStoreSafeClient,
   InMemoryLobbyCacheStore,
   OgsError,
@@ -632,4 +635,880 @@ test("Wave 9B: Analytics 500 -> 200 -> 503 always requeues held500Events so 20/2
   assert.equal(res.accepted, 12);
   assert.equal(client.analytics.pendingCount(), 0);
   assert.equal(new Set(acceptedNames).size, 20);
+});
+
+test("Wave 9B v2.0.1: Web partner login honors useCookieRefresh: true and cookie refresh returns 200", async () => {
+  const seen: Array<{ path: string; body: Record<string, unknown>; credentials?: RequestCredentials; headers: Headers }> = [];
+  let issuedCookie = false;
+  const mockFetch: typeof fetch = async (input, init) => {
+    const url = new URL(typeof input === "string" ? input : input.toString());
+    const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+    const headers = new Headers(init?.headers);
+    seen.push({ path: url.pathname, body, credentials: init?.credentials, headers });
+
+    if (url.pathname === "/v1/auth/partner/exchange") {
+      assert.equal(body.use_cookie, true, "loginWithPartner must send use_cookie: true when useCookieRefresh is enabled");
+      assert.equal(init?.credentials, "include", "loginWithPartner must include credentials in cookie mode");
+      issuedCookie = true;
+      return new Response(
+        JSON.stringify({
+          access_token: "at_partner_cookie_1",
+          refresh_token: "",
+          token_type: "Bearer",
+          expires_in: 900,
+          openid: "ogs_partner_cookie_user",
+        }),
+        {
+          status: 200,
+          headers: {
+            "Content-Type": "application/json",
+            "Set-Cookie": "ogs_rt=cookie_secret_rt_1; Path=/v1/auth; HttpOnly; Secure; SameSite=Lax",
+          },
+        },
+      );
+    }
+    if (url.pathname === "/v1/auth/refresh") {
+      assert.equal(issuedCookie, true);
+      assert.equal(init?.credentials, "include");
+      assert.equal(headers.get("x-ogs-client"), "ogsdk");
+      assert.equal(body.refresh_token, undefined);
+      return new Response(
+        JSON.stringify({
+          access_token: "at_partner_cookie_2",
+          refresh_token: "",
+          token_type: "Bearer",
+          expires_in: 900,
+          openid: "ogs_partner_cookie_user",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    return new Response("not found", { status: 404 });
+  };
+
+  const client = createStoreSafeClient({
+    baseUrl: "https://api.example.test",
+    appId: "portal-web",
+    appKey: "appk_partner_cookie",
+    tenantId: "tnt_portal",
+    version: "1.0.0",
+    useCookieRefresh: true,
+    fetchImpl: mockFetch,
+  });
+
+  const sess = await client.auth.loginWithPartner("acme-portal", { token: "partner.jwt.cookie" });
+  assert.equal(sess.access_token, "at_partner_cookie_1");
+  assert.equal(sess.refresh_token, "");
+
+  const refreshed = await client.auth.refreshToken();
+  assert.equal(refreshed.access_token, "at_partner_cookie_2");
+  assert.equal(seen.length, 2);
+});
+
+test("Wave 9B v2.0.1: Web lobby bundle bytes/Blob URL, reload hollow-record recovery, forceStoreUpdate, staged rollout device_id/openid & default prod channel rejection", async () => {
+  const otaKey = makeEd25519Keypair();
+  const bundleV1 = Buffer.from("PK\x03\x04wave9b-v201-bundle-v1");
+  const bundleV2 = Buffer.from("PK\x03\x04wave9b-v201-bundle-v2-upgraded");
+  const shaV1 = crypto.createHash("sha256").update(bundleV1).digest("hex");
+  const shaV2 = crypto.createHash("sha256").update(bundleV2).digest("hex");
+
+  let mode: "v1" | "v2" | "force_store" | "force_store_tampered" | "dev_channel" = "v1";
+  let bundleDownloads = 0;
+  const captured: { lastLaunchQuery: URLSearchParams | null } = { lastLaunchQuery: null };
+
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    if (url.pathname === "/v1/lobby/games/card-demo/launch") {
+      captured.lastLaunchQuery = url.searchParams;
+      if (mode === "force_store" || mode === "force_store_tampered") {
+        const canonV2 = buildOtaCanonicalStringV2({
+          tenant_id: "tnt_portal",
+          app_id: "portal-global",
+          game_slug: "card-demo",
+          platform: "web",
+          channel: "prod",
+          bundle_type: "WEB_BUNDLE_ZIP",
+          version: "5.0.0",
+          min_native_version: "5.0.0",
+          sha256: "",
+          size_bytes: 0,
+          force_store_update: true,
+          store_url: "https://apps.apple.com/app/id999888777",
+          pointer_version: 10,
+        });
+        const sig =
+          mode === "force_store"
+            ? signEd25519B64(otaKey.privateKey, canonV2)
+            : Buffer.alloc(64, 0xaa).toString("base64");
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            tenant_id: "tnt_portal",
+            app_id: "portal-global",
+            game_slug: "card-demo",
+            platform: "WEB",
+            build_profile: "STORE_SAFE",
+            locale: "en",
+            launch_mode: "WEB_BUNDLE",
+            maintenance: false,
+            min_native_version: "5.0.0",
+            asset_version: "5.0.0",
+            config_hash: "cafebabe00001111",
+            metadata: { title: "Card Demo" },
+            assets: { cdn_base_url: "https://cdn.example.net" },
+            endpoints: { api_url: "https://api.card.example.net" },
+            custom_meta: {},
+            ota_bundle: {
+              release_id: "rel_force_store",
+              tenant_id: "tnt_portal",
+              app_id: "portal-global",
+              game_slug: "card-demo",
+              platform: "web",
+              channel: "prod",
+              bundle_type: "WEB_BUNDLE_ZIP",
+              build_profile: "STORE_SAFE",
+              version: "5.0.0",
+              min_native_version: "5.0.0",
+              url: "",
+              sha256: "",
+              size_bytes: 0,
+              rollout_percent: 100,
+              mandatory: true,
+              force_store_update: true,
+              store_url: "https://apps.apple.com/app/id999888777",
+              signature_version: 2,
+              pointer_version: 10,
+              ed25519_key_id: "k1",
+              ed25519_sig_v2_b64: sig,
+              published_at: "2026-12-26T00:00:00Z",
+            },
+          }),
+        );
+        return;
+      }
+
+      const isV2 = mode === "v2";
+      const channel = mode === "dev_channel" ? "dev" : "prod";
+      const ver = mode === "dev_channel" ? "9.9.9" : isV2 ? "1.2.0" : "1.1.0";
+      const ptr = mode === "dev_channel" ? 9 : isV2 ? 2 : 1;
+      const bodyBuf = isV2 ? bundleV2 : bundleV1;
+      const sha = isV2 ? shaV2 : shaV1;
+      const canonV2 = buildOtaCanonicalStringV2({
+        tenant_id: "tnt_portal",
+        app_id: "portal-global",
+        game_slug: "card-demo",
+        platform: "web",
+        channel,
+        bundle_type: "WEB_BUNDLE_ZIP",
+        version: ver,
+        min_native_version: "1.0.0",
+        sha256: sha,
+        size_bytes: bodyBuf.byteLength,
+        force_store_update: false,
+        store_url: "",
+        pointer_version: ptr,
+      });
+      const sig = signEd25519B64(otaKey.privateKey, canonV2);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          tenant_id: "tnt_portal",
+          app_id: "portal-global",
+          game_slug: "card-demo",
+          platform: "WEB",
+          build_profile: "STORE_SAFE",
+          locale: "en",
+          launch_mode: "WEB_BUNDLE",
+          maintenance: false,
+          min_native_version: "1.0.0",
+          asset_version: ver,
+          config_hash: `hash_${ptr}`,
+          metadata: { title: "Card Demo" },
+          assets: { cdn_base_url: "https://cdn.example.net" },
+          endpoints: { api_url: "https://api.card.example.net", custom_ep: "https://custom.card.example.net" },
+          custom_meta: {},
+          ota_bundle: {
+            release_id: `rel_${ptr}`,
+            tenant_id: "tnt_portal",
+            app_id: "portal-global",
+            game_slug: "card-demo",
+            platform: "web",
+            channel,
+            bundle_type: "WEB_BUNDLE_ZIP",
+            build_profile: "STORE_SAFE",
+            version: ver,
+            min_native_version: "1.0.0",
+            url: `${baseUrl}/cdn/${ver}.zip`,
+            sha256: sha,
+            size_bytes: bodyBuf.byteLength,
+            rollout_percent: 50,
+            mandatory: false,
+            force_store_update: false,
+            store_url: "",
+            signature_version: 2,
+            pointer_version: ptr,
+            ed25519_key_id: "k1",
+            ed25519_sig_v2_b64: sig,
+            published_at: "2026-12-26T00:00:00Z",
+          },
+        }),
+      );
+      return;
+    }
+
+    if (url.pathname.startsWith("/cdn/")) {
+      bundleDownloads += 1;
+      const buf = url.pathname.includes("1.2.0") ? bundleV2 : bundleV1;
+      res.writeHead(200, { "Content-Type": "application/zip", "Content-Length": String(buf.byteLength) });
+      res.end(buf);
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const addr = server.address();
+  assert(addr && typeof addr === "object");
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  // Spy on URL.createObjectURL / URL.revokeObjectURL to prove revocable blob: URL lifecycle.
+  const origCreate = URL.createObjectURL;
+  const origRevoke = URL.revokeObjectURL;
+  const createdUrls: string[] = [];
+  const revokedUrls: string[] = [];
+  const blobRegistry = new Map<string, Blob>();
+  let seq = 0;
+  URL.createObjectURL = ((obj: Blob) => {
+    const u = `blob:https://ogs.test/${++seq}`;
+    createdUrls.push(u);
+    blobRegistry.set(u, obj);
+    return u;
+  }) as typeof URL.createObjectURL;
+  URL.revokeObjectURL = ((u: string) => {
+    revokedUrls.push(u);
+    blobRegistry.delete(u);
+  }) as typeof URL.revokeObjectURL;
+
+  try {
+    // Persistent metadata storage simulating localStorage across page reloads!
+    const persistedMeta = new Map<string, string>();
+    const metaStorage = {
+      getItem: (k: string) => persistedMeta.get(k) ?? null,
+      setItem: (k: string, v: string) => { persistedMeta.set(k, v); },
+      removeItem: (k: string) => { persistedMeta.delete(k); },
+    };
+
+    const makeClient = () =>
+      createStoreSafeClient({
+        baseUrl,
+        appId: "portal-global",
+        tenantId: "tnt_portal",
+        appKey: "appk_lobby_v201",
+        deviceId: "dev_rollout_d3",
+        version: "1.0.0",
+        allowInsecureLocalhost: true,
+        otaPublicKeys: { k1: otaKey.publicKeyB64 },
+        otaStateStorage: metaStorage,
+        sessionStore: {
+          get: () => ({
+            access_token: "at_rollout_1",
+            refresh_token: "rt_rollout_1234567890123456",
+            token_type: "Bearer" as const,
+            expires_in: 900,
+            openid: "ogs_player_rollout_1",
+          }),
+          set: () => {},
+          clear: () => {},
+        },
+      });
+
+    // 1. Sev-3 #7: Default prod prepareGame MUST reject a validly signed dev bundle!
+    const clientChannelTest = makeClient();
+    mode = "dev_channel";
+    await assert.rejects(
+      () => clientChannelTest.lobby.prepareGame("card-demo"),
+      (err: unknown) => err instanceof OgsOtaVerificationError && err.code === "OTA_SCOPE_MISMATCH",
+    );
+
+    // 2. Sev-2 #3 + #5: prepareGame sends device_id & openid, returns blob: URL + readable bytes!
+    mode = "v1";
+    const client1 = makeClient();
+    const prep1 = await client1.lobby.prepareGame("card-demo");
+    assert.equal(captured.lastLaunchQuery?.get("device_id"), "dev_rollout_d3");
+    assert.equal(captured.lastLaunchQuery?.get("openid"), "ogs_player_rollout_1");
+    assert.equal(prep1.fromCache, false);
+    assert.equal(prep1.installed, true);
+    assert.equal(prep1.forceStoreUpdate, false);
+    assert.ok(prep1.localBundlePath?.startsWith("blob:"), `expected blob: URL, got ${prep1.localBundlePath}`);
+    assert.equal(prep1.bundlePath, prep1.localBundlePath);
+    const cachedBytes = await client1.lobby.readCachedGameBundle("card-demo");
+    assert.ok(cachedBytes !== null);
+    assert.deepEqual(Buffer.from(cachedBytes), bundleV1);
+    const storedBlob = blobRegistry.get(prep1.localBundlePath!);
+    assert.ok(storedBlob, "Blob must exist in registry for created blob: URL");
+    assert.deepEqual(Buffer.from(await storedBlob.arrayBuffer()), bundleV1);
+
+    // Upgrade revokes old Blob URL!
+    mode = "v2";
+    const prepV2 = await client1.lobby.prepareGame("card-demo");
+    assert.equal(prepV2.installedVersion, "1.2.0");
+    assert.ok(revokedUrls.includes(prep1.localBundlePath!), "upgrade must revoke previous Blob URL");
+    const cachedBytesV2 = await client1.lobby.readCachedGameBundle("card-demo");
+    assert.deepEqual(Buffer.from(cachedBytesV2!), bundleV2);
+
+    // 3. Sev-2 #3 CRITICAL RELOAD BUG: fresh client with persisted otaStateStorage (0 in-memory bytes)
+    // MUST omit hollow record in getInstalledGames() and re-download (fromCache: false) with 1 real GET!
+    const downloadsBeforeReload = bundleDownloads;
+    const reloadedClient = makeClient();
+    assert.equal((await reloadedClient.lobby.getInstalledGames()).length, 0, "reloaded store with 0 bytes must omit hollow records");
+    const prepAfterReload = await reloadedClient.lobby.prepareGame("card-demo");
+    assert.equal(prepAfterReload.fromCache, false, "prepareGame after reload MUST re-download instead of returning hollow fromCache: true");
+    assert.equal(bundleDownloads, downloadsBeforeReload + 1, "must perform 1 real bundle GET after reload");
+    assert.deepEqual(Buffer.from((await reloadedClient.lobby.readCachedGameBundle("card-demo"))!), bundleV2);
+
+    // clearGameCache revokes the active Blob URL!
+    const activeBlobUrl = prepAfterReload.localBundlePath!;
+    await reloadedClient.lobby.clearGameCache("card-demo");
+    assert.ok(revokedUrls.includes(activeBlobUrl), "clearGameCache must revoke active Blob URL");
+    assert.equal(await reloadedClient.lobby.readCachedGameBundle("card-demo"), null);
+
+    // 4. Sev-2 #4: force_store_update: true with empty URL returns typed non-throwing result!
+    mode = "force_store";
+    const forceCtx = await reloadedClient.lobby.prepareGame("card-demo");
+    assert.equal(forceCtx.forceStoreUpdate, true);
+    assert.equal(forceCtx.storeUrl, "https://apps.apple.com/app/id999888777");
+    assert.equal(forceCtx.installed, false);
+    assert.equal(forceCtx.fromCache, false);
+    assert.equal(forceCtx.localBundlePath, "");
+    assert.equal(forceCtx.bundlePath, "");
+
+    // Tampered signature on force_store_update: true MUST STILL fail closed!
+    mode = "force_store_tampered";
+    await assert.rejects(
+      () => reloadedClient.lobby.prepareGame("card-demo"),
+      (err: unknown) => err instanceof OgsOtaVerificationError && err.code === "OTA_ED25519_INVALID",
+    );
+  } finally {
+    URL.createObjectURL = origCreate;
+    URL.revokeObjectURL = origRevoke;
+    server.close();
+  }
+});
+
+test("Wave 9B v2.0.1: Real Unity OgsWebGLBridge.jslib in Node VM forwards CAPTCHA/device headers, blob: bundlePath, forceStoreUpdate, device_id/openid, raw snake_case & $ metacharacters", async () => {
+  const jslibPath = resolve(__dirname, "../../unity/Runtime/Core/Plugins/WebGL/OgsWebGLBridge.jslib");
+  const jslibSrc = readFileSync(jslibPath, "utf8");
+  const otaKey = makeEd25519Keypair();
+  const bundleBuf = Buffer.from("PK\x03\x04webgl-bridge-zip-bytes");
+  const bundleSha = crypto.createHash("sha256").update(bundleBuf).digest("hex");
+
+  const observed: {
+    partnerHeaders: Headers | null;
+    partnerBody: Record<string, unknown> | null;
+    launchQuery: URLSearchParams | null;
+  } = {
+    partnerHeaders: null,
+    partnerBody: null,
+    launchQuery: null,
+  };
+  let forceStoreMode = false;
+
+  const mockFetch: typeof fetch = async (input, init) => {
+    const url = new URL(typeof input === "string" ? input : input.toString());
+    if (url.pathname === "/v1/auth/partner/exchange") {
+      observed.partnerHeaders = new Headers(init?.headers);
+      observed.partnerBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      // Simulate production adaptive CAPTCHA enforcement: reject unless X-OGS-Captcha-Token is present!
+      if (!observed.partnerHeaders.get("x-ogs-captcha-token")) {
+        return new Response(JSON.stringify({ code: "CAPTCHA_REQUIRED", message: "captcha required" }), { status: 403 });
+      }
+      return new Response(
+        JSON.stringify({
+          access_token: "at_webgl_$&_$1_$$'$$",
+          refresh_token: "rt_webgl_1234567890123456",
+          token_type: "Bearer",
+          expires_in: 900,
+          openid: "ogs_webgl_player_1",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url.pathname === "/v1/lobby/games/card-demo/launch") {
+      observed.launchQuery = url.searchParams;
+      const canonV2 = buildOtaCanonicalStringV2({
+        tenant_id: "tnt_webgl",
+        app_id: "portal-webgl",
+        game_slug: "card-demo",
+        platform: "web",
+        channel: "prod",
+        bundle_type: "WEB_BUNDLE_ZIP",
+        version: forceStoreMode ? "5.0.0" : "1.1.0",
+        min_native_version: forceStoreMode ? "5.0.0" : "1.0.0",
+        sha256: forceStoreMode ? "" : bundleSha,
+        size_bytes: forceStoreMode ? 0 : bundleBuf.byteLength,
+        force_store_update: forceStoreMode,
+        store_url: forceStoreMode ? "https://apps.apple.com/app/id555444333" : "",
+        pointer_version: forceStoreMode ? 2 : 1,
+      });
+      const sig = signEd25519B64(otaKey.privateKey, canonV2);
+      return new Response(
+        JSON.stringify({
+          tenant_id: "tnt_webgl",
+          app_id: "portal-webgl",
+          game_slug: "card-demo",
+          platform: "WEB",
+          build_profile: "STORE_SAFE",
+          locale: "en",
+          launch_mode: "WEB_BUNDLE",
+          maintenance: false,
+          min_native_version: forceStoreMode ? "5.0.0" : "1.0.0",
+          asset_version: forceStoreMode ? "5.0.0" : "1.1.0",
+          config_hash: "aabbccdd",
+          metadata: { title: "Card $& $1 $' $$ Demo" },
+          assets: {
+            cdn_base_url: "https://cdn.webgl.test",
+            custom_asset_key: "val_snake",
+          },
+          endpoints: {
+            api_url: "https://api.webgl.test",
+            custom_endpoint: "https://custom.webgl.test",
+          },
+          custom_meta: {},
+          ota_bundle: {
+            release_id: forceStoreMode ? "rel_wgl_force" : "rel_wgl_1",
+            tenant_id: "tnt_webgl",
+            app_id: "portal-webgl",
+            game_slug: "card-demo",
+            platform: "web",
+            channel: "prod",
+            bundle_type: "WEB_BUNDLE_ZIP",
+            build_profile: "STORE_SAFE",
+            version: forceStoreMode ? "5.0.0" : "1.1.0",
+            min_native_version: forceStoreMode ? "5.0.0" : "1.0.0",
+            url: forceStoreMode ? "" : "https://cdn.webgl.test/card-1.1.0.zip",
+            sha256: forceStoreMode ? "" : bundleSha,
+            size_bytes: forceStoreMode ? 0 : bundleBuf.byteLength,
+            rollout_percent: 100,
+            mandatory: forceStoreMode,
+            force_store_update: forceStoreMode,
+            store_url: forceStoreMode ? "https://apps.apple.com/app/id555444333" : "",
+            signature_version: 2,
+            pointer_version: forceStoreMode ? 2 : 1,
+            ed25519_key_id: "k1",
+            ed25519_sig_v2_b64: sig,
+            published_at: "2026-12-26T00:00:00Z",
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url.pathname === "/card-1.1.0.zip") {
+      return new Response(bundleBuf, {
+        status: 200,
+        headers: { "Content-Type": "application/zip", "Content-Length": String(bundleBuf.byteLength) },
+      });
+    }
+    return new Response("not found", { status: 404 });
+  };
+
+  // Boot the real Emscripten jslib inside a Node VM wired to the real StoreSafe global bridge!
+  const mem = new Map<number, string>();
+  let nextPtr = 1;
+  const pendingCallbacks = new Map<string, (env: Record<string, unknown>) => void>();
+  const libObj: Record<string, unknown> = {};
+  const bridgeWindow: Record<string, unknown> = {};
+  const webBridge = createGlobalOgsBridge();
+  // Inject deterministic mockFetch into init()!
+  const origInit = webBridge.init.bind(webBridge);
+  const patchedBridge = {
+    ...webBridge,
+    init: (cfg: Record<string, unknown>) =>
+      origInit({
+        ...cfg,
+        fetchImpl: mockFetch,
+        otaPublicKeys: { k1: otaKey.publicKeyB64 },
+      } as unknown as Parameters<typeof origInit>[0]),
+  };
+  attachWindowOgsGlobal(patchedBridge as typeof webBridge, bridgeWindow);
+
+  const sandbox: Record<string, unknown> = {
+    window: bridgeWindow,
+    LibraryManager: { library: libObj },
+    mergeInto: (_target: Record<string, unknown>, src: Record<string, unknown>) => {
+      for (const [k, v] of Object.entries(src)) {
+        libObj[k] = v;
+        if (k.startsWith("$")) {
+          sandbox[k.slice(1)] = v;
+        } else {
+          sandbox[k] = v;
+        }
+      }
+    },
+    UTF8ToString: (ptr: number) => mem.get(ptr) ?? "",
+    lengthBytesUTF8: (s: string) => Buffer.byteLength(s, "utf8"),
+    _malloc: () => nextPtr++,
+    stringToUTF8: (s: string, ptr: number) => { mem.set(ptr, s); },
+    SendMessage: (_go: string, _cb: string, rawJson: string) => {
+      const parsed = JSON.parse(rawJson) as Record<string, unknown>;
+      const reqId = String(parsed.request_id ?? "");
+      const resolveFn = pendingCallbacks.get(reqId);
+      if (resolveFn) {
+        pendingCallbacks.delete(reqId);
+        resolveFn(parsed);
+      }
+    },
+    Promise,
+    JSON,
+    Object,
+    Array,
+    Error,
+    Boolean,
+    String,
+    Number,
+    Uint8Array,
+    URL,
+    Blob,
+  };
+  vm.runInNewContext(jslibSrc, sandbox);
+
+  const alloc = (s: string): number => {
+    const p = nextPtr++;
+    mem.set(p, s);
+    return p;
+  };
+  const invokeJslib = (method: string, payload: Record<string, unknown>) =>
+    new Promise<Record<string, unknown>>((resolveCb) => {
+      const reqId = `req_${nextPtr++}`;
+      pendingCallbacks.set(reqId, resolveCb);
+      (sandbox.OgsWebGL_InvokeAsync as (...args: number[]) => void)(
+        alloc(reqId),
+        alloc(method),
+        alloc(JSON.stringify(payload)),
+        alloc("OgsGameObject"),
+        alloc("OnOgsWebGLCallback"),
+      );
+    });
+
+  // 1. Initialize via OgsWebGL_Init
+  const initPtr = (sandbox.OgsWebGL_Init as (ptr: number) => number)(
+    alloc(
+      JSON.stringify({
+        base_url: "https://api.webgl.test",
+        app_id: "portal-webgl",
+        app_key: "appk_webgl_1",
+        tenant_id: "tnt_webgl",
+        device_id: "dev_webgl_01",
+        version: "1.0.0",
+        build_profile: "STORE_SAFE",
+      }),
+    ),
+  );
+  const initEnv = JSON.parse(mem.get(initPtr) ?? "{}") as { ok: boolean };
+  assert.equal(initEnv.ok, true);
+
+  // 2. Sev-2 #1: loginWithPartner via jslib MUST send X-OGS-Captcha-Token, X-OGS-Captcha-Provider, X-OGS-Device-Proof, and device_id!
+  const partnerEnv = await invokeJslib("loginWithPartner", {
+    partner_slug: "acme-portal",
+    token: "partner.jwt.webgl",
+    captcha_provider: "altcha",
+    captcha_token: "solved_altcha_tok_123",
+    device_proof: "dev_webgl_01.1766500000.nonce1.sig1",
+    device_id: "dev_webgl_01",
+  });
+  assert.equal(partnerEnv.ok, true, `WebGL partner login failed: ${JSON.stringify(partnerEnv)}`);
+  assert.equal(observed.partnerHeaders?.get("x-ogs-captcha-provider"), "altcha");
+  assert.equal(observed.partnerHeaders?.get("x-ogs-captcha-token"), "solved_altcha_tok_123");
+  assert.equal(observed.partnerHeaders?.get("x-ogs-device-proof"), "dev_webgl_01.1766500000.nonce1.sig1");
+  assert.equal(observed.partnerBody?.device_id, "dev_webgl_01");
+  // Verify $ metacharacters survived jslib serialization untouched!
+  assert.equal((partnerEnv.data as Record<string, unknown>).access_token, "at_webgl_$&_$1_$$'$$");
+
+  // 3. Sev-2 #3 + #5 + Sev-3 #10: lobbyPrepareGame forwards device_id & openid, returns usable blob: path without bundleBytes JSON bloat, and preserves nested snake_case raw!
+  const prepEnv = await invokeJslib("lobbyPrepareGame", {
+    game_slug: "card-demo",
+    platform: "WEB",
+    channel: "prod",
+    bundle_type: "WEB_BUNDLE_ZIP",
+    native_version: "1.0.0",
+  });
+  assert.equal(prepEnv.ok, true, `WebGL lobbyPrepareGame failed: ${JSON.stringify(prepEnv)}`);
+  assert.equal(observed.launchQuery?.get("device_id"), "dev_webgl_01");
+  assert.equal(observed.launchQuery?.get("openid"), "ogs_webgl_player_1");
+  const prepData = prepEnv.data as Record<string, unknown>;
+  assert.equal(prepData.bundleBytes, undefined, "jslib must omit raw Uint8Array bundleBytes from JSON envelope");
+  assert.ok(String(prepData.localBundlePath).startsWith("blob:"), `expected blob: URL, got ${String(prepData.localBundlePath)}`);
+  const endpointsObj = prepData.endpoints as Record<string, unknown>;
+  const endpointsRaw = endpointsObj.raw as Record<string, unknown>;
+  assert.equal(endpointsRaw.api_url, "https://api.webgl.test");
+  assert.equal(endpointsRaw.custom_endpoint, "https://custom.webgl.test");
+  const assetsObj = prepData.assets as Record<string, unknown>;
+  const assetsRaw = assetsObj.raw as Record<string, unknown>;
+  assert.equal(assetsRaw.cdn_base_url, "https://cdn.webgl.test");
+  assert.equal(assetsRaw.custom_asset_key, "val_snake");
+
+  // Clear cache cleanly via jslib
+  const clearEnv = await invokeJslib("lobbyClearGameCache", { game_slug: "card-demo" });
+  assert.equal(clearEnv.ok, true);
+
+  // 4. Sev-2 #4: forceStoreUpdate returns cleanly via jslib without throwing!
+  forceStoreMode = true;
+  const forceEnv = await invokeJslib("lobbyPrepareGame", {
+    game_slug: "card-demo",
+    platform: "WEB",
+    channel: "prod",
+    bundle_type: "WEB_BUNDLE_ZIP",
+    native_version: "1.0.0",
+  });
+  assert.equal(forceEnv.ok, true, `WebGL forceStoreUpdate failed: ${JSON.stringify(forceEnv)}`);
+  const forceData = forceEnv.data as Record<string, unknown>;
+  assert.equal(forceData.forceStoreUpdate, true);
+  assert.equal(forceData.storeUrl, "https://apps.apple.com/app/id555444333");
+  assert.equal(forceData.installed, false);
+  assert.equal(forceData.localBundlePath, "");
+});
+
+test("Wave 9B v2.0.1 R2: prepareGame enforces STORE_SAFE store_url allowlist on force_store_update and allows WEB_PORTAL_MINIAPP + empty web store_url", async () => {
+  const otaKey = makeEd25519Keypair();
+  let currentStoreUrl = "https://evil-sideload.example.net/get/store.html";
+  let currentProfile: "STORE_SAFE" | "WEB_PORTAL_MINIAPP" = "STORE_SAFE";
+
+  const mockFetch: typeof fetch = async (input) => {
+    const url = new URL(String(input));
+    if (url.pathname === "/v1/lobby/games/card-demo/launch") {
+      const canonV2 = buildOtaCanonicalStringV2({
+        tenant_id: "tnt_portal",
+        app_id: "portal-r2",
+        game_slug: "card-demo",
+        platform: "web",
+        channel: "prod",
+        bundle_type: "WEB_BUNDLE_ZIP",
+        version: "5.0.0",
+        min_native_version: "5.0.0",
+        sha256: "",
+        size_bytes: 0,
+        force_store_update: true,
+        store_url: currentStoreUrl,
+        pointer_version: 11,
+      });
+      const sig = signEd25519B64(otaKey.privateKey, canonV2);
+      return new Response(
+        JSON.stringify({
+          tenant_id: "tnt_portal",
+          app_id: "portal-r2",
+          game_slug: "card-demo",
+          platform: "WEB",
+          build_profile: currentProfile,
+          locale: "en",
+          launch_mode: "WEB_BUNDLE",
+          maintenance: false,
+          min_native_version: "5.0.0",
+          asset_version: "5.0.0",
+          config_hash: "r2hash",
+          metadata: { title: "Card Demo" },
+          assets: {},
+          endpoints: { api_url: "https://api.card.example.net" },
+          custom_meta: {},
+          ota_bundle: {
+            release_id: "rel_r2_fs",
+            tenant_id: "tnt_portal",
+            app_id: "portal-r2",
+            game_slug: "card-demo",
+            platform: "web",
+            channel: "prod",
+            bundle_type: "WEB_BUNDLE_ZIP",
+            build_profile: currentProfile,
+            version: "5.0.0",
+            min_native_version: "5.0.0",
+            url: "",
+            sha256: "",
+            size_bytes: 0,
+            rollout_percent: 100,
+            mandatory: true,
+            force_store_update: true,
+            store_url: currentStoreUrl,
+            signature_version: 2,
+            pointer_version: 11,
+            ed25519_key_id: "k1",
+            ed25519_sig_v2_b64: sig,
+            published_at: "2026-12-26T00:00:00Z",
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    return new Response(JSON.stringify({ accepted: true }), { status: 200 });
+  };
+
+  const safeClient = createStoreSafeClient({
+    baseUrl: "https://api.example.test",
+    appId: "portal-r2",
+    appKey: "appk_r2_valid",
+    tenantId: "tnt_portal",
+    version: "1.0.0",
+    otaPublicKeys: { k1: otaKey.publicKeyB64 },
+    fetchImpl: mockFetch,
+  });
+
+  // 1. Signed untrusted sideload store_url MUST be rejected on STORE_SAFE!
+  currentProfile = "STORE_SAFE";
+  currentStoreUrl = "https://evil-sideload.example.net/get/store.html";
+  await assert.rejects(
+    () => safeClient.lobby.prepareGame("card-demo"),
+    (err: unknown) => err instanceof OgsPolicyError && err.code === "OGS_PROFILE_POLICY_DENIED",
+  );
+
+  // 2. Official App Store URL MUST pass on STORE_SAFE!
+  currentStoreUrl = "https://apps.apple.com/app/id999888777";
+  const officialRes = await safeClient.lobby.prepareGame("card-demo");
+  assert.equal(officialRes.forceStoreUpdate, true);
+  assert.equal(officialRes.storeUrl, "https://apps.apple.com/app/id999888777");
+
+  // 3. Empty store_url (platform=web) MUST remain allowed on STORE_SAFE!
+  currentStoreUrl = "";
+  const webEmptyRes = await safeClient.lobby.prepareGame("card-demo");
+  assert.equal(webEmptyRes.forceStoreUpdate, true);
+  assert.equal(webEmptyRes.storeUrl, "");
+
+  // 4. WEB_PORTAL_MINIAPP allows non-store HTTPS store_url!
+  const portalClient = createWebPortalMiniAppClient({
+    baseUrl: "https://api.example.test",
+    appId: "portal-r2",
+    appKey: "appk_r2_valid",
+    tenantId: "tnt_portal",
+    version: "1.0.0",
+    otaPublicKeys: { k1: otaKey.publicKeyB64 },
+    fetchImpl: mockFetch,
+  });
+  currentProfile = "WEB_PORTAL_MINIAPP";
+  currentStoreUrl = "https://evil-sideload.example.net/get/store.html";
+  const portalRes = await portalClient.lobby.prepareGame("card-demo");
+  assert.equal(portalRes.forceStoreUpdate, true);
+  assert.equal(portalRes.storeUrl, "https://evil-sideload.example.net/get/store.html");
+});
+
+test("Wave 9B v2.0.1 R2: custom lobbyCacheStore preserves returned localBundlePath across fresh & cached prepareGame", async () => {
+  const otaKey = makeEd25519Keypair();
+  const bundleBuf = Buffer.from("PK\x03\x04custom-opfs-store-bundle");
+  const sha = crypto.createHash("sha256").update(bundleBuf).digest("hex");
+  let downloads = 0;
+
+  const mockFetch: typeof fetch = async (input) => {
+    const url = new URL(String(input));
+    if (url.pathname === "/v1/lobby/games/card-demo/launch") {
+      const canonV2 = buildOtaCanonicalStringV2({
+        tenant_id: "tnt_portal",
+        app_id: "portal-custom-cache",
+        game_slug: "card-demo",
+        platform: "web",
+        channel: "prod",
+        bundle_type: "WEB_BUNDLE_ZIP",
+        version: "1.1.0",
+        min_native_version: "1.0.0",
+        sha256: sha,
+        size_bytes: bundleBuf.byteLength,
+        force_store_update: false,
+        store_url: "",
+        pointer_version: 3,
+      });
+      const sig = signEd25519B64(otaKey.privateKey, canonV2);
+      return new Response(
+        JSON.stringify({
+          tenant_id: "tnt_portal",
+          app_id: "portal-custom-cache",
+          game_slug: "card-demo",
+          platform: "WEB",
+          build_profile: "STORE_SAFE",
+          locale: "en",
+          launch_mode: "WEB_BUNDLE",
+          maintenance: false,
+          min_native_version: "1.0.0",
+          asset_version: "1.1.0",
+          config_hash: "cc3",
+          metadata: { title: "Card Demo" },
+          assets: {},
+          endpoints: { api_url: "https://api.card.example.net" },
+          custom_meta: {},
+          ota_bundle: {
+            release_id: "rel_cc3",
+            tenant_id: "tnt_portal",
+            app_id: "portal-custom-cache",
+            game_slug: "card-demo",
+            platform: "web",
+            channel: "prod",
+            bundle_type: "WEB_BUNDLE_ZIP",
+            build_profile: "STORE_SAFE",
+            version: "1.1.0",
+            min_native_version: "1.0.0",
+            url: "https://cdn.example.net/card-1.1.0.zip",
+            sha256: sha,
+            size_bytes: bundleBuf.byteLength,
+            rollout_percent: 100,
+            mandatory: false,
+            force_store_update: false,
+            store_url: "",
+            signature_version: 2,
+            pointer_version: 3,
+            ed25519_key_id: "k1",
+            ed25519_sig_v2_b64: sig,
+            published_at: "2026-12-26T00:00:00Z",
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url.pathname === "/card-1.1.0.zip") {
+      downloads += 1;
+      return new Response(bundleBuf, {
+        status: 200,
+        headers: { "Content-Type": "application/zip", "Content-Length": String(bundleBuf.byteLength) },
+      });
+    }
+    return new Response(JSON.stringify({ accepted: true }), { status: 200 });
+  };
+
+  // Custom OPFS-like cache store that stores `record` verbatim (verifying record.localBundlePath is non-empty!)
+  // and returns its own custom path from saveBundle.
+  const storedRecords = new Map<string, import("../src/profiles/store-safe/index.ts").InstalledGameRecord>();
+  const storedBytes = new Map<string, Uint8Array>();
+  let observedRecordPath = "";
+  const customStore: import("../src/profiles/store-safe/index.ts").OgsLobbyCacheStore = {
+    getRecord: (appId, slug) => storedRecords.get(`${appId}:${slug}`) ?? null,
+    listRecords: (appId) => [...storedRecords.values()].filter((r) => r.appId === appId),
+    saveBundle: (appId, slug, record, bytes) => {
+      observedRecordPath = record.localBundlePath;
+      storedRecords.set(`${appId}:${slug}`, record);
+      storedBytes.set(`${appId}:${slug}`, new Uint8Array(bytes));
+      return `opfs://games/${slug}/${record.version}.zip`;
+    },
+    getBundleBytes: (appId, slug) => storedBytes.get(`${appId}:${slug}`) ?? null,
+    deleteGame: (appId, slug) => {
+      storedRecords.delete(`${appId}:${slug}`);
+      storedBytes.delete(`${appId}:${slug}`);
+    },
+  };
+
+  const client = createStoreSafeClient({
+    baseUrl: "https://api.example.test",
+    appId: "portal-custom-cache",
+    appKey: "appk_cc_valid",
+    tenantId: "tnt_portal",
+    version: "1.0.0",
+    otaPublicKeys: { k1: otaKey.publicKeyB64 },
+    lobbyCacheStore: customStore,
+    fetchImpl: mockFetch,
+  });
+
+  const first = await client.lobby.prepareGame("card-demo");
+  assert.equal(downloads, 1);
+  assert.equal(first.fromCache, false);
+  assert.equal(observedRecordPath, "ogs-cache://portal-custom-cache/card-demo/1.1.0");
+  assert.equal(first.localBundlePath, "opfs://games/card-demo/1.1.0.zip");
+  assert.equal(first.bundlePath, "opfs://games/card-demo/1.1.0.zip");
+
+  const second = await client.lobby.prepareGame("card-demo");
+  assert.equal(downloads, 1, "second call must serve from custom cache without re-downloading");
+  assert.equal(second.fromCache, true);
+  assert.equal(second.localBundlePath, "opfs://games/card-demo/1.1.0.zip");
+  assert.equal(second.bundlePath, "opfs://games/card-demo/1.1.0.zip");
 });

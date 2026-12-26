@@ -1795,6 +1795,16 @@ paths:
           in: query
           required: false
           schema: { type: string }
+        - name: device_id
+          in: query
+          required: false
+          description: Client device identifier used for deterministic staged OTA canary rollout bucketing (1-99%)
+          schema: { type: string }
+        - name: openid
+          in: query
+          required: false
+          description: Authenticated player OpenID used for deterministic staged OTA canary rollout bucketing
+          schema: { type: string }
       responses:
         '200':
           description: Merged game launch descriptor and optional per-game OTA bundle
@@ -2759,5 +2769,7 @@ components:
         timestamp: { type: integer, format: int64, description: 'Unix seconds timestamp for HMAC_SIGNED replay window check' }
         nonce: { type: string, description: 'Single-use anti-replay nonce for HMAC_SIGNED mode (must not contain pipe or ASCII control characters)' }
         signature: { type: string, description: 'Hex HMAC-SHA256 over length-prefixed canonical input v2|<len>:<tenant_id>|<len>:<app_id>|<len>:<partner_slug>|<len>:<partner_uid>|<timestamp>|<len>:<nonce>' }
+        device_id: { type: string, description: 'Optional device identifier bound to the issued OGS session' }
         device_id_hash: { type: string }
         display_name: { type: string }
+        use_cookie: { type: boolean, description: 'When true, delivers refresh_token via HttpOnly Secure SameSite=Lax cookie and omits it from JSON body' }

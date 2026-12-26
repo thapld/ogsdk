@@ -1511,8 +1511,11 @@ namespace OgsStudio.Sdk
                 ["access_token"] = "editor_at_1",
                 ["local_bundle_path"] = $"ogs-cache://{_appId}/{slug}/1.0.0",
                 ["installed_version"] = "1.0.0",
+                ["installed"] = true,
                 ["from_cache"] = fromCache,
-                ["maintenance"] = false
+                ["maintenance"] = false,
+                ["force_store_update"] = false,
+                ["store_url"] = ""
             });
         }
 

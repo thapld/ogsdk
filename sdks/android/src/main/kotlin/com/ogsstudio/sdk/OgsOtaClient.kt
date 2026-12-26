@@ -796,8 +796,12 @@ class OgsOtaClient @JvmOverloads constructor(
                 "Manifest platform '${manifest.platform}' does not match expected '$expectedPlatform'."
             )
         }
+        OgsOtaCanonical.parseSemver(manifest.version)
+        OgsOtaCanonical.parseSemver(manifest.minNativeVersion)
         enforcePointerVersionNotReplayed(manifest)
-        validateManifest(manifest)
+        if (!manifest.forceStoreUpdate) {
+            validateManifest(manifest)
+        }
         val mustVerify = manifest.channel == "prod" ||
             requireSignature ||
             manifest.signatureVersion == 2 ||

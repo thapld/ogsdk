@@ -320,7 +320,12 @@ export interface PartnerLoginParams extends CaptchaTokenOptions {
   readonly displayName?: string;
   readonly display_name?: string;
   readonly device_id?: string;
+  readonly deviceId?: string;
   readonly use_cookie?: boolean;
+  readonly useCookie?: boolean;
+  readonly captchaProvider?: "altcha" | "turnstile" | string;
+  readonly captchaToken?: string;
+  readonly deviceProof?: string;
 }
 
 export interface CoreTelegramMiniAppLoginRequest extends CaptchaTokenOptions {

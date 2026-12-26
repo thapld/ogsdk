@@ -298,17 +298,50 @@ public struct OGSPreparedGameContext: Sendable, Codable {
     public let accessToken: String?
     public let localBundlePath: String?
     public let installedVersion: String?
+    public let installed: Bool
     public let fromCache: Bool
     public let maintenance: Bool
+    public let forceStoreUpdate: Bool
+    public let storeUrl: String
 
     enum CodingKeys: String, CodingKey {
-        case assets, endpoints, maintenance
+        case assets, endpoints, installed, maintenance
         case gameSlug = "game_slug"
         case launchSpec = "launch_spec"
         case accessToken = "access_token"
         case localBundlePath = "local_bundle_path"
         case installedVersion = "installed_version"
         case fromCache = "from_cache"
+        case forceStoreUpdate = "force_store_update"
+        case storeUrl = "store_url"
+    }
+
+    public init(
+        gameSlug: String,
+        launchSpec: OGSGameLaunchSpec,
+        assets: OGSGameLaunchAssets,
+        endpoints: OGSGameLaunchEndpoints,
+        accessToken: String?,
+        localBundlePath: String?,
+        installedVersion: String?,
+        installed: Bool = false,
+        fromCache: Bool,
+        maintenance: Bool,
+        forceStoreUpdate: Bool = false,
+        storeUrl: String = ""
+    ) {
+        self.gameSlug = gameSlug
+        self.launchSpec = launchSpec
+        self.assets = assets
+        self.endpoints = endpoints
+        self.accessToken = accessToken
+        self.localBundlePath = localBundlePath
+        self.installedVersion = installedVersion
+        self.installed = installed
+        self.fromCache = fromCache
+        self.maintenance = maintenance
+        self.forceStoreUpdate = forceStoreUpdate
+        self.storeUrl = storeUrl
     }
 }
 
@@ -395,6 +428,14 @@ public final class OGSFileLobbyCacheStore: OGSLobbyCacheStore, @unchecked Sendab
         try lock.withLock {
             let dir = gameDir(appId, gameSlug)
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let mf = metaFile(appId, gameSlug)
+            let previousBundlePath: String? = {
+                guard let prevData = try? Data(contentsOf: mf),
+                      let prevRec = try? JSONDecoder().decode(OGSInstalledGameRecord.self, from: prevData) else {
+                    return nil
+                }
+                return prevRec.localBundlePath.isEmpty ? nil : prevRec.localBundlePath
+            }()
             let bundleFile = dir.appendingPathComponent("bundle-\(sanitize(record.version)).bin")
             try data.write(to: bundleFile, options: [.atomic])
             let updated = OGSInstalledGameRecord(
@@ -408,7 +449,15 @@ public final class OGSFileLobbyCacheStore: OGSLobbyCacheStore, @unchecked Sendab
                 installedAt: record.installedAt
             )
             let encoded = try JSONEncoder().encode(updated)
-            try encoded.write(to: metaFile(appId, gameSlug), options: [.atomic])
+            try encoded.write(to: mf, options: [.atomic])
+            if let prevPath = previousBundlePath {
+                let prevURL = URL(fileURLWithPath: prevPath).standardizedFileURL
+                let newURL = bundleFile.standardizedFileURL
+                let dirURL = dir.standardizedFileURL
+                if prevURL != newURL && prevURL.deletingLastPathComponent() == dirURL {
+                    try? FileManager.default.removeItem(at: prevURL)
+                }
+            }
             return bundleFile.path
         }
     }
@@ -531,9 +580,17 @@ public final class OGSInMemoryLobbyCacheStore: OGSLobbyCacheStore, @unchecked Se
         channel: String? = nil,
         bundleType: String? = nil,
         bundleVersion: String? = nil,
-        nativeVersion: String? = nil
+        nativeVersion: String? = nil,
+        deviceId: String? = nil,
+        openid: String? = nil
     ) async throws -> OGSGameLaunchSpec {
         try OGSContractValidator.validateGameSlug(gameSlug)
+        let session = sessionStore.currentSession()
+        let resolvedDeviceId = (deviceId?.isEmpty == false ? deviceId : nil)
+            ?? (session?.deviceId?.isEmpty == false ? session?.deviceId : nil)
+            ?? (config.deviceId?.isEmpty == false ? config.deviceId : nil)
+        let resolvedOpenId = (openid?.isEmpty == false ? openid : nil)
+            ?? (session?.openid.isEmpty == false ? session?.openid : nil)
         let cached: OGSCachedResult<OGSGameLaunchSpec> = try await http.getCachedJSON(
             path: "/v1/lobby/games/\(gameSlug)/launch",
             query: [
@@ -542,7 +599,9 @@ public final class OGSInMemoryLobbyCacheStore: OGSLobbyCacheStore, @unchecked Se
                 "channel": channel,
                 "bundle_type": bundleType,
                 "bundle_version": bundleVersion,
-                "native_version": nativeVersion
+                "native_version": nativeVersion,
+                "device_id": resolvedDeviceId,
+                "openid": resolvedOpenId
             ],
             includeAppKey: true
         )
@@ -564,6 +623,8 @@ public final class OGSInMemoryLobbyCacheStore: OGSLobbyCacheStore, @unchecked Se
         nativeVersion: String? = nil,
         locale: String? = nil,
         requireSignature: Bool = true,
+        deviceId: String? = nil,
+        openid: String? = nil,
         onProgress: (@Sendable (OGSLobbyPrepareProgress) -> Void)? = nil
     ) async throws -> OGSPreparedGameContext {
         try OGSContractValidator.validateGameSlug(gameSlug)
@@ -578,7 +639,9 @@ public final class OGSInMemoryLobbyCacheStore: OGSLobbyCacheStore, @unchecked Se
             channel: channel,
             bundleType: bundleType,
             bundleVersion: installed?.version,
-            nativeVersion: effectiveNative
+            nativeVersion: effectiveNative,
+            deviceId: deviceId,
+            openid: openid
         )
         let accessToken = sessionStore.currentSession()?.accessToken
 
@@ -591,8 +654,11 @@ public final class OGSInMemoryLobbyCacheStore: OGSLobbyCacheStore, @unchecked Se
                 accessToken: accessToken,
                 localBundlePath: installed?.localBundlePath,
                 installedVersion: installed?.version,
+                installed: installed != nil,
                 fromCache: installed != nil,
-                maintenance: true
+                maintenance: true,
+                forceStoreUpdate: false,
+                storeUrl: ""
             )
         }
 
@@ -606,8 +672,11 @@ public final class OGSInMemoryLobbyCacheStore: OGSLobbyCacheStore, @unchecked Se
                 accessToken: accessToken,
                 localBundlePath: installed?.localBundlePath,
                 installedVersion: installed?.version,
+                installed: installed != nil,
                 fromCache: installed != nil,
-                maintenance: false
+                maintenance: false,
+                forceStoreUpdate: false,
+                storeUrl: ""
             )
         }
 
@@ -635,6 +704,32 @@ public final class OGSInMemoryLobbyCacheStore: OGSLobbyCacheStore, @unchecked Se
             requireSignature: requireSignature
         )
 
+        if otaBundle.forceStoreUpdate {
+            let trimmedStoreUrl = otaBundle.storeUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedStoreUrl.isEmpty {
+                try OGSURLValidator.validateStoreURL(
+                    trimmedStoreUrl,
+                    buildProfile: adapter.buildProfile,
+                    allowInsecureLocalhost: config.allowInsecureLocalhost
+                )
+            }
+            onProgress?(OGSLobbyPrepareProgress(phase: "ready", downloadedBytes: 0, totalBytes: 0, percent: 100))
+            return OGSPreparedGameContext(
+                gameSlug: gameSlug,
+                launchSpec: launchSpec,
+                assets: launchSpec.assets,
+                endpoints: launchSpec.endpoints,
+                accessToken: accessToken,
+                localBundlePath: "",
+                installedVersion: installed?.version,
+                installed: false,
+                fromCache: false,
+                maintenance: false,
+                forceStoreUpdate: true,
+                storeUrl: trimmedStoreUrl
+            )
+        }
+
         if !Self.isNewerBundle(installed: installed, incoming: otaBundle) {
             let cachedSize = installed?.sizeBytes ?? 0
             onProgress?(OGSLobbyPrepareProgress(phase: "ready", downloadedBytes: cachedSize, totalBytes: cachedSize, percent: 100))
@@ -646,8 +741,11 @@ public final class OGSInMemoryLobbyCacheStore: OGSLobbyCacheStore, @unchecked Se
                 accessToken: accessToken,
                 localBundlePath: installed?.localBundlePath,
                 installedVersion: installed?.version,
+                installed: true,
                 fromCache: true,
-                maintenance: false
+                maintenance: false,
+                forceStoreUpdate: false,
+                storeUrl: ""
             )
         }
 
@@ -701,8 +799,11 @@ public final class OGSInMemoryLobbyCacheStore: OGSLobbyCacheStore, @unchecked Se
             accessToken: accessToken,
             localBundlePath: localPath,
             installedVersion: otaBundle.version,
+            installed: true,
             fromCache: false,
-            maintenance: false
+            maintenance: false,
+            forceStoreUpdate: false,
+            storeUrl: ""
         )
     }
 

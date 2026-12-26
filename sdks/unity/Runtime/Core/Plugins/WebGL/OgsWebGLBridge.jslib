@@ -597,10 +597,16 @@ mergeInto(LibraryManager.library, {
             signature: p.signature || undefined,
             deviceIdHash: p.device_id_hash || p.deviceIdHash || undefined,
             displayName: p.display_name || p.displayName || undefined,
-            deviceId: p.device_id || p.deviceId || undefined,
-            captchaProvider: p.captcha_provider || p.captchaProvider || undefined,
-            captchaToken: p.captcha_token || p.captchaToken || undefined,
-            deviceProof: p.device_proof || p.deviceProof || undefined
+            device_id: p.device_id || p.deviceId || undefined,
+            captcha_provider: p.captcha_provider || p.captchaProvider || undefined,
+            captcha_token: p.captcha_token || p.captchaToken || undefined,
+            device_proof: p.device_proof || p.deviceProof || undefined,
+            use_cookie:
+              p.use_cookie !== undefined
+                ? Boolean(p.use_cookie)
+                : p.useCookie !== undefined
+                  ? Boolean(p.useCookie)
+                  : undefined
           })
         );
 
@@ -814,7 +820,9 @@ mergeInto(LibraryManager.library, {
             channel: p.channel || undefined,
             bundleType: p.bundle_type || p.bundleType || undefined,
             bundleVersion: p.bundle_version || p.bundleVersion || undefined,
-            nativeVersion: p.native_version || p.nativeVersion || undefined
+            nativeVersion: p.native_version || p.nativeVersion || undefined,
+            deviceId: p.device_id || p.deviceId || undefined,
+            openid: p.openid || undefined
           })
         );
 
@@ -825,9 +833,24 @@ mergeInto(LibraryManager.library, {
             channel: p.channel || undefined,
             bundleType: p.bundle_type || p.bundleType || undefined,
             nativeVersion: p.native_version || p.nativeVersion || undefined,
-            locale: p.locale || undefined
+            locale: p.locale || undefined,
+            deviceId: p.device_id || p.deviceId || undefined,
+            openid: p.openid || undefined
           })
-        );
+        ).then(function (ctx) {
+          if (!ctx || typeof ctx !== "object") return ctx;
+          // Omit raw Uint8Array bytes from JSON bridge envelope; browser host receives usable blob: localBundlePath
+          // (and JS callers can still call window.OGSDK.lobby.readCachedGameBundle(gameSlug)).
+          var out = {};
+          var keys = Object.keys(ctx);
+          for (var i = 0; i < keys.length; i++) {
+            var k = keys[i];
+            if (k !== "bundleBytes") {
+              out[k] = ctx[k];
+            }
+          }
+          return out;
+        });
 
       case "lobbyGetInstalledGames":
         return Promise.resolve(sdk.lobby.getInstalledGames()).then(function (games) {

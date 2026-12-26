@@ -8,7 +8,7 @@ import type {
   OtaPlatform,
   OtaStateStorage,
 } from "./ota.ts";
-import { compareSemver } from "./ota.ts";
+import { compareSemver, validateStoreUrl } from "./ota.ts";
 import type { OgsRuntimePlatform, OgsSession } from "./types.ts";
 import { validateGameSlug } from "./validators.ts";
 
@@ -130,9 +130,14 @@ export interface PreparedGameContext {
   readonly endpoints: GameLaunchEndpoints;
   readonly accessToken?: string;
   readonly localBundlePath?: string;
+  readonly bundlePath?: string;
+  readonly bundleBytes?: Uint8Array;
   readonly installedVersion?: string;
+  readonly installed: boolean;
   readonly fromCache: boolean;
   readonly maintenance: boolean;
+  readonly forceStoreUpdate: boolean;
+  readonly storeUrl: string;
 }
 
 export interface LobbyCatalogOptions {
@@ -148,6 +153,8 @@ export interface LobbyLaunchSpecOptions {
   readonly bundleType?: OtaBundleType;
   readonly bundleVersion?: string;
   readonly nativeVersion?: string;
+  readonly deviceId?: string;
+  readonly openid?: string;
 }
 
 export interface LobbyPrepareGameOptions {
@@ -157,6 +164,8 @@ export interface LobbyPrepareGameOptions {
   readonly bundleType?: OtaBundleType;
   readonly nativeVersion?: string;
   readonly locale?: string;
+  readonly deviceId?: string;
+  readonly openid?: string;
   readonly requireSignature?: boolean;
 }
 
@@ -180,6 +189,7 @@ export interface OgsLobbyCacheStore {
 export class InMemoryLobbyCacheStore implements OgsLobbyCacheStore {
   private readonly records = new Map<string, InstalledGameRecord>();
   private readonly blobs = new Map<string, Uint8Array>();
+  private readonly blobUrls = new Map<string, string>();
   private readonly metadataStorage?: OtaStateStorage;
 
   constructor(metadataStorage?: OtaStateStorage) {
@@ -192,6 +202,36 @@ export class InMemoryLobbyCacheStore implements OgsLobbyCacheStore {
 
   private indexStorageKey(appId: string): string {
     return `ogs_lobby_installed:${appId}`;
+  }
+
+  private tryCreateBlobUrl(bytes: Uint8Array): string | null {
+    if (
+      typeof Blob !== "undefined" &&
+      typeof URL !== "undefined" &&
+      typeof URL.createObjectURL === "function"
+    ) {
+      try {
+        const ab = new ArrayBuffer(bytes.byteLength);
+        new Uint8Array(ab).set(bytes);
+        return URL.createObjectURL(new Blob([ab], { type: "application/zip" }));
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  private revokeManagedBlobUrl(k: string): void {
+    const oldUrl = this.blobUrls.get(k);
+    if (!oldUrl) return;
+    this.blobUrls.delete(k);
+    if (typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+      try {
+        URL.revokeObjectURL(oldUrl);
+      } catch {
+        // Best-effort revoke.
+      }
+    }
   }
 
   private hydrateFromStorage(appId: string): void {
@@ -220,7 +260,7 @@ export class InMemoryLobbyCacheStore implements OgsLobbyCacheStore {
     const list: InstalledGameRecord[] = [];
     const prefix = `${appId}:`;
     this.records.forEach((rec, k) => {
-      if (k.indexOf(prefix) === 0) {
+      if (k.indexOf(prefix) === 0 && this.blobs.has(k)) {
         list.push(rec);
       }
     });
@@ -233,18 +273,43 @@ export class InMemoryLobbyCacheStore implements OgsLobbyCacheStore {
 
   getRecord(appId: string, gameSlug: string): InstalledGameRecord | null {
     this.hydrateFromStorage(appId);
-    return this.records.get(this.key(appId, gameSlug)) ?? null;
+    const k = this.key(appId, gameSlug);
+    const rec = this.records.get(k);
+    if (!rec) return null;
+    // If metadata survived a page reload in otaStateStorage but in-memory bytes are gone,
+    // prune the hollow record and report not installed so prepareGame re-downloads cleanly.
+    const bytes = this.blobs.get(k);
+    if (!bytes || (rec.sizeBytes > 0 && bytes.byteLength === 0)) {
+      this.records.delete(k);
+      this.revokeManagedBlobUrl(k);
+      this.persistIndex(appId);
+      return null;
+    }
+    return rec;
   }
 
   listRecords(appId: string): readonly InstalledGameRecord[] {
     this.hydrateFromStorage(appId);
     const out: InstalledGameRecord[] = [];
+    const staleKeys: string[] = [];
     const prefix = `${appId}:`;
     this.records.forEach((rec, k) => {
       if (k.indexOf(prefix) === 0) {
-        out.push(rec);
+        const bytes = this.blobs.get(k);
+        if (!bytes || (rec.sizeBytes > 0 && bytes.byteLength === 0)) {
+          staleKeys.push(k);
+        } else {
+          out.push(rec);
+        }
       }
     });
+    if (staleKeys.length > 0) {
+      for (let i = 0; i < staleKeys.length; i++) {
+        this.records.delete(staleKeys[i]);
+        this.revokeManagedBlobUrl(staleKeys[i]);
+      }
+      this.persistIndex(appId);
+    }
     out.sort((a, b) => (a.gameSlug < b.gameSlug ? -1 : a.gameSlug > b.gameSlug ? 1 : 0));
     return out;
   }
@@ -256,20 +321,35 @@ export class InMemoryLobbyCacheStore implements OgsLobbyCacheStore {
     bundleBytes: Uint8Array,
   ): string {
     const k = this.key(appId, gameSlug);
-    const path = record.localBundlePath || `ogs-cache://${appId}/${gameSlug}/${record.version}`;
+    const copy = new Uint8Array(bundleBytes);
+    this.blobs.set(k, copy);
+    this.revokeManagedBlobUrl(k);
+
+    let path = record.localBundlePath;
+    if (!path || path.indexOf("ogs-cache://") === 0) {
+      const blobUrl = this.tryCreateBlobUrl(copy);
+      if (blobUrl) {
+        this.blobUrls.set(k, blobUrl);
+        path = blobUrl;
+      } else {
+        path = path || `ogs-cache://${appId}/${gameSlug}/${record.version}`;
+      }
+    }
+
     const storedRecord: InstalledGameRecord = { ...record, localBundlePath: path };
     this.records.set(k, storedRecord);
-    this.blobs.set(k, new Uint8Array(bundleBytes));
     this.persistIndex(appId);
     return path;
   }
 
   getBundleBytes(appId: string, gameSlug: string): Uint8Array | null {
-    return this.blobs.get(this.key(appId, gameSlug)) ?? null;
+    const buf = this.blobs.get(this.key(appId, gameSlug));
+    return buf ? new Uint8Array(buf) : null;
   }
 
   deleteGame(appId: string, gameSlug: string): void {
     const k = this.key(appId, gameSlug);
+    this.revokeManagedBlobUrl(k);
     this.records.delete(k);
     this.blobs.delete(k);
     this.persistIndex(appId);
@@ -282,6 +362,9 @@ export interface OgsLobbyNamespace {
   prepareGame(gameSlug: string, options?: LobbyPrepareGameOptions): Promise<PreparedGameContext>;
   getInstalledGames(): Promise<readonly InstalledGameRecord[]>;
   clearGameCache(gameSlug: string): Promise<void>;
+  readCachedGameBundle(gameSlug: string): Promise<Uint8Array | null>;
+  createBundleBlobUrl(gameSlug: string): Promise<string | null>;
+  revokeBundleBlobUrl(blobUrl: string): void;
 }
 
 export interface LobbyNamespaceDeps {
@@ -289,6 +372,7 @@ export interface LobbyNamespaceDeps {
   readonly ota: OgsOtaClient;
   readonly appId: string;
   readonly tenantId?: string;
+  readonly deviceId?: string;
   readonly buildProfile: string;
   readonly defaultPlatform: OgsRuntimePlatform;
   readonly defaultLocale: string;
@@ -480,6 +564,45 @@ function isNewerOtaBundle(installed: InstalledGameRecord | null, incoming: OtaMa
 export function createLobbyNamespace(deps: LobbyNamespaceDeps): OgsLobbyNamespace {
   const cacheStore: OgsLobbyCacheStore =
     deps.cacheStore ?? new InMemoryLobbyCacheStore(deps.metadataStorage);
+  const manualBlobUrlsByGame = new Map<string, Set<string>>();
+  const savedPathByGame = new Map<
+    string,
+    { readonly version: string; readonly sha256: string; readonly path: string }
+  >();
+
+  const revokeObjectUrlSafe = (blobUrl: string): void => {
+    if (typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+      try {
+        URL.revokeObjectURL(blobUrl);
+      } catch {
+        // Best-effort revoke.
+      }
+    }
+  };
+
+  const revokeManualUrlsForGame = (safeSlug: string): void => {
+    const urls = manualBlobUrlsByGame.get(safeSlug);
+    if (!urls) return;
+    urls.forEach((u) => revokeObjectUrlSafe(u));
+    manualBlobUrlsByGame.delete(safeSlug);
+  };
+
+  const getVerifiedInstalledRecord = async (
+    safeSlug: string,
+  ): Promise<{ readonly record: InstalledGameRecord | null; readonly bytes: Uint8Array | null }> => {
+    const rec = await cacheStore.getRecord(deps.appId, safeSlug);
+    if (!rec) {
+      return { record: null, bytes: null };
+    }
+    if (typeof cacheStore.getBundleBytes === "function") {
+      const bytes = await cacheStore.getBundleBytes(deps.appId, safeSlug);
+      if (!bytes || (rec.sizeBytes > 0 && bytes.byteLength === 0)) {
+        return { record: null, bytes: null };
+      }
+      return { record: rec, bytes: new Uint8Array(bytes) };
+    }
+    return { record: rec, bytes: null };
+  };
 
   const getCatalog = async (options?: LobbyCatalogOptions): Promise<LobbyCatalog> => {
     const platform = options?.platform ?? deps.defaultPlatform;
@@ -503,6 +626,9 @@ export function createLobbyNamespace(deps: LobbyNamespaceDeps): OgsLobbyNamespac
     const safeSlug = validateGameSlug(gameSlug);
     const platform = options?.platform ?? deps.defaultPlatform;
     const locale = options?.locale ?? deps.defaultLocale;
+    const session = deps.getSession();
+    const deviceId = options?.deviceId ?? session?.device_id ?? deps.deviceId;
+    const openid = options?.openid ?? session?.openid;
     const cached = await deps.transport.getCachedJson<unknown>({
       path: `/v1/lobby/games/${encodeURIComponent(safeSlug)}/launch`,
       includeAppKey: true,
@@ -513,6 +639,8 @@ export function createLobbyNamespace(deps: LobbyNamespaceDeps): OgsLobbyNamespac
         bundle_type: options?.bundleType,
         bundle_version: options?.bundleVersion,
         native_version: options?.nativeVersion,
+        device_id: deviceId,
+        openid,
       },
     });
     const spec = normalizeLaunchSpec(cached.data, cached.etag);
@@ -532,17 +660,21 @@ export function createLobbyNamespace(deps: LobbyNamespaceDeps): OgsLobbyNamespac
     const platform = options?.platform ?? deps.defaultPlatform;
     const locale = options?.locale ?? deps.defaultLocale;
     const nativeVersion = options?.nativeVersion ?? deps.nativeVersion;
-    const installed = await cacheStore.getRecord(deps.appId, safeSlug);
+    const expectedChannel: OtaChannel = options?.channel ?? "prod";
+    const expectedBundleType: OtaBundleType = options?.bundleType ?? "WEB_BUNDLE_ZIP";
+    const { record: installed, bytes: installedBytes } = await getVerifiedInstalledRecord(safeSlug);
 
     options?.onProgress?.({ phase: "manifest", downloadedBytes: 0, totalBytes: 0, percent: 0 });
 
     const launchSpec = await getLaunchSpec(safeSlug, {
       platform,
       locale,
-      channel: options?.channel ?? "prod",
-      bundleType: options?.bundleType ?? "WEB_BUNDLE_ZIP",
+      channel: expectedChannel,
+      bundleType: expectedBundleType,
       bundleVersion: installed?.version,
       nativeVersion,
+      deviceId: options?.deviceId,
+      openid: options?.openid,
     });
 
     const accessToken = deps.getSession()?.access_token;
@@ -554,9 +686,19 @@ export function createLobbyNamespace(deps: LobbyNamespaceDeps): OgsLobbyNamespac
         assets: launchSpec.assets,
         endpoints: launchSpec.endpoints,
         ...(accessToken ? { accessToken } : {}),
-        ...(installed ? { localBundlePath: installed.localBundlePath, installedVersion: installed.version } : {}),
+        ...(installed
+          ? {
+              localBundlePath: installed.localBundlePath,
+              bundlePath: installed.localBundlePath,
+              installedVersion: installed.version,
+            }
+          : {}),
+        ...(installedBytes ? { bundleBytes: installedBytes } : {}),
+        installed: Boolean(installed),
         fromCache: Boolean(installed),
         maintenance: true,
+        forceStoreUpdate: false,
+        storeUrl: "",
       };
     }
 
@@ -569,9 +711,19 @@ export function createLobbyNamespace(deps: LobbyNamespaceDeps): OgsLobbyNamespac
         assets: launchSpec.assets,
         endpoints: launchSpec.endpoints,
         ...(accessToken ? { accessToken } : {}),
-        ...(installed ? { localBundlePath: installed.localBundlePath, installedVersion: installed.version } : {}),
+        ...(installed
+          ? {
+              localBundlePath: installed.localBundlePath,
+              bundlePath: installed.localBundlePath,
+              installedVersion: installed.version,
+            }
+          : {}),
+        ...(installedBytes ? { bundleBytes: installedBytes } : {}),
+        installed: Boolean(installed),
         fromCache: Boolean(installed),
         maintenance: false,
+        forceStoreUpdate: false,
+        storeUrl: "",
       };
     }
 
@@ -598,12 +750,58 @@ export function createLobbyNamespace(deps: LobbyNamespaceDeps): OgsLobbyNamespac
       appId: deps.appId,
       gameSlug: safeSlug,
       platform: expectedPlatform,
-      channel: options?.channel ?? otaBundle.channel,
-      bundleType: options?.bundleType ?? otaBundle.bundle_type,
+      channel: expectedChannel,
+      bundleType: expectedBundleType,
       requireSignature: options?.requireSignature ?? true,
     });
 
+    // Required store update (min_native_version > client nativeVersion): return typed storeUrl
+    // AFTER Ed25519 signature verification and BEFORE download URL validation.
+    if (otaBundle.force_store_update) {
+      const storeUrl = typeof otaBundle.store_url === "string" ? otaBundle.store_url.trim() : "";
+      if (storeUrl.length > 0) {
+        validateStoreUrl(storeUrl, deps.buildProfile);
+      }
+      options?.onProgress?.({
+        phase: "ready",
+        downloadedBytes: 0,
+        totalBytes: 0,
+        percent: 100,
+      });
+      return {
+        gameSlug: safeSlug,
+        launchSpec,
+        assets: launchSpec.assets,
+        endpoints: launchSpec.endpoints,
+        ...(accessToken ? { accessToken } : {}),
+        localBundlePath: "",
+        bundlePath: "",
+        ...(installed ? { installedVersion: installed.version } : {}),
+        installed: false,
+        fromCache: false,
+        maintenance: false,
+        forceStoreUpdate: true,
+        storeUrl,
+      };
+    }
+
     if (!isNewerOtaBundle(installed, otaBundle)) {
+      const defaultInstalledPath = installed
+        ? `ogs-cache://${deps.appId}/${safeSlug}/${installed.version}`
+        : "";
+      const remembered = savedPathByGame.get(safeSlug);
+      const rememberedMatches =
+        remembered &&
+        installed &&
+        remembered.version === installed.version &&
+        remembered.sha256.toLowerCase() === installed.sha256.toLowerCase();
+      const resolvedBundlePath = installed
+        ? installed.localBundlePath && installed.localBundlePath !== defaultInstalledPath
+          ? installed.localBundlePath
+          : rememberedMatches
+            ? remembered.path
+            : installed.localBundlePath || defaultInstalledPath
+        : undefined;
       options?.onProgress?.({
         phase: "ready",
         downloadedBytes: installed?.sizeBytes ?? 0,
@@ -616,18 +814,27 @@ export function createLobbyNamespace(deps: LobbyNamespaceDeps): OgsLobbyNamespac
         assets: launchSpec.assets,
         endpoints: launchSpec.endpoints,
         ...(accessToken ? { accessToken } : {}),
-        localBundlePath: installed?.localBundlePath,
-        installedVersion: installed?.version,
+        ...(installed
+          ? {
+              localBundlePath: resolvedBundlePath,
+              bundlePath: resolvedBundlePath,
+              installedVersion: installed.version,
+            }
+          : {}),
+        ...(installedBytes ? { bundleBytes: installedBytes } : {}),
+        installed: true,
         fromCache: true,
         maintenance: false,
+        forceStoreUpdate: false,
+        storeUrl: "",
       };
     }
 
     // Download & verify SHA-256 BEFORE activating/committing to local per-game cache!
     const downloaded = await deps.ota.downloadBundle(otaBundle, {
       expectedPlatform,
-      expectedChannel: options?.channel ?? otaBundle.channel,
-      expectedBundleType: options?.bundleType ?? otaBundle.bundle_type,
+      expectedChannel,
+      expectedBundleType,
       expectedGameSlug: safeSlug,
       requireSignature: options?.requireSignature ?? true,
       currentVersion: installed?.version ?? "0.0.0",
@@ -650,6 +857,9 @@ export function createLobbyNamespace(deps: LobbyNamespaceDeps): OgsLobbyNamespac
       percent: 100,
     });
 
+    revokeManualUrlsForGame(safeSlug);
+
+    const defaultLocalPath = `ogs-cache://${deps.appId}/${safeSlug}/${otaBundle.version}`;
     const record: InstalledGameRecord = {
       gameSlug: safeSlug,
       appId: deps.appId,
@@ -657,10 +867,17 @@ export function createLobbyNamespace(deps: LobbyNamespaceDeps): OgsLobbyNamespac
       pointerVersion: otaBundle.pointer_version ?? 0,
       sha256: downloaded.sha256,
       sizeBytes: downloaded.data.byteLength,
-      localBundlePath: `ogs-cache://${deps.appId}/${safeSlug}/${otaBundle.version}`,
+      localBundlePath: defaultLocalPath,
       installedAt: new Date().toISOString(),
     };
-    const localBundlePath = await cacheStore.saveBundle(deps.appId, safeSlug, record, downloaded.data);
+    const savedPath = await cacheStore.saveBundle(deps.appId, safeSlug, record, downloaded.data);
+    const localBundlePath =
+      typeof savedPath === "string" && savedPath.length > 0 ? savedPath : defaultLocalPath;
+    savedPathByGame.set(safeSlug, {
+      version: otaBundle.version,
+      sha256: downloaded.sha256,
+      path: localBundlePath,
+    });
     deps.ota.commitVerifiedPointerVersion(otaBundle, verifiedSig.signatureVerified, verifiedSig.signatureVersion);
 
     options?.onProgress?.({
@@ -677,19 +894,82 @@ export function createLobbyNamespace(deps: LobbyNamespaceDeps): OgsLobbyNamespac
       endpoints: launchSpec.endpoints,
       ...(accessToken ? { accessToken } : {}),
       localBundlePath,
+      bundlePath: localBundlePath,
+      bundleBytes: new Uint8Array(downloaded.data),
       installedVersion: otaBundle.version,
+      installed: true,
       fromCache: false,
       maintenance: false,
+      forceStoreUpdate: false,
+      storeUrl: "",
     };
   };
 
   const getInstalledGames = async (): Promise<readonly InstalledGameRecord[]> => {
-    return await cacheStore.listRecords(deps.appId);
+    const records = await cacheStore.listRecords(deps.appId);
+    if (typeof cacheStore.getBundleBytes !== "function") {
+      return records;
+    }
+    const verified: InstalledGameRecord[] = [];
+    for (let i = 0; i < records.length; i++) {
+      const rec = records[i];
+      const bytes = await cacheStore.getBundleBytes(deps.appId, rec.gameSlug);
+      if (bytes && (rec.sizeBytes === 0 || bytes.byteLength > 0)) {
+        verified.push(rec);
+      }
+    }
+    return verified;
   };
 
   const clearGameCache = async (gameSlug: string): Promise<void> => {
     const safeSlug = validateGameSlug(gameSlug);
+    revokeManualUrlsForGame(safeSlug);
+    savedPathByGame.delete(safeSlug);
     await cacheStore.deleteGame(deps.appId, safeSlug);
+  };
+
+  const readCachedGameBundle = async (gameSlug: string): Promise<Uint8Array | null> => {
+    const safeSlug = validateGameSlug(gameSlug);
+    if (typeof cacheStore.getBundleBytes !== "function") {
+      return null;
+    }
+    const bytes = await cacheStore.getBundleBytes(deps.appId, safeSlug);
+    return bytes ? new Uint8Array(bytes) : null;
+  };
+
+  const createBundleBlobUrl = async (gameSlug: string): Promise<string | null> => {
+    const safeSlug = validateGameSlug(gameSlug);
+    const bytes = await readCachedGameBundle(safeSlug);
+    if (!bytes) {
+      return null;
+    }
+    if (
+      typeof Blob === "undefined" ||
+      typeof URL === "undefined" ||
+      typeof URL.createObjectURL !== "function"
+    ) {
+      return null;
+    }
+    const ab = new ArrayBuffer(bytes.byteLength);
+    new Uint8Array(ab).set(bytes);
+    const blobUrl = URL.createObjectURL(new Blob([ab], { type: "application/zip" }));
+    let set = manualBlobUrlsByGame.get(safeSlug);
+    if (!set) {
+      set = new Set<string>();
+      manualBlobUrlsByGame.set(safeSlug, set);
+    }
+    set.add(blobUrl);
+    return blobUrl;
+  };
+
+  const revokeBundleBlobUrl = (blobUrl: string): void => {
+    if (!blobUrl) return;
+    manualBlobUrlsByGame.forEach((set, slug) => {
+      if (set.delete(blobUrl) && set.size === 0) {
+        manualBlobUrlsByGame.delete(slug);
+      }
+    });
+    revokeObjectUrlSafe(blobUrl);
   };
 
   return {
@@ -698,5 +978,8 @@ export function createLobbyNamespace(deps: LobbyNamespaceDeps): OgsLobbyNamespac
     prepareGame,
     getInstalledGames,
     clearGameCache,
+    readCachedGameBundle,
+    createBundleBlobUrl,
+    revokeBundleBlobUrl,
   };
 }

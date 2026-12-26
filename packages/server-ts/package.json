@@ -1,8 +1,8 @@
 {
   "name": "@ogs-studio/ogsdk-server",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "type": "module",
-  "description": "Zero-runtime-dependency OGS Server Helper SDK v2.0.0 for Node 20+: EdDSA JWKS Verifier with sv revocation and S2S Outbox Webhook Verifier (Ed25519 + HMAC-SHA256, pure APP_OWNED_LEDGER + LiveOps).",
+  "description": "Zero-runtime-dependency OGS Server Helper SDK v2.0.1 for Node 20+: EdDSA JWKS Verifier with sv revocation and S2S Outbox Webhook Verifier (Ed25519 + HMAC-SHA256, pure APP_OWNED_LEDGER + LiveOps).",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "files": [

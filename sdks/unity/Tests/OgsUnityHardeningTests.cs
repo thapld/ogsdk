@@ -1051,6 +1051,105 @@ namespace OgsStudio.Sdk.Tests
             AssertTrue(OgsNativeBridgeSecurity.IsStoreSafeMethodAllowed("lobbyPrepareGame"), "lobbyPrepareGame must be STORE_SAFE allowed");
         }
 
+        private sealed class CapturingLobbyBridge : IOgsNativeBridge, IOgsLobbyNativeBridge
+        {
+            private readonly MockNativeBridge _inner = new MockNativeBridge();
+            public string LastPartnerPayload = "";
+            public string LastLaunchSpecPayload = "";
+            public string LastPreparePayload = "";
+            public string NextPrepareResponseJson = "";
+
+            public string InitializeJson(string requestJson) => _inner.InitializeJson(requestJson);
+            public string LoginGuestJson(string requestJson) => _inner.LoginGuestJson(requestJson);
+            public string LoginOidcJson(string requestJson) => _inner.LoginOidcJson(requestJson);
+            public string RefreshTokenJson(string requestJson) => _inner.RefreshTokenJson(requestJson);
+            public string FetchRuntimeConfigJson(string requestJson) => _inner.FetchRuntimeConfigJson(requestJson);
+            public string FetchManifestJson(string requestJson) => _inner.FetchManifestJson(requestJson);
+            public string UpsertRoleJson(string requestJson) => _inner.UpsertRoleJson(requestJson);
+            public string GetCheckoutSheetJson(string requestJson) => _inner.GetCheckoutSheetJson(requestJson);
+            public string VerifyIapJson(string requestJson) => _inner.VerifyIapJson(requestJson);
+            public string CreateAdIntentJson(string requestJson) => _inner.CreateAdIntentJson(requestJson);
+            public string CreateOrderJson(string requestJson) => _inner.CreateOrderJson(requestJson);
+            public string PasskeyRegisterBeginJson(string requestJson) => _inner.PasskeyRegisterBeginJson(requestJson);
+            public string PasskeyRegisterFinishJson(string requestJson) => _inner.PasskeyRegisterFinishJson(requestJson);
+            public string PasskeyLoginBeginJson(string requestJson) => _inner.PasskeyLoginBeginJson(requestJson);
+            public string PasskeyLoginFinishJson(string requestJson) => _inner.PasskeyLoginFinishJson(requestJson);
+            public string InvokeProfileMethodJson(string requestJson) => _inner.InvokeProfileMethodJson(requestJson);
+            public string OtaCheckForUpdateJson(string requestJson) => _inner.OtaCheckForUpdateJson(requestJson);
+            public string OtaDownloadUpdateJson(string requestJson) => _inner.OtaDownloadUpdateJson(requestJson);
+            public string OtaApplyUpdateJson(string requestJson) => _inner.OtaApplyUpdateJson(requestJson);
+            public string OtaMarkReadyJson(string requestJson) => _inner.OtaMarkReadyJson(requestJson);
+            public string OtaSetApplyBlockedJson(string requestJson) => _inner.OtaSetApplyBlockedJson(requestJson);
+            public string OtaReportTelemetryJson(string requestJson) => _inner.OtaReportTelemetryJson(requestJson);
+
+            public string LoginWithPartnerJson(string requestJson)
+            {
+                LastPartnerPayload = requestJson;
+                return "{\"ok\":true,\"data\":{\"access_token\":\"at_p1\",\"refresh_token\":\"rt_p1_1234567890123456\",\"token_type\":\"Bearer\",\"expires_in\":900,\"openid\":\"ogs_unity_rollout_openid\"}}";
+            }
+
+            public string LobbyGetCatalogJson(string requestJson) => "{\"ok\":true,\"data\":{\"games\":[]}}";
+
+            public string LobbyGetLaunchSpecJson(string requestJson)
+            {
+                LastLaunchSpecPayload = requestJson;
+                // Simulate WebGL camelCase wrapper containing nested snake_case `raw`!
+                return "{\"ok\":true,\"data\":{\"gameSlug\":\"card-demo\",\"assets\":{\"cdnBaseUrl\":\"https://cdn.wgl.test\",\"raw\":{\"cdn_base_url\":\"https://cdn.wgl.test\",\"custom_asset\":\"snake_val\"}},\"endpoints\":{\"apiUrl\":\"https://api.wgl.test\",\"raw\":{\"api_url\":\"https://api.wgl.test\",\"custom_ep\":\"https://custom.wgl.test\"}}}}";
+            }
+
+            public string LobbyPrepareGameJson(string requestJson)
+            {
+                LastPreparePayload = requestJson;
+                return string.IsNullOrEmpty(NextPrepareResponseJson)
+                    ? "{\"ok\":true,\"data\":{\"gameSlug\":\"card-demo\",\"launchSpec\":{\"gameSlug\":\"card-demo\"},\"assets\":{\"cdnBaseUrl\":\"https://cdn.wgl.test\",\"raw\":{\"cdn_base_url\":\"https://cdn.wgl.test\",\"custom_asset\":\"snake_val\"}},\"endpoints\":{\"apiUrl\":\"https://api.wgl.test\",\"raw\":{\"api_url\":\"https://api.wgl.test\",\"custom_ep\":\"https://custom.wgl.test\"}},\"localBundlePath\":\"\",\"installed\":false,\"fromCache\":false,\"maintenance\":false,\"forceStoreUpdate\":true,\"storeUrl\":\"https://apps.apple.com/app/id777888999\"}}"
+                    : NextPrepareResponseJson;
+            }
+
+            public string LobbyGetInstalledGamesJson(string requestJson) => "{\"ok\":true,\"data\":{\"games\":[]}}";
+            public string LobbyClearGameCacheJson(string requestJson) => "{\"ok\":true,\"data\":{\"cleared\":true}}";
+        }
+
+        public static void TestWave9BV201ForceStoreUpdateRolloutQueryAndWebGlRawSnakeCaseParity()
+        {
+            var opts = CreateOptions();
+            opts.AppId = "portal-global";
+            opts.DeviceId = "dev_unity_d3";
+            var cap = new CapturingLobbyBridge();
+            var client = new OgsClient(opts, new TestStoreSafeProfile(), cap, new InMemoryOtaStateStore());
+
+            // Login with partner so CurrentOpenId is populated for staged rollout queries
+            var pair = client.Auth.LoginWithPartnerAsync("acme-portal", new OgsPartnerLoginParams
+            {
+                token = "tok_1",
+                captcha_provider = "altcha",
+                captcha_token = "cap_tok",
+                device_proof = "proof_1"
+            }).GetAwaiter().GetResult();
+            AssertTrue(pair.openid == "ogs_unity_rollout_openid", "LoginWithPartnerAsync must set CurrentOpenId");
+            AssertTrue(cap.LastPartnerPayload.Contains("\"captcha_token\":\"cap_tok\""), "Partner payload must include snake_case captcha_token");
+            AssertTrue(cap.LastPartnerPayload.Contains("\"device_proof\":\"proof_1\""), "Partner payload must include snake_case device_proof");
+            AssertTrue(cap.LastPartnerPayload.Contains("\"device_id\":\"dev_unity_d3\""), "Partner payload must include snake_case device_id");
+
+            // Sev-2 #5 + Sev-3 #10: GetLaunchSpecAsync sends device_id & openid AND unwraps WebGL nested `raw` snake_case!
+            var spec = client.Lobby.GetLaunchSpecAsync("card-demo").GetAwaiter().GetResult();
+            AssertTrue(cap.LastLaunchSpecPayload.Contains("\"device_id\":\"dev_unity_d3\""), "GetLaunchSpecAsync must send device_id");
+            AssertTrue(cap.LastLaunchSpecPayload.Contains("\"openid\":\"ogs_unity_rollout_openid\""), "GetLaunchSpecAsync must send openid");
+            AssertTrue(spec.endpoints.api_url == "https://api.wgl.test", "Typed api_url must match");
+            AssertTrue((string)spec.endpoints.raw["api_url"] == "https://api.wgl.test", "endpoints.raw must preserve snake_case api_url on WebGL");
+            AssertTrue((string)spec.endpoints.raw["custom_ep"] == "https://custom.wgl.test", "endpoints.raw must preserve custom keys on WebGL");
+            AssertTrue((string)spec.assets.raw["cdn_base_url"] == "https://cdn.wgl.test", "assets.raw must preserve snake_case cdn_base_url on WebGL");
+            AssertTrue((string)spec.assets.raw["custom_asset"] == "snake_val", "assets.raw must preserve custom keys on WebGL");
+
+            // Sev-2 #4 + #5: PrepareGameAsync sends device_id & openid AND parses forceStoreUpdate + storeUrl cleanly!
+            var prep = client.Lobby.PrepareGameAsync("card-demo").GetAwaiter().GetResult();
+            AssertTrue(cap.LastPreparePayload.Contains("\"device_id\":\"dev_unity_d3\""), "PrepareGameAsync must send device_id");
+            AssertTrue(cap.LastPreparePayload.Contains("\"openid\":\"ogs_unity_rollout_openid\""), "PrepareGameAsync must send openid");
+            AssertTrue(prep.force_store_update, "PrepareGameAsync must surface force_store_update=true");
+            AssertTrue(prep.store_url == "https://apps.apple.com/app/id777888999", "PrepareGameAsync must surface verified store_url");
+            AssertTrue(!prep.installed && !prep.from_cache && prep.local_bundle_path == "", "force_store_update must set installed=false, from_cache=false, local_bundle_path empty");
+            AssertTrue((string)prep.endpoints.raw["api_url"] == "https://api.wgl.test", "PreparedGameContext endpoints.raw must unwrap snake_case");
+        }
+
         public static int RunAll()
         {
             var suites = new (string Name, Action Fn)[]
@@ -1064,7 +1163,8 @@ namespace OgsStudio.Sdk.Tests
                 ("Wave 7B: All 14 Ergonomic Namespaces & 409 OgsSaveConflictException on EditorMockBridge", TestWave7BAll14NamespacesWithEditorMockBridge),
                 ("Wave 7B Fix R1: Track/FlushAsync Ordering, >2^53 Saves, EditorMockBridge CAS & Mail settlement_state", TestWave7BFixRound1TrackFlushOrderingEditorMockCasAndMailSettlementState),
                 ("Wave 8B: Analytics NUL Guard Rejects Before Enqueueing", TestWave8BAnalyticsNulGuardRejectsBeforeEnqueueing),
-                ("Wave 9B: Namespace #15 Lobby, Partner SSO & Per-Game OTA v2g Canonical Parity", TestWave9BLobbyNamespacePartnerSsoAndPerGameOtaCanonical)
+                ("Wave 9B: Namespace #15 Lobby, Partner SSO & Per-Game OTA v2g Canonical Parity", TestWave9BLobbyNamespacePartnerSsoAndPerGameOtaCanonical),
+                ("Wave 9B v2.0.1: Force Store Update, Staged Rollout device_id/openid & WebGL raw Snake_Case Parity", TestWave9BV201ForceStoreUpdateRolloutQueryAndWebGlRawSnakeCaseParity)
             };
 
             int passed = 0;

@@ -2237,7 +2237,7 @@ private struct ParsedContentRange {
             sink.resetPartial()
             emitVerifyFailedNonBlocking(manifest: manifest, errorCode: "OTA_SHA256_MISMATCH")
             throw OGSSdkError.validation(
-                "OTA bundle SHA-256 mismatch: expected \(expectedSha), got \(actualSha)."
+                "OTA_SHA256_MISMATCH: OTA bundle SHA-256 mismatch: expected \(expectedSha), got \(actualSha)."
             )
         }
 
@@ -2282,11 +2282,11 @@ private struct ParsedContentRange {
         let (_, expectedSha, expectedSize) = try validateManifest(manifest)
         guard Int64(bundleData.count) == expectedSize else {
             emitVerifyFailedNonBlocking(manifest: manifest, errorCode: "OTA_SIZE_MISMATCH")
-            throw OGSSdkError.validation("OTA bundle byte size mismatch before apply.")
+            throw OGSSdkError.validation("OTA_SIZE_MISMATCH: OTA bundle byte size mismatch before apply.")
         }
         guard OGSOTACanonical.sha256Hex(bundleData).lowercased() == expectedSha.lowercased() else {
             emitVerifyFailedNonBlocking(manifest: manifest, errorCode: "OTA_SHA256_MISMATCH")
-            throw OGSSdkError.validation("OTA bundle SHA-256 mismatch before apply.")
+            throw OGSSdkError.validation("OTA_SHA256_MISMATCH: OTA bundle SHA-256 mismatch before apply.")
         }
 
         // Pure Swift ZIP Central Directory inspection (zip-slip, symlinks, duplicates, undeclared files, zip bomb).
@@ -2511,39 +2511,41 @@ private struct ParsedContentRange {
         }
         if !config.tenantId.isEmpty && manifest.tenantId != config.tenantId {
             throw OGSSdkError.validation(
-                "Manifest tenant_id '\(manifest.tenantId)' does not match configured '\(config.tenantId)'."
+                "OTA_SCOPE_MISMATCH: Manifest tenant_id '\(manifest.tenantId)' does not match configured '\(config.tenantId)'."
             )
         }
         guard manifest.appId == config.appId else {
             throw OGSSdkError.validation(
-                "Manifest app_id '\(manifest.appId)' does not match configured '\(config.appId)'."
+                "OTA_SCOPE_MISMATCH: Manifest app_id '\(manifest.appId)' does not match configured '\(config.appId)'."
             )
         }
         let actualSlug = (manifest.gameSlug ?? "").trimmingCharacters(in: .whitespaces)
         guard actualSlug == expectedGameSlug else {
             throw OGSSdkError.validation(
-                "Manifest game_slug '\(actualSlug)' does not match expected '\(expectedGameSlug)'."
+                "OTA_SCOPE_MISMATCH: Manifest game_slug '\(actualSlug)' does not match expected '\(expectedGameSlug)'."
             )
         }
         guard manifest.channel == expectedChannel else {
             throw OGSSdkError.validation(
-                "Manifest channel '\(manifest.channel)' does not match expected '\(expectedChannel)'."
+                "OTA_SCOPE_MISMATCH: Manifest channel '\(manifest.channel)' does not match expected '\(expectedChannel)'."
             )
         }
         guard manifest.bundleType == expectedBundleType else {
             throw OGSSdkError.validation(
-                "Manifest bundle_type '\(manifest.bundleType)' does not match expected '\(expectedBundleType)'."
+                "OTA_SCOPE_MISMATCH: Manifest bundle_type '\(manifest.bundleType)' does not match expected '\(expectedBundleType)'."
             )
         }
         guard manifest.platform == expectedPlatform || manifest.platform == "all" else {
             throw OGSSdkError.validation(
-                "Manifest platform '\(manifest.platform)' does not match expected '\(expectedPlatform)'."
+                "OTA_SCOPE_MISMATCH: Manifest platform '\(manifest.platform)' does not match expected '\(expectedPlatform)'."
             )
         }
         _ = try OGSOTACanonical.parseSemver(manifest.version)
         _ = try OGSOTACanonical.parseSemver(manifest.minNativeVersion)
         try assertPointerVersionNotReplayed(manifest)
-        _ = try validateManifest(manifest)
+        if !manifest.forceStoreUpdate {
+            _ = try validateManifest(manifest)
+        }
         if shouldRequireSignature(manifest, forceRequire: requireSignature) {
             let detail = verifyManifestSignatureDetailed(manifest)
             guard detail.verified else {
@@ -2582,12 +2584,12 @@ private struct ParsedContentRange {
         }
         guard manifest.tenantId == config.tenantId else {
             throw OGSSdkError.validation(
-                "Manifest tenant_id '\(manifest.tenantId)' does not match configured '\(config.tenantId)'."
+                "OTA_SCOPE_MISMATCH: Manifest tenant_id '\(manifest.tenantId)' does not match configured '\(config.tenantId)'."
             )
         }
         guard manifest.appId == config.appId else {
             throw OGSSdkError.validation(
-                "Manifest app_id '\(manifest.appId)' does not match configured '\(config.appId)'."
+                "OTA_SCOPE_MISMATCH: Manifest app_id '\(manifest.appId)' does not match configured '\(config.appId)'."
             )
         }
         guard OGSOTACanonical.validChannels.contains(manifest.channel) else {
@@ -2681,34 +2683,34 @@ private struct ParsedContentRange {
     private func validateScopeBinding(_ manifest: OGSOTAManifest, request: OGSOTACheckRequest) throws {
         guard manifest.tenantId == config.tenantId else {
             throw OGSSdkError.validation(
-                "Manifest tenant_id '\(manifest.tenantId)' does not match requested '\(config.tenantId)'."
+                "OTA_SCOPE_MISMATCH: Manifest tenant_id '\(manifest.tenantId)' does not match requested '\(config.tenantId)'."
             )
         }
         guard manifest.appId == config.appId else {
             throw OGSSdkError.validation(
-                "Manifest app_id '\(manifest.appId)' does not match requested '\(config.appId)'."
+                "OTA_SCOPE_MISMATCH: Manifest app_id '\(manifest.appId)' does not match requested '\(config.appId)'."
             )
         }
         let expectedSlug = (request.gameSlug ?? "").trimmingCharacters(in: .whitespaces)
         let actualSlug = (manifest.gameSlug ?? "").trimmingCharacters(in: .whitespaces)
         guard actualSlug == expectedSlug else {
             throw OGSSdkError.validation(
-                "Manifest game_slug '\(actualSlug)' does not match requested '\(expectedSlug)'."
+                "OTA_SCOPE_MISMATCH: Manifest game_slug '\(actualSlug)' does not match requested '\(expectedSlug)'."
             )
         }
         guard manifest.channel == request.channel else {
             throw OGSSdkError.validation(
-                "Manifest channel '\(manifest.channel)' does not match requested '\(request.channel)'."
+                "OTA_SCOPE_MISMATCH: Manifest channel '\(manifest.channel)' does not match requested '\(request.channel)'."
             )
         }
         guard manifest.bundleType == request.bundleType else {
             throw OGSSdkError.validation(
-                "Manifest bundle_type '\(manifest.bundleType)' does not match requested '\(request.bundleType)'."
+                "OTA_SCOPE_MISMATCH: Manifest bundle_type '\(manifest.bundleType)' does not match requested '\(request.bundleType)'."
             )
         }
         guard manifest.platform == request.platform || manifest.platform == "all" else {
             throw OGSSdkError.validation(
-                "Manifest platform '\(manifest.platform)' does not match requested '\(request.platform)'."
+                "OTA_SCOPE_MISMATCH: Manifest platform '\(manifest.platform)' does not match requested '\(request.platform)'."
             )
         }
     }

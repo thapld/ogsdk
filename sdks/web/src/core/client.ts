@@ -292,6 +292,7 @@ export class OgsCoreClient {
       ota: this.ota,
       appId: config.appId,
       tenantId: config.tenantId,
+      deviceId: config.deviceId,
       buildProfile: profile.buildProfile,
       defaultPlatform: config.platform ?? "WEB",
       defaultLocale: config.locale ?? "en",
@@ -766,8 +767,13 @@ export class OgsCoreClient {
     if (!/^[a-z0-9_-]{2,48}$/.test(slug)) {
       throw new OgsValidationError("partnerSlug must match ^[a-z0-9_-]{2,48}$.");
     }
-    const useCookie = params.use_cookie ?? this.initConfig.useCookieRefresh ?? false;
-    const boundDeviceId = this.resolveBoundDeviceId(params.device_id, params.device_proof);
+    const captchaProvider = params.captcha_provider ?? params.captchaProvider;
+    const captchaToken = params.captcha_token ?? params.captchaToken;
+    const deviceProof = params.device_proof ?? params.deviceProof;
+    const explicitDeviceId = params.device_id ?? params.deviceId;
+    const useCookie =
+      params.use_cookie ?? params.useCookie ?? this.initConfig.useCookieRefresh ?? false;
+    const boundDeviceId = this.resolveBoundDeviceId(explicitDeviceId, deviceProof);
     const partnerUid = params.partnerUid ?? params.partner_uid;
     const deviceIdHash = params.deviceIdHash ?? params.device_id_hash;
     const displayName = params.displayName ?? params.display_name;
@@ -776,7 +782,13 @@ export class OgsCoreClient {
       path: "/v1/auth/partner/exchange",
       includeAppKey: true,
       includeCredentials: useCookie,
-      extraHeaders: this.buildSecurityHeaders({ captcha: params }),
+      extraHeaders: this.buildSecurityHeaders({
+        captcha: {
+          ...(captchaProvider ? { captcha_provider: captchaProvider } : {}),
+          ...(captchaToken ? { captcha_token: captchaToken } : {}),
+          ...(deviceProof ? { device_proof: deviceProof } : {}),
+        },
+      }),
       body: {
         partner_slug: slug,
         ...(params.token !== undefined ? { token: params.token } : {}),
@@ -784,8 +796,10 @@ export class OgsCoreClient {
         ...(params.timestamp !== undefined ? { timestamp: params.timestamp } : {}),
         ...(params.nonce !== undefined ? { nonce: params.nonce } : {}),
         ...(params.signature !== undefined ? { signature: params.signature } : {}),
+        ...(boundDeviceId ? { device_id: boundDeviceId } : {}),
         ...(deviceIdHash !== undefined ? { device_id_hash: deviceIdHash } : {}),
         ...(displayName !== undefined ? { display_name: displayName } : {}),
+        ...(useCookie ? { use_cookie: true } : {}),
       },
     });
     return this.persistSession(session, boundDeviceId);
@@ -1840,6 +1854,7 @@ export function createCoreGlobalOgsBridge<T extends OgsCoreClient>(
     },
     loginWithPartner(partnerSlug, params) {
       const rec = parseRecordInput(params, "loginWithPartner");
+      const rawUseCookie = rec.use_cookie !== undefined ? rec.use_cookie : rec.useCookie;
       return requireClient().loginWithPartner(partnerSlug, {
         token: pickField<string>(rec, ["token"]),
         partnerUid: pickField<string>(rec, ["partnerUid", "partner_uid"]),
@@ -1848,9 +1863,11 @@ export function createCoreGlobalOgsBridge<T extends OgsCoreClient>(
         signature: pickField<string>(rec, ["signature"]),
         deviceIdHash: pickField<string>(rec, ["deviceIdHash", "device_id_hash"]),
         displayName: pickField<string>(rec, ["displayName", "display_name"]),
+        device_id: pickField<string>(rec, ["device_id", "deviceId"]),
         captcha_provider: pickField<string>(rec, ["captcha_provider", "captchaProvider"]),
         captcha_token: pickField<string>(rec, ["captcha_token", "captchaToken"]),
         device_proof: pickField<string>(rec, ["device_proof", "deviceProof"]),
+        ...(typeof rawUseCookie === "boolean" ? { use_cookie: rawUseCookie } : {}),
       });
     },
     passkeyRegisterBegin(label) {
@@ -2130,6 +2147,9 @@ export function createCoreGlobalOgsBridge<T extends OgsCoreClient>(
       prepareGame: (gameSlug, opts) => requireClient().lobby.prepareGame(gameSlug, opts),
       getInstalledGames: () => requireClient().lobby.getInstalledGames(),
       clearGameCache: (gameSlug) => requireClient().lobby.clearGameCache(gameSlug),
+      readCachedGameBundle: (gameSlug) => requireClient().lobby.readCachedGameBundle(gameSlug),
+      createBundleBlobUrl: (gameSlug) => requireClient().lobby.createBundleBlobUrl(gameSlug),
+      revokeBundleBlobUrl: (blobUrl) => requireClient().lobby.revokeBundleBlobUrl(blobUrl),
     },
   };
 }

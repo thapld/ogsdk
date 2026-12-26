@@ -19,6 +19,7 @@ namespace OgsStudio.Sdk
         public OgsRewardedAdMediationRegistry RewardedAds { get; }
         public IOgsSecureStorage SecureStorage { get; }
         public OgsMonotonicSessionClock SessionClock { get; }
+        internal string CurrentOpenId { get; private set; } = "";
         public OgsSingleFlightRefreshCoordinator RefreshCoordinator { get; }
         public OgsTelemetryClient Telemetry { get; }
         // Wave 7B: All 14 ergonomic Game Services namespaces
@@ -217,6 +218,7 @@ namespace OgsStudio.Sdk
         private void RecordSessionInSecureStorage(OgsAuthTokenPair pair)
         {
             if (pair == null) return;
+            CurrentOpenId = pair.openid ?? "";
             SessionClock.RecordSessionIssued(pair.expires_in);
             SecureStorage.SetSecret("ogs_access_token", pair.access_token);
             if (!string.IsNullOrEmpty(pair.refresh_token))
@@ -227,6 +229,7 @@ namespace OgsStudio.Sdk
 
         private void ClearSecureSession()
         {
+            CurrentOpenId = "";
             SessionClock.ClearSession();
             SecureStorage.DeleteSecret("ogs_access_token");
             SecureStorage.DeleteSecret("ogs_refresh_token");
